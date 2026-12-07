@@ -202,3 +202,39 @@ fn reopen_targets_route_slice_and_finish_active_strategy() {
     assert_eq!(slices["s4"].status, SliceStatus::Study);
     assert_eq!(slices["s4"].last_route.as_ref().unwrap().target, RouteTarget::Analyst);
 }
+
+#[test]
+fn parity_decision_rejects_empty_claim_ids_at_record_build_and_verify() {
+    let (proj, mut ledger, mut state, mut slices) = fixture();
+    state.recon_completed = true;
+    slices.insert("s1".into(), SliceRecord::planned("s1", "g1", 1, vec![]));
+
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Study, None, NOW).unwrap();
+    add_claim(&mut ledger, &slices, Claim::new("c1", "s1", "rule", ClaimStatus::Proven)).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW).unwrap();
+
+    let empty_parity = Decision {
+        id: "d-empty".into(),
+        behavior: "exact rule".into(),
+        kind: DecisionKind::Parity,
+        claim_ids: vec![],
+        notes: String::new(),
+    };
+    assert!(matches!(
+        record_decision(&mut slices, "s1", empty_parity.clone()),
+        Err(RecastError::GateBlocked { .. })
+    ));
+
+    // Even if an empty-claim parity decision is seeded directly on the Slice, Build and Verify block it.
+    slices.get_mut("s1").unwrap().decisions.push(empty_parity);
+    assert!(matches!(
+        advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW),
+        Err(RecastError::GateBlocked { .. })
+    ));
+
+    slices.get_mut("s1").unwrap().status = SliceStatus::Check;
+    assert!(matches!(
+        advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW),
+        Err(RecastError::GateBlocked { .. })
+    ));
+}

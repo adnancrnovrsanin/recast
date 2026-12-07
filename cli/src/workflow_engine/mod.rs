@@ -70,10 +70,25 @@ fn find_claim_mut<'a>(ledger: &'a mut Ledger, claim_id: &str) -> Result<&'a mut 
         })
 }
 
-fn check_parity_claims_for_build(slice: &SliceRecord, ledger: &Ledger) -> Result<()> {
+fn check_parity_claims<F>(
+    slice: &SliceRecord,
+    ledger: &Ledger,
+    mut validate_claim: F,
+) -> Result<()>
+where
+    F: FnMut(&Decision, &Claim) -> Result<()>,
+{
     for decision in &slice.decisions {
         if decision.kind != DecisionKind::Parity {
             continue;
+        }
+        if decision.claim_ids.is_empty() {
+            return Err(RecastError::GateBlocked {
+                message: format!(
+                    "parity decision '{}' requires at least one claim_id",
+                    decision.id
+                ),
+            });
         }
         for claim_id in &decision.claim_ids {
             let claim = ledger
@@ -86,63 +101,51 @@ fn check_parity_claims_for_build(slice: &SliceRecord, ledger: &Ledger) -> Result
                         decision.id, claim_id
                     ),
                 })?;
-            if matches!(claim.status, ClaimStatus::Unknown | ClaimStatus::Refuted) {
-                return Err(RecastError::GateBlocked {
-                    message: format!(
-                        "parity decision '{}' cannot enter build with {:?} claim '{}'",
-                        decision.id, claim.status, claim.id
-                    ),
-                });
-            }
+            validate_claim(decision, claim)?;
         }
     }
     Ok(())
 }
 
+fn check_parity_claims_for_build(slice: &SliceRecord, ledger: &Ledger) -> Result<()> {
+    check_parity_claims(slice, ledger, |decision, claim| {
+        if matches!(claim.status, ClaimStatus::Unknown | ClaimStatus::Refuted) {
+            return Err(RecastError::GateBlocked {
+                message: format!(
+                    "parity decision '{}' cannot enter build with {:?} claim '{}'",
+                    decision.id, claim.status, claim.id
+                ),
+            });
+        }
+        Ok(())
+    })
+}
+
 fn check_parity_claims_for_verify(slice: &SliceRecord, ledger: &Ledger) -> Result<()> {
-    for decision in &slice.decisions {
-        if decision.kind != DecisionKind::Parity {
-            continue;
-        }
-        for claim_id in &decision.claim_ids {
-            let claim = ledger
-                .claims
-                .iter()
-                .find(|c| c.id == *claim_id)
-                .ok_or_else(|| RecastError::GateBlocked {
+    check_parity_claims(slice, ledger, |_decision, claim| match claim.status {
+        ClaimStatus::Proven => Ok(()),
+        ClaimStatus::Waived => {
+            let valid_waiver = claim
+                .waiver
+                .as_ref()
+                .is_some_and(|w| !w.reason.trim().is_empty() && !w.approved_by.trim().is_empty());
+            if !valid_waiver {
+                return Err(RecastError::GateBlocked {
                     message: format!(
-                        "parity decision '{}' references missing claim '{}'",
-                        decision.id, claim_id
+                        "waived parity claim '{}' is missing waiver reason or approver",
+                        claim.id
                     ),
-                })?;
-            match claim.status {
-                ClaimStatus::Proven => {}
-                ClaimStatus::Waived => {
-                    let valid_waiver = claim
-                        .waiver
-                        .as_ref()
-                        .is_some_and(|w| !w.reason.trim().is_empty() && !w.approved_by.trim().is_empty());
-                    if !valid_waiver {
-                        return Err(RecastError::GateBlocked {
-                            message: format!(
-                                "waived parity claim '{}' is missing waiver reason or approver",
-                                claim.id
-                            ),
-                        });
-                    }
-                }
-                other => {
-                    return Err(RecastError::GateBlocked {
-                        message: format!(
-                            "parity claim '{}' has status {:?}; must be proven or waived before verify",
-                            claim.id, other
-                        ),
-                    });
-                }
+                });
             }
+            Ok(())
         }
-    }
-    Ok(())
+        other => Err(RecastError::GateBlocked {
+            message: format!(
+                "parity claim '{}' has status {:?}; must be proven or waived before verify",
+                claim.id, other
+            ),
+        }),
+    })
 }
 
 fn apply_verify_milestones(
@@ -392,6 +395,14 @@ pub fn record_decision(
     if decision.id.trim().is_empty() || decision.behavior.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "decision id and behavior must not be blank".to_string(),
+        });
+    }
+    if decision.kind == DecisionKind::Parity && decision.claim_ids.is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: format!(
+                "parity decision '{}' requires at least one claim_id",
+                decision.id
+            ),
         });
     }
     let slice = find_slice_mut(slices, slice_id)?;
