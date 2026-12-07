@@ -1,0 +1,519 @@
+use std::fs;
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::error::{RecastError, Result};
+use crate::schema::ledger::{ClaimStatus, Evidence};
+use crate::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
+use crate::schema::slice::SliceRecord;
+use crate::schema::state::ResumeStrategy;
+use crate::schema::study::{StudyRecord, StudyStatus};
+use crate::schema::{now_rfc3339, validate_safe_id, SCHEMA_VERSION};
+use crate::state_store::StateStore;
+use crate::workflow_engine;
+
+use super::CommandOutput;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum ProjectModeArg {
+    Migration,
+    Study,
+}
+
+impl From<ProjectModeArg> for ProjectMode {
+    fn from(value: ProjectModeArg) -> Self {
+        match value {
+            ProjectModeArg::Migration => Self::Migration,
+            ProjectModeArg::Study => Self::Study,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum IsolationModeArg {
+    LegacyPort,
+    CleanRoom,
+}
+
+impl From<IsolationModeArg> for IsolationMode {
+    fn from(value: IsolationModeArg) -> Self {
+        match value {
+            IsolationModeArg::LegacyPort => Self::LegacyPort,
+            IsolationModeArg::CleanRoom => Self::CleanRoom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum TrustLevelArg {
+    Prompt,
+    Trusted,
+    SandboxOnly,
+}
+
+impl From<TrustLevelArg> for TrustLevel {
+    fn from(value: TrustLevelArg) -> Self {
+        match value {
+            TrustLevelArg::Prompt => Self::Prompt,
+            TrustLevelArg::Trusted => Self::Trusted,
+            TrustLevelArg::SandboxOnly => Self::SandboxOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum ResumeStrategyArg {
+    ReopenedFirst,
+    FinishActive,
+}
+
+impl From<ResumeStrategyArg> for ResumeStrategy {
+    fn from(value: ResumeStrategyArg) -> Self {
+        match value {
+            ResumeStrategyArg::ReopenedFirst => Self::ReopenedFirst,
+            ResumeStrategyArg::FinishActive => Self::FinishActive,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Target binary, repository, or artifact path/identifier
+    #[arg(long)]
+    pub target: String,
+
+    /// Target kind (e.g., binary, repo, dll)
+    #[arg(long, default_value = "binary")]
+    pub kind: String,
+
+    /// Project mode
+    #[arg(long, value_enum, default_value_t = ProjectModeArg::Migration)]
+    pub mode: ProjectModeArg,
+
+    /// Isolation mode
+    #[arg(long, value_enum, default_value_t = IsolationModeArg::CleanRoom)]
+    pub isolation: IsolationModeArg,
+
+    /// Target execution trust level
+    #[arg(long, value_enum, default_value_t = TrustLevelArg::Prompt)]
+    pub trust: TrustLevelArg,
+
+    /// Architecture/platform profile
+    #[arg(long, default_value = "generic")]
+    pub profile: String,
+
+    /// Subprofile specialization (defaults to profile)
+    #[arg(long)]
+    pub subprofile: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvidenceCommands {
+    /// Ingest a file into .recast/vault/ and record an Evidence entry in the Ledger
+    Add(EvidenceAddArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvidenceAddArgs {
+    /// Evidence identifier (auto-generated as ev-<n> if omitted)
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Evidence kind (e.g., trace, disassembly, fixture, screenshot)
+    #[arg(long)]
+    pub kind: String,
+
+    /// Source file to ingest into the Vault
+    #[arg(long)]
+    pub file: PathBuf,
+
+    /// Concise summary of what this evidence establishes
+    #[arg(long)]
+    pub summary: String,
+
+    /// Subdirectory inside .recast/vault/
+    #[arg(long, default_value = "evidence")]
+    pub subdir: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PauseCommands {
+    /// Show the current pause state, if any
+    Status,
+
+    /// Clear an active Milestone or Escalation pause
+    Resume(PauseResumeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PauseResumeArgs {
+    /// Required when resuming a claim_refuted escalation
+    #[arg(long, value_enum)]
+    pub strategy: Option<ResumeStrategyArg>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StudyCommands {
+    /// Start an isolated Study session without touching RuntimeState.active_run
+    Start(StudyStartArgs),
+
+    /// Finish an active Study session with a summary and optional Evidence IDs
+    Finish(StudyFinishArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct StudyStartArgs {
+    /// Study identifier (auto-generated as st-<n> if omitted)
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Target module, symbol, or artifact being studied
+    #[arg(long)]
+    pub target: String,
+}
+
+#[derive(Debug, Args)]
+pub struct StudyFinishArgs {
+    /// Study identifier
+    pub id: String,
+
+    /// Concise findings summary
+    #[arg(long)]
+    pub summary: String,
+
+    /// Supporting Evidence ID(s) in the Ledger
+    #[arg(long = "evidence")]
+    pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LedgerSummary {
+    evidence_count: usize,
+    claims_total: usize,
+    proven: usize,
+    inferred: usize,
+    unknown: usize,
+    waived: usize,
+    refuted: usize,
+}
+
+pub(crate) fn cmd_init(store: &StateStore, args: InitArgs) -> Result<CommandOutput> {
+    if args.target.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "init --target must not be blank".to_string(),
+        });
+    }
+    if args.kind.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "init --kind must not be blank".to_string(),
+        });
+    }
+    let subprofile = args.subprofile.unwrap_or_else(|| args.profile.clone());
+    let project = ProjectConfig::new(
+        args.mode.into(),
+        args.isolation.into(),
+        args.trust.into(),
+        args.profile,
+        subprofile,
+        args.kind,
+        args.target,
+    );
+    store.init_workspace(project.clone())?;
+    let human = format!(
+        "Initialized recast workspace at {} (mode={:?}, isolation={:?}, trust={:?})",
+        store.recast_dir().display(),
+        project.project_mode,
+        project.isolation_mode,
+        project.target.trust
+    );
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "workspace": store.root().to_string_lossy(),
+            "project": project,
+        }),
+        human,
+    ))
+}
+
+pub(crate) fn cmd_status(store: &StateStore) -> Result<CommandOutput> {
+    let project = store.load_project()?;
+    let state = store.load_state()?;
+    let ledger = store.load_ledger()?;
+    let mut slices: Vec<SliceRecord> = store.load_all_slices()?.into_values().collect();
+    slices.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    let studies: Vec<StudyRecord> = store.load_all_studies()?.into_values().collect();
+
+    let summary = LedgerSummary {
+        evidence_count: ledger.evidence.len(),
+        claims_total: ledger.claims.len(),
+        proven: ledger
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Proven)
+            .count(),
+        inferred: ledger
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Inferred)
+            .count(),
+        unknown: ledger
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Unknown)
+            .count(),
+        waived: ledger
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Waived)
+            .count(),
+        refuted: ledger
+            .claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Refuted)
+            .count(),
+    };
+
+    let paused_str = match &state.pause {
+        Some(p) => format!("paused ({})", p.reason_code),
+        None => "active".to_string(),
+    };
+    let human = format!(
+        "Workspace: {} | Status: {} | Recon: {} | Slices: {} | Claims: {} (proven {}) | Studies: {}",
+        store.root().display(),
+        paused_str,
+        if state.recon_completed { "done" } else { "pending" },
+        slices.len(),
+        summary.claims_total,
+        summary.proven,
+        studies.len()
+    );
+
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "project": project,
+            "state": state,
+            "slices": slices,
+            "ledger": summary,
+            "studies": studies,
+        }),
+        human,
+    ))
+}
+
+pub(crate) fn cmd_evidence(store: &StateStore, command: EvidenceCommands) -> Result<CommandOutput> {
+    match command {
+        EvidenceCommands::Add(args) => cmd_evidence_add(store, args),
+    }
+}
+
+fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<CommandOutput> {
+    if args.kind.trim().is_empty() || args.summary.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "evidence add requires non-blank --kind and --summary".to_string(),
+        });
+    }
+    validate_safe_id(&args.subdir)?;
+
+    let ledger = store.load_ledger()?;
+    let ev_id = match args.id {
+        Some(id) => {
+            validate_safe_id(&id)?;
+            if ledger.evidence.iter().any(|e| e.id == id) {
+                return Err(RecastError::InvalidTransition {
+                    message: format!("evidence '{id}' already exists"),
+                });
+            }
+            id
+        }
+        None => {
+            let mut n = ledger.evidence.len() + 1;
+            while ledger
+                .evidence
+                .iter()
+                .any(|e| e.id == format!("ev-{n}"))
+            {
+                n += 1;
+            }
+            format!("ev-{n}")
+        }
+    };
+
+    let filename = args
+        .file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| RecastError::PathTraversal {
+            message: format!("invalid evidence file path: {}", args.file.display()),
+        })?
+        .to_string();
+    let bytes = fs::read(&args.file)?;
+    let (vault_path, sha256) = store.ingest_vault_bytes(&args.subdir, &filename, &bytes)?;
+
+    let evidence = Evidence {
+        id: ev_id.clone(),
+        kind: args.kind,
+        vault_path,
+        sha256,
+        summary: args.summary,
+        created_at: now_rfc3339(),
+    };
+
+    let stored = store.mutate_atomically(|snap| {
+        if snap.ledger.evidence.iter().any(|e| e.id == evidence.id) {
+            return Err(RecastError::InvalidTransition {
+                message: format!("evidence '{}' already exists", evidence.id),
+            });
+        }
+        snap.ledger.evidence.push(evidence.clone());
+        Ok(evidence)
+    })?;
+
+    let human = format!("Recorded evidence '{}' at {}", stored.id, stored.vault_path);
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "evidence": stored,
+        }),
+        human,
+    ))
+}
+
+pub(crate) fn cmd_pause(store: &StateStore, command: PauseCommands) -> Result<CommandOutput> {
+    match command {
+        PauseCommands::Status => {
+            let state = store.load_state()?;
+            let human = match &state.pause {
+                Some(p) => format!("Paused ({:?}: {}): {}", p.kind, p.reason_code, p.message),
+                None => "Workspace is not paused.".to_string(),
+            };
+            Ok(CommandOutput::ok(
+                json!({
+                    "ok": true,
+                    "paused": state.pause.is_some(),
+                    "pause": state.pause,
+                }),
+                human,
+            ))
+        }
+        PauseCommands::Resume(args) => {
+            let strategy = args.strategy.map(Into::into);
+            let state = store.mutate_atomically(|snap| {
+                workflow_engine::resolve_pause(&mut snap.state, &mut snap.slices, strategy)?;
+                Ok(snap.state.clone())
+            })?;
+            Ok(CommandOutput::ok(
+                json!({
+                    "ok": true,
+                    "state": state,
+                }),
+                "Resumed workspace pause.",
+            ))
+        }
+    }
+}
+
+pub(crate) fn cmd_study(store: &StateStore, command: StudyCommands) -> Result<CommandOutput> {
+    match command {
+        StudyCommands::Start(args) => cmd_study_start(store, args),
+        StudyCommands::Finish(args) => cmd_study_finish(store, args),
+    }
+}
+
+fn cmd_study_start(store: &StateStore, args: StudyStartArgs) -> Result<CommandOutput> {
+    if args.target.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "study start --target must not be blank".to_string(),
+        });
+    }
+    let existing = store.load_all_studies()?;
+    let study_id = match args.id {
+        Some(id) => {
+            validate_safe_id(&id)?;
+            if existing.contains_key(&id) {
+                return Err(RecastError::InvalidTransition {
+                    message: format!("study '{id}' already exists"),
+                });
+            }
+            id
+        }
+        None => {
+            let mut n = existing.len() + 1;
+            while existing.contains_key(&format!("st-{n}")) {
+                n += 1;
+            }
+            format!("st-{n}")
+        }
+    };
+
+    let study = StudyRecord {
+        schema_version: SCHEMA_VERSION,
+        id: study_id,
+        target: args.target,
+        status: StudyStatus::Active,
+        evidence_ids: Vec::new(),
+        summary: String::new(),
+        started_at: now_rfc3339(),
+        finished_at: None,
+    };
+    store.save_study(&study)?;
+
+    let human = format!("Started study '{}' on target '{}'", study.id, study.target);
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "study": study,
+        }),
+        human,
+    ))
+}
+
+fn cmd_study_finish(store: &StateStore, args: StudyFinishArgs) -> Result<CommandOutput> {
+    if args.summary.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "study finish --summary must not be blank".to_string(),
+        });
+    }
+    let mut study = store.load_study(&args.id)?;
+    if study.status == StudyStatus::Finished {
+        return Err(RecastError::InvalidTransition {
+            message: format!("study '{}' is already finished", study.id),
+        });
+    }
+
+    let ledger = store.load_ledger()?;
+    for ev_id in &args.evidence {
+        if !ledger.evidence.iter().any(|e| e.id == *ev_id) {
+            return Err(RecastError::NotFound {
+                message: format!("evidence '{ev_id}' not found"),
+            });
+        }
+    }
+    for ev_id in args.evidence {
+        if !study.evidence_ids.contains(&ev_id) {
+            study.evidence_ids.push(ev_id);
+        }
+    }
+
+    study.status = StudyStatus::Finished;
+    study.summary = args.summary;
+    study.finished_at = Some(now_rfc3339());
+    store.save_study(&study)?;
+
+    let human = format!("Finished study '{}'", study.id);
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "study": study,
+        }),
+        human,
+    ))
+}

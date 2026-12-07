@@ -1,0 +1,467 @@
+use std::fs;
+use std::process::Command;
+
+use recast::schema::slice::{CheckKind, CheckSpec, SliceRecord};
+use recast::state_store::StateStore;
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn run(cwd: &std::path::Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into(),
+    )
+}
+
+#[test]
+fn cli_init_evidence_study_isolation_and_full_slice_refutation_flow() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "desktop",
+                "--subprofile",
+                "desktop:native",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Study start/finish never arms migration active_run.
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "study", "start", "--id", "st-1", "--target", "mod.dll", "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let (c, st) = run(dir.path(), &["status", "--json"]);
+    assert_eq!(c, 0);
+    assert!(serde_json::from_str::<Value>(&st).unwrap()["state"]["active_run"].is_null());
+
+    let ev_file = dir.path().join("ev.txt");
+    fs::write(&ev_file, "proof payload").unwrap();
+    let (c, ev) = run(
+        dir.path(),
+        &[
+            "evidence",
+            "add",
+            "--id",
+            "ev-1",
+            "--kind",
+            "trace",
+            "--file",
+            ev_file.to_str().unwrap(),
+            "--summary",
+            "trace",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0);
+    assert!(serde_json::from_str::<Value>(&ev).unwrap()["evidence"]["vault_path"]
+        .as_str()
+        .unwrap()
+        .starts_with(".recast/vault/"));
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "study",
+                "finish",
+                "st-1",
+                "--summary",
+                "done",
+                "--evidence",
+                "ev-1",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Seed two slices with recon completed to exercise slice, claim, lint, check, verify, refute, and pause CLI.
+    let store = StateStore::new(dir.path());
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    store
+        .mutate_atomically(|snap| {
+            snap.state.recon_completed = true;
+            let mut s1 = SliceRecord::planned("s1", "core", 1, vec![]);
+            s1.checks.push(CheckSpec {
+                id: "chk-1".into(),
+                kind: CheckKind::Parity,
+                command: vec![py.into(), "-c".into(), "print('ok')".into()],
+                baseline_command: None,
+                fixtures_dir: dir.path().to_string_lossy().into(),
+                timeout_secs: 5,
+                ui: None,
+            });
+            snap.slices.insert("s1".into(), s1);
+            snap.slices
+                .insert("s2".into(), SliceRecord::planned("s2", "core", 2, vec!["s1"]));
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(run(dir.path(), &["slice", "list", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "claim",
+                "add",
+                "--id",
+                "c1",
+                "--slice",
+                "s1",
+                "--statement",
+                "exact rule",
+                "--status",
+                "inferred",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--behavior",
+                "rule",
+                "--kind",
+                "parity",
+                "--claim",
+                "c1",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Leaky spec.md must fail slice build with exit 1; clean spec.md passes.
+    let spec_path = store.slice_dir("s1").unwrap().join("spec.md");
+    fs::write(&spec_path, "See .recast/vault/raw.c").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 1);
+    fs::write(&spec_path, "# Neutral spec\nComputes exact rule.").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "verify", "s1", "--json"]).0, 1); // inferred parity claim blocks verify
+    assert_eq!(
+        run(
+            dir.path(),
+            &["claim", "prove", "c1", "--evidence", "ev-1", "--json"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["slice", "verify", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 0); // clear after_first_slice
+
+    // Refuting proven claim reopens s1 and requires strategy on pause resume.
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "claim",
+                "refute",
+                "c1",
+                "--by-slice",
+                "s2",
+                "--evidence",
+                "ev-1",
+                "--reason",
+                "counterexample",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 1);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "pause",
+                "resume",
+                "--strategy",
+                "reopened-first",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            dir.path(),
+            &["slice", "reopen", "s1", "--to", "study", "--json"]
+        )
+        .0,
+        0
+    );
+}
+
+#[test]
+fn cli_global_flags_workspace_json_errors_and_check_trust_exit_codes() {
+    let ws = TempDir::new().unwrap();
+    let other_cwd = TempDir::new().unwrap();
+    let ws_str = ws.path().to_str().unwrap();
+
+    // Global --workspace and --json work both before and after subcommands.
+    assert_eq!(
+        run(
+            other_cwd.path(),
+            &[
+                "--workspace",
+                ws_str,
+                "--json",
+                "init",
+                "--target",
+                "app.exe",
+                "--trust",
+                "prompt",
+                "--isolation",
+                "legacy-port",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (code, status_out) = run(
+        other_cwd.path(),
+        &["status", "--workspace", ws_str, "--json"],
+    );
+    assert_eq!(code, 0);
+    let status_json: Value = serde_json::from_str(&status_out).unwrap();
+    assert!(status_json["project"].is_object());
+    assert!(status_json["state"].is_object());
+    assert!(status_json["slices"].is_array());
+    assert!(status_json["ledger"]["claims_total"].is_number());
+    assert!(status_json["studies"].is_array());
+
+    // Pause status when not paused.
+    let (code, pause_out) = run(ws.path(), &["pause", "status", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&pause_out).unwrap()["paused"], false);
+
+    // Domain error in --json mode emits structured JSON with exit 1.
+    let (code, err_out) = run(ws.path(), &["slice", "show", "missing", "--json"]);
+    assert_eq!(code, 1);
+    let err_json: Value = serde_json::from_str(&err_out).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error_code"], "not_found");
+    assert_eq!(err_json["exit_code"], 1);
+
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let store = StateStore::new(ws.path());
+    fs::write(ws.path().join("baseline.golden"), "ok\n").unwrap();
+    store
+        .mutate_atomically(|snap| {
+            snap.state.recon_completed = true;
+            let mut s1 = SliceRecord::planned("s1", "core", 1, vec![]);
+            s1.checks.push(CheckSpec {
+                id: "chk-prompt".into(),
+                kind: CheckKind::Parity,
+                command: vec![py.into(), "-c".into(), "import sys; sys.exit(0)".into()],
+                baseline_command: Some(vec![py.into(), "-c".into(), "print('ok')".into()]),
+                fixtures_dir: ".".into(),
+                timeout_secs: 5,
+                ui: None,
+            });
+            snap.slices.insert("s1".into(), s1);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(run(ws.path(), &["slice", "start", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            ws.path(),
+            &[
+                "claim",
+                "add",
+                "--slice",
+                "s1",
+                "--statement",
+                "auto-id claim",
+                "--status",
+                "inferred",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Auto-generated decision ID dec-1, plus second decision dec-2 while already in Decide.
+    let (c, dec1) = run(
+        ws.path(),
+        &[
+            "slice",
+            "decide",
+            "s1",
+            "--behavior",
+            "b1",
+            "--kind",
+            "parity",
+            "--claim",
+            "c-1",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0);
+    assert_eq!(serde_json::from_str::<Value>(&dec1).unwrap()["decision"]["id"], "dec-1");
+
+    let (c, dec2) = run(
+        ws.path(),
+        &[
+            "slice",
+            "decide",
+            "s1",
+            "--behavior",
+            "b2",
+            "--kind",
+            "improve",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0);
+    assert_eq!(serde_json::from_str::<Value>(&dec2).unwrap()["decision"]["id"], "dec-2");
+
+    // Waive claim c-1 and verify slice show reports it.
+    assert_eq!(
+        run(
+            ws.path(),
+            &[
+                "claim",
+                "waive",
+                "c-1",
+                "--reason",
+                "approved diff",
+                "--approved-by",
+                "reviewer",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let (c, show_out) = run(ws.path(), &["slice", "show", "s1", "--json"]);
+    assert_eq!(c, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&show_out).unwrap()["claims"][0]["status"],
+        "waived"
+    );
+
+    assert_eq!(run(ws.path(), &["slice", "build", "s1", "--json"]).0, 0);
+
+    // Without --confirm-target-exec under TrustLevel::Prompt, slice check exits 2 with trust_denied.
+    let (c, deny_out) = run(ws.path(), &["slice", "check", "s1", "--json"]);
+    assert_eq!(c, 2);
+    let deny_json: Value = serde_json::from_str(&deny_out).unwrap();
+    assert_eq!(deny_json["ok"], false);
+    assert_eq!(deny_json["error_code"], "trust_denied");
+    assert_eq!(deny_json["exit_code"], 2);
+    assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
+
+    // With --confirm-target-exec, check passes.
+    let (c, pass_out) = run(
+        ws.path(),
+        &["slice", "check", "s1", "--confirm-target-exec", "--json"],
+    );
+    assert_eq!(c, 0);
+    assert_eq!(serde_json::from_str::<Value>(&pass_out).unwrap()["ok"], true);
+
+    // Check command returning exit 2 (tool error) exits 2 and never increments consecutive_check_failures.
+    store
+        .mutate_atomically(|snap| {
+            let s1 = snap.slices.get_mut("s1").unwrap();
+            s1.checks[0].command = vec![py.into(), "-c".into(), "import sys; sys.exit(2)".into()];
+            Ok(())
+        })
+        .unwrap();
+    let (c, tool_out) = run(
+        ws.path(),
+        &["slice", "check", "s1", "--confirm-target-exec", "--json"],
+    );
+    assert_eq!(c, 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool_out).unwrap()["error_code"],
+        "tool_error"
+    );
+    assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
+
+    // Check command returning exit 1 (parity failure) exits 1, increments failures, and routes to Build.
+    store
+        .mutate_atomically(|snap| {
+            let s1 = snap.slices.get_mut("s1").unwrap();
+            s1.checks[0].command = vec![py.into(), "-c".into(), "import sys; sys.exit(1)".into()];
+            Ok(())
+        })
+        .unwrap();
+    let (c, fail_out) = run(
+        ws.path(),
+        &["slice", "check", "s1", "--confirm-target-exec", "--json"],
+    );
+    assert_eq!(c, 1);
+    let fail_json: Value = serde_json::from_str(&fail_out).unwrap();
+    assert_eq!(fail_json["error_code"], "parity_mismatch");
+    assert_eq!(fail_json["routed_to"], "builder");
+    let s1_after = store.load_slice("s1").unwrap();
+    assert_eq!(s1_after.consecutive_check_failures, 1);
+    assert_eq!(format!("{:?}", s1_after.status), "Build");
+
+    // Explicit slice route to Analyst moves back to Study.
+    let (c, route_out) = run(
+        ws.path(),
+        &[
+            "slice",
+            "route",
+            "s1",
+            "--to",
+            "analyst",
+            "--reason",
+            "recheck",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&route_out).unwrap()["slice"]["status"],
+        "study"
+    );
+}
+

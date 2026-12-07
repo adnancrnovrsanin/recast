@@ -1,4 +1,5 @@
 pub mod check_runner;
+pub mod cli;
 pub mod error;
 pub mod schema;
 pub mod spec_linter;
