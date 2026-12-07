@@ -1,0 +1,16 @@
+# Local working areas (never committed)
+.lucy/
+.recast/
+
+# Rust build artifacts
+/cli/target/
+target/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS files
+.DS_Store
+Thumbs.db
