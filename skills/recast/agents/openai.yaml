@@ -1,0 +1,5 @@
+interface:
+  display_name: "Recast"
+  short_description: "Run evidence-led software migration from an existing Target"
+policy:
+  allow_implicit_invocation: false

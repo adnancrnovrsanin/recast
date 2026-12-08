@@ -1,0 +1,18 @@
+{
+  "recast": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "recast hook session-start --host antigravity",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "recast hook stop --host antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "recast",
+  "displayName": "Recast",
+  "version": "0.1.0",
+  "description": "Evidence-led legacy software migration and targeted study harness.",
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "recast",
+  "version": "0.1.0",
+  "description": "Evidence-led legacy software migration and targeted study harness.",
+  "license": "Apache-2.0",
+  "keywords": ["recast", "migration", "reverse-engineering", "clean-room", "parity"]
+}

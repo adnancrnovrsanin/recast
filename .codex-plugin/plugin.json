@@ -1,0 +1,13 @@
+{
+  "name": "recast",
+  "version": "0.1.0",
+  "description": "Evidence-led legacy software migration and targeted study harness.",
+  "license": "Apache-2.0",
+  "skills": "./skills/",
+  "hooks": "./hooks/codex-hooks.json",
+  "interface": {
+    "displayName": "Recast",
+    "shortDescription": "Evidence-led legacy software migration and study harness",
+    "category": "Productivity"
+  }
+}

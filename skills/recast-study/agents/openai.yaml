@@ -1,0 +1,5 @@
+interface:
+  display_name: "Recast Study"
+  short_description: "Run one targeted Target investigation without starting a migration loop"
+policy:
+  allow_implicit_invocation: false

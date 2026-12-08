@@ -1,0 +1,46 @@
+---
+name: recast
+description: "Run an evidence-led migration from an existing Target through Recon and verified Slices."
+disable-model-invocation: true
+---
+
+# Recast migration loop
+
+Drive an iterative software replacement starting from an existing `Target` through `Recon`, `Slice` analysis, clean-room specification, target implementation, and `Parity Check` verification.
+
+## 1. Check state and initialize
+
+Run `recast status --json` first to inspect workspace mode, `Recon` progress, `Slice Queue`, and active `Milestone` or `Escalation` pauses.
+
+- **OpenCode note:** OpenCode has no Stop hook. Before advancing any phase or ending a turn, run `recast status --json` explicitly to verify `active_run`, `Slice` status, and any active pause.
+- If `.recast/` does not exist, confirm `Target`, `Profile` (`desktop` or `web`), `Isolation Mode` (`clean-room` or `legacy-port`), and `Trust Level` (`prompt`, `trusted`, or `sandbox-only`) with the user, then run `recast init --target <path-or-url> --kind <kind> --mode migration --isolation <isolation> --trust <trust> --profile <profile>`.
+
+Done when `recast status --json` exits `0` and reports the initialized `migration` workspace.
+
+## 2. Check tools and run Recon
+
+Run `recast doctor --profile <profile> --json`. If required tools are missing, run `recast setup --profile <profile>` (confirming any system package manager or Ghidra path prompt with the user).
+
+Run `recast recon` to triage the `Target`, warm `Profile` bridges, map subsystems and `Crown Jewel` logic, seed the `Slice Queue`, and write `.recast/recon.md`. `Recon` raises the `after_recon` `Milestone` pause automatically. Present `.recast/recon.md` to the user and stop until the user authorizes `recast pause resume`.
+
+Done when `Recon` is complete and `after_recon` is cleared by the user.
+
+## 3. Execute Slices in queue order
+
+Run `recast slice list --json` and process the next unverified `Slice` through five phases:
+
+1. **Study:** Run `recast slice start <id>`, then dispatch an Analyst subagent using [`references/analyst-brief.md`](references/analyst-brief.md). Pass the workspace root, `Slice` ID, `Target` location, `Profile`/`Subprofile`, `Isolation Mode`, and `Trust Level`. Done when `Claims` and hashed `Evidence` are recorded in the `Ledger` and `.recast/slices/<id>/spec.md` plus golden fixtures are written.
+2. **Decide:** Review the `Slice` `Claims` with the user when scope choices exist and classify every behavior item via `recast slice decide <id> --behavior "<behavior>" --kind <parity|improve|drop> --claim <claim-id>`. Done when every item has a `Decision` and zero `unknown` `Claims` attach to `parity` `Decisions`.
+3. **Build:** Run `recast slice build <id>` to enforce `parity` `Claim` gates and the `clean-room` specification linter. Then dispatch a Builder subagent using [`references/builder-brief.md`](references/builder-brief.md), passing only the `Slice` ID, `.recast/slices/<id>/spec.md`, golden fixtures path, and target codebase directory.
+4. **Check:** Run `recast slice check <id>` (pass `--confirm-target-exec` only after explicit user confirmation under `prompt` `Trust Level`).
+   - Exit `0`: All `Parity Check` items passed; continue to Verify.
+   - Exit `1`: Read `last_route` in the JSON output. Route `builder` re-dispatches Builder; route `analyst` returns the `Slice` to Study for baseline drift. After four consecutive mismatches (`> 3`), Recast raises an `Escalation` pause; stop and present the failure summary to the user.
+   - Exit `2`: Tool, timeout, or `Trust Level` error. Fix the tool or authorization issue without counting a parity mismatch.
+5. **Verify:** Run `recast slice verify <id>` (requires passing checks and every `parity` `Claim` marked `proven` or explicitly `waived`). If `after_first_slice` or `group_boundary` triggers a `Milestone` pause, stop and wait for user approval before `recast pause resume`.
+
+Done when all `Slices` in the `Slice Queue` reach `verified`.
+
+## 4. Handle refutations and pauses
+
+- If later analysis disproves an earlier `proven` `Claim`, run `recast claim refute <claim-id> --by-slice <slice-id> --evidence <ev-id> --reason "<reason>"`. Recast reopens dependent `verified` `Slices` (keeping their regression checks intact) and raises an immediate `claim_refuted` `Escalation` pause.
+- Never clear a `Milestone` or `Escalation` pause without explicit user direction. When authorized, run `recast pause status --json` and `recast pause resume` (with `--strategy reopened-first` or `--strategy finish-active` for `claim_refuted`), then route any `reopened` `Slice` via `recast slice reopen <id> --to <study|decide|build>`.

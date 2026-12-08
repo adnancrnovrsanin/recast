@@ -1,0 +1,15 @@
+{
+  "name": "recast-marketplace",
+  "owner": {
+    "name": "Recast"
+  },
+  "plugins": [
+    {
+      "name": "recast",
+      "source": "./",
+      "description": "Evidence-led legacy software migration and targeted study harness.",
+      "version": "0.1.0",
+      "license": "Apache-2.0"
+    }
+  ]
+}
