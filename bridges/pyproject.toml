@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recast-bridges"
+version = "0.1.0"
+description = "Python analysis and instrumentation bridges for Recast"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+desktop = [
+    "pyghidra>=1.0.0",
+    "frida>=16.0.0",
+    "pillow>=10.0.0",
+    "pywinauto>=0.6.8; sys_platform == 'win32'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+]
+web = [
+    "playwright>=1.40.0",
+    "mitmproxy>=10.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["recast_bridges*"]
