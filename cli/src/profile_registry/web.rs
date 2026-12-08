@@ -1,15 +1,16 @@
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::error::{RecastError, Result};
-use crate::schema::recon::TriageResult;
+use crate::schema::recon::{SubsystemSummary, TriageResult};
 use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
 use crate::triage::triage_target;
 
+use super::tshark::{execute_tshark, is_tshark_action};
 use super::{
     authorize_dynamic_action, ensure_object_params, extract_timeout_secs, require_bridge_host,
-    ActionContext, ProfileAdapter,
+    ActionContext, ProfileAdapter, ReconProbeOutput,
 };
 
 const SUPPORTED_ACTIONS: &[&str] = &[
@@ -17,6 +18,10 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "web_proxy",
     "web_proxy_parse_har",
     "web_proxy_record",
+    "tshark",
+    "tshark_inspect",
+    "tshark_follow_stream",
+    "tshark_capture",
 ];
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -107,6 +112,7 @@ impl ProfileAdapter for WebAdapter {
                 )?;
                 Ok(serde_json::to_value(resp)?)
             }
+            a if is_tshark_action(a) => execute_tshark(a, params, ctx),
             _ => Err(RecastError::ToolError {
                 tool: self.subprofile().to_string(),
                 message: format!(
@@ -116,6 +122,30 @@ impl ProfileAdapter for WebAdapter {
                 ),
             }),
         }
+    }
+
+    fn recon_probe(
+        &self,
+        ctx: &ActionContext<'_>,
+        _triage: &TriageResult,
+    ) -> Result<ReconProbeOutput> {
+        let res = self.execute("web_cdp", json!({"url": ctx.project.target.location}), ctx)?;
+        let title = res
+            .pointer("/summary/title")
+            .and_then(Value::as_str)
+            .unwrap_or("Web Application");
+        let url = res
+            .pointer("/summary/url")
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.project.target.location);
+        Ok(ReconProbeOutput {
+            subsystems: vec![SubsystemSummary {
+                name: "web_surface".to_string(),
+                summary: format!("Inspected page '{title}'"),
+                entry_points: vec![url.to_string()],
+            }],
+            dependencies: Vec::new(),
+        })
     }
 }
 
@@ -131,6 +161,7 @@ mod tests {
     use crate::bridge_host::BridgeHost;
     use crate::check_runner::{CommandOutput, CommandRequest, CommandRunner};
     use crate::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
+    use crate::setup_doctor::OsToolProbe;
     use crate::trust_guard::Confirmation;
 
     struct RecordingRunner {
@@ -172,6 +203,7 @@ mod tests {
             "web",
             "http://127.0.0.1:8080",
         );
+        let probe = OsToolProbe;
         let ctx_no_confirm = ActionContext {
             project: &prompt_project,
             workspace_root: dir.path(),
@@ -179,6 +211,8 @@ mod tests {
             bridge_host: Some(&host),
             runner: &runner,
             confirmation: Confirmation::None,
+            probe: &probe,
+            home_dir: None,
         };
 
         assert_eq!(

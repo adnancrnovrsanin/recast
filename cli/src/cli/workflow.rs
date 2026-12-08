@@ -17,6 +17,7 @@ use crate::schema::slice::{
 };
 use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHEMA_VERSION};
 use crate::setup_doctor::config::load_user_config;
+use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
 use crate::triage::triage_target;
 use crate::trust_guard::Confirmation;
@@ -1127,6 +1128,7 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     };
 
     let runner = OsCommandRunner;
+    let probe = OsToolProbe;
     let confirmation = if args.confirm_target_exec {
         Confirmation::ExplicitFlag
     } else {
@@ -1140,6 +1142,8 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         bridge_host: None,
         runner: &runner,
         confirmation,
+        probe: &probe,
+        home_dir: None,
     };
 
     let triage = if let Some(adapter) = registry.get(&project.subprofile) {
@@ -1163,6 +1167,8 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
             bridge_host: Some(&bridge_host),
             runner: &runner,
             confirmation,
+            probe: &probe,
+            home_dir: Some(&home_dir),
         };
         if triage.subprofile == "web" {
             if let Some(adapter) = registry.get("web") {

@@ -11,6 +11,7 @@ use crate::diff::sqlite::diff_sqlite;
 use crate::error::{RecastError, Result};
 use crate::hook_dispatcher::{dispatch_session_start, dispatch_stop, HostKind};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
+use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
 use crate::trust_guard::Confirmation;
 
@@ -306,6 +307,7 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
     let home_dir = resolve_home_dir()?;
     let bridge_host = BridgeHost::discover(&home_dir, None)?;
     let runner = OsCommandRunner;
+    let probe = OsToolProbe;
     let confirmation = if args.confirm_target_exec {
         Confirmation::ExplicitFlag
     } else {
@@ -321,6 +323,8 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
         bridge_host: Some(&bridge_host),
         runner: &runner,
         confirmation,
+        probe: &probe,
+        home_dir: Some(&home_dir),
     };
 
     let result = adapter.execute(&args.action, params, &ctx)?;

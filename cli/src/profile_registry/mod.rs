@@ -1,8 +1,12 @@
 pub mod desktop_native;
+pub mod rea;
+pub mod tshark;
+pub mod ui_tree;
+pub mod vault_io;
 pub mod web;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -10,9 +14,16 @@ use crate::bridge_host::BridgeHost;
 use crate::check_runner::CommandRunner;
 use crate::error::{RecastError, Result};
 use crate::schema::project::ProjectConfig;
-use crate::schema::recon::TriageResult;
+use crate::schema::recon::{SubsystemSummary, TriageResult};
 use crate::setup_doctor::{ToolProbe, ToolStatus};
 use crate::trust_guard::{self, Confirmation, TrustAction};
+
+/// Subsystems and dependencies optionally discovered during `Recon`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconProbeOutput {
+    pub subsystems: Vec<SubsystemSummary>,
+    pub dependencies: Vec<String>,
+}
 
 /// Execution context passed to `ProfileAdapter` triage and tool actions.
 pub struct ActionContext<'a> {
@@ -22,6 +33,8 @@ pub struct ActionContext<'a> {
     pub bridge_host: Option<&'a BridgeHost>,
     pub runner: &'a dyn CommandRunner,
     pub confirmation: Confirmation,
+    pub probe: &'a dyn ToolProbe,
+    pub home_dir: Option<&'a Path>,
 }
 
 /// Technology-specific adapter seam behind `ProfileRegistry`.
@@ -36,6 +49,13 @@ pub trait ProfileAdapter: Send + Sync {
         params: Value,
         ctx: &ActionContext<'_>,
     ) -> Result<Value>;
+    fn recon_probe(
+        &self,
+        _ctx: &ActionContext<'_>,
+        _triage: &TriageResult,
+    ) -> Result<ReconProbeOutput> {
+        Ok(ReconProbeOutput::default())
+    }
 }
 
 /// Registry mapping `Subprofile` identifiers to their active `ProfileAdapter`.
@@ -122,4 +142,17 @@ pub(crate) fn require_bridge_host<'a>(
         tool: tool.to_string(),
         message: format!("Python bridge host is required for '{tool}'"),
     })
+}
+
+pub(crate) fn resolve_target_path(ctx: &ActionContext<'_>, override_path: Option<&str>) -> PathBuf {
+    let raw = override_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.project.target.location);
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        ctx.workspace_root.join(path)
+    }
 }
