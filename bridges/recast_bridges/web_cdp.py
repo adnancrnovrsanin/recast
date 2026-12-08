@@ -231,7 +231,27 @@ def _capture_playwright(
         }
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=headless)
+        try:
+            browser = pw.chromium.launch(headless=headless)
+        except BridgeError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            lower = msg.lower()
+            if any(
+                needle in lower
+                for needle in (
+                    "executable doesn't exist",
+                    "playwright install",
+                    "browser has not been found",
+                    "failed to launch",
+                )
+            ):
+                raise BridgeError(
+                    "missing_dependency",
+                    f"playwright chromium browser is unavailable; run 'python -m playwright install chromium': {msg}",
+                ) from exc
+            raise BridgeError("navigation_failed", f"playwright launch failed: {msg}") from exc
         try:
             context = browser.new_context(**context_kwargs)
             page = context.new_page()
@@ -248,6 +268,10 @@ def _capture_playwright(
                 if capture_storage
                 else {}
             )
+        except BridgeError:
+            raise
+        except Exception as exc:
+            raise BridgeError("navigation_failed", f"playwright navigation failed: {exc}") from exc
         finally:
             browser.close()
 

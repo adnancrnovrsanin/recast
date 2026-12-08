@@ -193,7 +193,7 @@ impl CommandRunner for CaptureRunner {
 }
 
 #[test]
-fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
+fn setup_web_installs_mitmproxy_and_playwright_chromium_in_venv_without_global_npm_playwright() {
     let home = TempDir::new().unwrap();
     let npm_cmd = home.path().join("nodejs").join("npm.cmd");
     let probe = FakeProbe(HashMap::from([
@@ -203,7 +203,7 @@ fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
     ]));
     let runner = CaptureRunner(Mutex::new(Vec::new()));
 
-    // Dry-run plans autonomous mitmproxy install in ~/.recast/venv without confirmation gate.
+    // Dry-run plans autonomous mitmproxy, Python playwright, and chromium install in ~/.recast/venv.
     let dry_report = run_setup(
         &SetupOptions {
             profile: "web".into(),
@@ -228,8 +228,22 @@ fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
         mitm_action.command.iter().map(String::as_str).collect::<Vec<_>>()[1..],
         ["-m", "pip", "install", "mitmproxy"]
     );
+    let chromium_dry = dry_report
+        .actions
+        .iter()
+        .find(|a| a.id == "install_playwright_chromium")
+        .expect("web setup should plan install_playwright_chromium");
+    assert!(!chromium_dry.requires_confirmation && !chromium_dry.executed);
+    assert_eq!(
+        chromium_dry.command.iter().map(String::as_str).collect::<Vec<_>>()[1..],
+        ["-m", "playwright", "install", "chromium"]
+    );
+    assert!(
+        !dry_report.actions.iter().any(|a| a.id == "install_playwright"),
+        "web setup must not schedule global npm install -g playwright"
+    );
 
-    // Real execution with approve_pkg_manager: true installs mitmproxy and wraps npm.cmd via cmd /C on Windows.
+    // Real execution installs mitmproxy, Python playwright, and Chromium autonomously in ~/.recast/venv.
     let report = run_setup(
         &SetupOptions {
             profile: "web".into(),
@@ -245,25 +259,24 @@ fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
     )
     .unwrap();
     assert!(report.actions.iter().any(|a| a.id == "install_mitmproxy" && a.executed));
+    assert!(report.actions.iter().any(|a| a.id == "install_python_playwright" && a.executed));
+    assert!(report
+        .actions
+        .iter()
+        .any(|a| a.id == "install_playwright_chromium" && a.executed));
 
     let calls = runner.0.lock().unwrap();
     assert!(calls.iter().any(|(prog, args)| {
         prog.ends_with("python.exe") && args == &["-m", "pip", "install", "mitmproxy"]
     }));
-    let npm_call = calls
-        .iter()
-        .find(|(_, args)| args.iter().any(|a| a == "playwright"))
-        .expect("playwright npm call should be executed");
-    assert_eq!(npm_call.0, "cmd");
-    assert_eq!(
-        npm_call.1,
-        vec![
-            "/C".to_string(),
-            npm_cmd.to_string_lossy().into_owned(),
-            "install".to_string(),
-            "-g".to_string(),
-            "playwright".to_string(),
-        ]
+    assert!(calls.iter().any(|(prog, args)| {
+        prog.ends_with("python.exe") && args == &["-m", "playwright", "install", "chromium"]
+    }));
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, args)| args.iter().any(|a| a == "-g") && args.iter().any(|a| a == "playwright")),
+        "global npm install -g playwright must not be invoked"
     );
 }
 
@@ -274,11 +287,13 @@ fn doctor_and_setup_prefer_windows_cmd_shim_over_extensionless_posix_shim() {
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
-    // Extensionless POSIX shim (like nvm4w's npm) alongside npm.cmd in the same directory.
+    // Extensionless POSIX shims alongside .cmd shims in the same directory.
     fs::write(bin_dir.join("npm"), "#!/bin/sh\necho 0.0.0\n").unwrap();
     fs::write(bin_dir.join("npm.cmd"), "@echo off\r\necho 11.20.0\r\n").unwrap();
     fs::write(bin_dir.join("node.cmd"), "@echo off\r\necho v26.13.1\r\n").unwrap();
     fs::write(bin_dir.join("python.cmd"), "@echo off\r\necho Python 3.13.3\r\n").unwrap();
+    fs::write(bin_dir.join("winget"), "#!/bin/sh\necho 0.0.0\n").unwrap();
+    fs::write(bin_dir.join("winget.cmd"), "@echo off\r\necho winget-ok\r\n").unwrap();
 
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let test_path = format!(
@@ -312,26 +327,27 @@ fn doctor_and_setup_prefer_windows_cmd_shim_over_extensionless_posix_shim() {
     );
     assert_eq!(npm["version"].as_str(), Some("11.20.0"));
 
+    // Setup for desktop wraps Windows winget.cmd shim via cmd /C rather than choosing extensionless winget.
     let setup_out = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
         .env("PATH", &test_path)
-        .args(["setup", "--profile", "web", "--dry-run", "--json"])
+        .args(["setup", "--profile", "desktop", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert_eq!(setup_out.status.code(), Some(0));
     let setup: serde_json::Value = serde_json::from_slice(&setup_out.stdout).unwrap();
-    let pw = setup["actions"]
+    let diec = setup["actions"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["id"] == "install_playwright")
+        .find(|a| a["id"] == "install_diec")
         .unwrap();
-    let cmd = pw["command"].as_array().unwrap();
+    let cmd = diec["command"].as_array().unwrap();
     assert_eq!(cmd[0], "cmd");
     assert_eq!(cmd[1], "/C");
-    assert!(cmd[2].as_str().unwrap().to_ascii_lowercase().ends_with("npm.cmd"));
+    assert!(cmd[2].as_str().unwrap().to_ascii_lowercase().ends_with("winget.cmd"));
 }
 
 struct PlaywrightProbe {

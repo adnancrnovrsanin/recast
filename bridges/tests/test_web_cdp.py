@@ -192,3 +192,66 @@ def test_web_cdp_defaults_to_auto_and_falls_back_to_http_when_playwright_missing
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_web_cdp_falls_back_to_http_when_playwright_chromium_binary_missing(
+    tmp_path: Path, monkeypatch
+):
+    import types
+
+    import pytest
+    from recast_bridges.common import BridgeError
+
+    fdir = Path(__file__).resolve().parents[2] / "fixtures/local_http_sqlite"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(fdir / "server.py"),
+            "--db",
+            str(tmp_path / "shop.sqlite"),
+            "--seed",
+            str(fdir / "seed.sql"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    class FakeChromium:
+        def launch(self, headless: bool = True):
+            raise RuntimeError(
+                "BrowserType.launch: Executable doesn't exist at C:\\ms-playwright\\chromium\\chrome.exe\n"
+                "Please run the following command to download new browsers: playwright install"
+            )
+
+    class FakePlaywrightCtx:
+        def __enter__(self):
+            return types.SimpleNamespace(chromium=FakeChromium())
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    fake_pkg = types.ModuleType("playwright")
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: FakePlaywrightCtx()
+    monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    try:
+        ready = proc.stdout.readline().strip()
+        url = ready.split(" ", 1)[1]
+        vault = tmp_path / ".recast/vault"
+
+        # Default backend="auto" falls back cleanly to http when Chromium browser binary is missing.
+        out = inspect_page({"url": url}, vault)
+        assert out["summary"]["backend"] == "http"
+        assert out["summary"]["status_code"] == 200
+
+        # Explicit backend="playwright" maps missing browser binary to missing_dependency.
+        with pytest.raises(BridgeError) as exc_info:
+            inspect_page({"url": url, "backend": "playwright"}, vault)
+        assert exc_info.value.error_code == "missing_dependency"
+        assert "playwright install chromium" in exc_info.value.message
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

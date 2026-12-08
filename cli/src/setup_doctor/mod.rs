@@ -473,12 +473,6 @@ fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<S
             "-e".into(),
         ]),
         ("node", "macos") => Some(vec!["brew".into(), "install".into(), "node".into()]),
-        ("playwright", _) => Some(vec![
-            "npm".into(),
-            "install".into(),
-            "-g".into(),
-            "playwright".into(),
-        ]),
         _ => None,
     }
 }
@@ -747,6 +741,33 @@ pub fn run_setup(
                 note,
             });
         }
+
+        let program = venv_python.to_string_lossy().into_owned();
+        let chromium_args = vec![
+            "-m".to_string(),
+            "playwright".to_string(),
+            "install".to_string(),
+            "chromium".to_string(),
+        ];
+        let (executed, note) = if opts.dry_run {
+            (false, Some("dry-run: skipped execution".to_string()))
+        } else {
+            run_setup_command(runner, &program, &chromium_args, home_dir)?;
+            (true, None)
+        };
+        let mut command = vec![program];
+        command.extend(chromium_args);
+        actions.push(SetupAction {
+            id: "install_playwright_chromium".to_string(),
+            description: format!(
+                "Install Playwright Chromium browser in {}",
+                venv_dir.display()
+            ),
+            command,
+            requires_confirmation: false,
+            executed,
+            note,
+        });
     }
 
     let mut warnings = Vec::new();
@@ -856,9 +877,10 @@ mod tests {
         .unwrap();
 
         let calls = runner.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 3); // venv create + pip install bridges + pip install mitmproxy; brew/npm were NOT executed
+        assert_eq!(calls.len(), 4); // venv create + pip install bridges[web] + pip install mitmproxy + playwright install chromium; brew was NOT executed
         assert!(calls[1].contains(&"pip".to_string()));
         assert!(calls[2].contains(&"mitmproxy".to_string()));
+        assert!(calls[3].contains(&"chromium".to_string()));
         assert!(rep.actions.iter().any(|a| a.requires_confirmation && !a.executed));
 
         let runner2 = RecordingRunner::new();
@@ -878,7 +900,8 @@ mod tests {
         .unwrap();
         let calls2 = runner2.calls.lock().unwrap().clone();
         assert!(calls2.iter().any(|c| c[0] == "brew"));
-        assert!(calls2.iter().any(|c| c[0] == "npm"));
+        assert!(!calls2.iter().any(|c| c[0] == "npm"));
+        assert!(calls2.iter().any(|c| c.contains(&"chromium".to_string())));
         assert!(rep2.actions.iter().filter(|a| a.requires_confirmation).all(|a| a.executed));
     }
 
