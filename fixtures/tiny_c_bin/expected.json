@@ -1,0 +1,22 @@
+{
+  "magic": "RECAST_FIXTURE_MAGIC_V1",
+  "algorithm": "RECAST_CROWN_ALGO",
+  "seed_u32": 1513920023,
+  "vectors": [
+    {
+      "input": "",
+      "checksum_hex": "0x5a3c9617",
+      "checksum_u32": 1513920023
+    },
+    {
+      "input": "hello",
+      "checksum_hex": "0x220744c6",
+      "checksum_u32": 570901702
+    },
+    {
+      "input": "RECAST_FIXTURE_MAGIC_V1",
+      "checksum_hex": "0xd72bf68c",
+      "checksum_u32": 3609982604
+    }
+  ]
+}

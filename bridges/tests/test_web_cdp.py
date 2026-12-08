@@ -1,0 +1,144 @@
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+from recast_bridges.web_cdp import inspect_page
+
+
+def _run_web_cdp_cli(payload: dict) -> tuple[int, dict]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.run(
+        [sys.executable, "-m", "recast_bridges.web_cdp"],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_web_cdp_captures_local_http_sqlite_fixture_into_vault(tmp_path: Path):
+    fdir = Path(__file__).resolve().parents[2] / "fixtures/local_http_sqlite"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(fdir / "server.py"),
+            "--db",
+            str(tmp_path / "shop.sqlite"),
+            "--seed",
+            str(fdir / "seed.sql"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = proc.stdout.readline().strip()
+        assert ready.startswith("READY http://127.0.0.1:")
+        out = inspect_page(
+            {"url": ready.split(" ", 1)[1], "capture_storage": True},
+            tmp_path / ".recast/vault",
+            backend="http",
+        )
+        assert out["summary"]["status_code"] == 200 and "Fixture Shop" in out["summary"]["title"]
+        assert any(a["kind"] == "dom_snapshot" for a in out["vault_artifacts"])
+        assert all((tmp_path / a["vault_path"]).is_file() for a in out["vault_artifacts"])
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_web_cdp_cli_honors_params_backend_and_captures_cookies_and_ax_tree(tmp_path: Path):
+    fdir = Path(__file__).resolve().parents[2] / "fixtures/local_http_sqlite"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(fdir / "server.py"),
+            "--db",
+            str(tmp_path / "shop.sqlite"),
+            "--seed",
+            str(fdir / "seed.sql"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = proc.stdout.readline().strip()
+        url = ready.split(" ", 1)[1]
+        vault = tmp_path / ".recast/vault"
+
+        code, res = _run_web_cdp_cli(
+            {
+                "action": "inspect",
+                "params": {"url": url, "backend": "http", "capture_storage": True},
+                "vault_dir": str(vault),
+            }
+        )
+        assert code == 0 and res["ok"] is True
+        assert res["summary"]["backend"] == "http"
+        assert res["summary"]["cookie_count"] == 1
+        kinds = {a["kind"] for a in res["vault_artifacts"]}
+        assert {"dom_snapshot", "ax_tree", "web_storage"}.issubset(kinds)
+
+        storage_art = next(a for a in res["vault_artifacts"] if a["kind"] == "web_storage")
+        storage_doc = json.loads((tmp_path / storage_art["vault_path"]).read_text(encoding="utf-8"))
+        assert storage_doc["cookies"][0]["name"] == "fixture_session"
+
+        code, bad = _run_web_cdp_cli({"action": "unknown", "params": {}, "vault_dir": str(vault)})
+        assert code == 2 and bad["ok"] is False and bad["error_code"] == "unknown_action"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_local_http_sqlite_checkout_mutates_sqlite_db(tmp_path: Path):
+    fdir = Path(__file__).resolve().parents[2] / "fixtures/local_http_sqlite"
+    db_path = tmp_path / "shop.sqlite"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(fdir / "server.py"),
+            "--db",
+            str(db_path),
+            "--seed",
+            str(fdir / "seed.sql"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = proc.stdout.readline().strip()
+        url = ready.split(" ", 1)[1]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        with opener.open(f"{url}/api/products", timeout=5) as resp:
+            products = json.loads(resp.read().decode("utf-8"))["items"]
+        assert len(products) == 3 and products[0]["stock"] == 10
+
+        req = urllib.request.Request(
+            f"{url}/api/checkout",
+            data=json.dumps({"product_id": 1, "qty": 2}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=5) as resp:
+            assert resp.status == 201
+            order = json.loads(resp.read().decode("utf-8"))
+        assert order["total_cents"] == 398
+        assert order["remaining_stock"] == 8
+
+        with sqlite3.connect(db_path) as conn:
+            stock = conn.execute("SELECT stock FROM products WHERE id = 1").fetchone()[0]
+            order_count = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        assert stock == 8 and order_count == 1
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
