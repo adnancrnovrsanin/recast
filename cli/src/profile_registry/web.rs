@@ -8,8 +8,8 @@ use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
 use crate::triage::triage_target;
 
 use super::{
-    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, ActionContext,
-    ProfileAdapter,
+    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, require_bridge_host,
+    ActionContext, ProfileAdapter,
 };
 
 const SUPPORTED_ACTIONS: &[&str] = &[
@@ -56,8 +56,9 @@ impl ProfileAdapter for WebAdapter {
                     "inspect live web Target via web_cdp",
                     params.get("url").and_then(|v| v.as_str()),
                 )?;
+                let bridge_host = require_bridge_host(ctx, action)?;
                 let timeout = extract_timeout_secs(&params, 30, 10);
-                let resp = ctx.bridge_host.invoke_one_shot(
+                let resp = bridge_host.invoke_one_shot(
                     ctx.runner,
                     "recast_bridges.web_cdp",
                     "inspect",
@@ -94,8 +95,9 @@ impl ProfileAdapter for WebAdapter {
                     )?;
                 }
 
+                let bridge_host = require_bridge_host(ctx, action)?;
                 let timeout = extract_timeout_secs(&params, 15, 10);
-                let resp = ctx.bridge_host.invoke_one_shot(
+                let resp = bridge_host.invoke_one_shot(
                     ctx.runner,
                     "recast_bridges.web_proxy",
                     &proxy_action,
@@ -174,7 +176,7 @@ mod tests {
             project: &prompt_project,
             workspace_root: dir.path(),
             vault_dir: &dir.path().join(".recast/vault"),
-            bridge_host: &host,
+            bridge_host: Some(&host),
             runner: &runner,
             confirmation: Confirmation::None,
         };

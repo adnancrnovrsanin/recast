@@ -225,3 +225,58 @@ fn web_fixture_cdp_har_sqlite_diff_and_recon_milestone() {
         0
     );
 }
+
+#[test]
+fn recon_skip_bridges_succeeds_even_with_nonexistent_recast_python() {
+    let dir = TempDir::new().unwrap();
+    let bin = dir.path().join("sample.bin");
+    fs::write(
+        &bin,
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3e\x00RECAST_FIXTURE_MAGIC_V1\x00",
+    )
+    .unwrap();
+
+    assert_eq!(
+        recast(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                bin.to_str().unwrap(),
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "sandbox-only",
+                "--profile",
+                "desktop",
+                "--subprofile",
+                "desktop:native",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let missing_py = dir.path().join("nonexistent_python_bin");
+    let out = Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("RECAST_PYTHON", &missing_py)
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .args(["recon", "--skip-bridges", "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["state"]["recon_completed"], true);
+    assert_eq!(parsed["slices"][0]["id"], "s1");
+}

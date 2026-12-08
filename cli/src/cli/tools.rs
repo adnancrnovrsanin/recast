@@ -318,7 +318,7 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
         project: &project,
         workspace_root: store.root(),
         vault_dir: &store.vault_dir(),
-        bridge_host: &bridge_host,
+        bridge_host: Some(&bridge_host),
         runner: &runner,
         confirmation,
     };

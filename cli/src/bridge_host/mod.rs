@@ -73,13 +73,26 @@ impl BridgeHost {
     ) -> Result<Self> {
         if let Some(py) = override_python {
             if !py.as_os_str().is_empty() {
-                return Ok(Self { python_exe: py });
+                let resolved = probe.which(&py.to_string_lossy()).ok_or_else(|| {
+                    RecastError::ToolError {
+                        tool: "python".to_string(),
+                        message: format!("override python executable not found: {}", py.display()),
+                    }
+                })?;
+                return Ok(Self {
+                    python_exe: resolved,
+                });
             }
         }
 
         if let Some(py) = env_python.filter(|v| !v.is_empty()) {
+            let py_str = py.to_string_lossy();
+            let resolved = probe.which(&py_str).ok_or_else(|| RecastError::ToolError {
+                tool: "python".to_string(),
+                message: format!("RECAST_PYTHON executable not found: {py_str}"),
+            })?;
             return Ok(Self {
-                python_exe: PathBuf::from(py),
+                python_exe: resolved,
             });
         }
 
@@ -242,7 +255,11 @@ mod tests {
         fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
         fs::write(&venv_py, b"").unwrap();
 
-        let probe = MapProbe(HashMap::from([("python".into(), PathBuf::from("/usr/bin/python"))]));
+        let probe = MapProbe(HashMap::from([
+            ("python".into(), PathBuf::from("/usr/bin/python")),
+            ("/custom/python".into(), PathBuf::from("/custom/python")),
+            ("/env/python".into(), PathBuf::from("/env/python")),
+        ]));
 
         let h1 = BridgeHost::discover_with_env(
             home.path(),
@@ -268,6 +285,15 @@ mod tests {
         let empty_home = TempDir::new().unwrap();
         let h4 = BridgeHost::discover_with_env(empty_home.path(), None, None, &probe).unwrap();
         assert_eq!(h4.python_exe, PathBuf::from("/usr/bin/python"));
+
+        let err = BridgeHost::discover_with_env(
+            empty_home.path(),
+            None,
+            Some(OsString::from("/missing/python")),
+            &probe,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]

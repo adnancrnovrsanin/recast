@@ -884,25 +884,23 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     };
 
     let runner = OsCommandRunner;
-    let home_dir = resolve_home_dir()?;
-    let bridge_host = BridgeHost::discover(&home_dir, None)?;
     let confirmation = if args.confirm_target_exec {
         Confirmation::ExplicitFlag
     } else {
         Confirmation::None
     };
     let registry = ProfileRegistry::stage1_default();
-    let ctx = ActionContext {
+    let triage_ctx = ActionContext {
         project: &project,
         workspace_root: store.root(),
         vault_dir: &store.vault_dir(),
-        bridge_host: &bridge_host,
+        bridge_host: None,
         runner: &runner,
         confirmation,
     };
 
     let triage = if let Some(adapter) = registry.get(&project.subprofile) {
-        adapter.triage(&ctx)?
+        adapter.triage(&triage_ctx)?
     } else {
         triage_target(&project.target, &runner, store.root())?
     };
@@ -913,9 +911,20 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     let new_slices = build_recon_slices(&draft);
 
     if !args.skip_bridges {
+        let home_dir = resolve_home_dir()?;
+        let bridge_host = BridgeHost::discover(&home_dir, None)?;
+        let bridge_ctx = ActionContext {
+            project: &project,
+            workspace_root: store.root(),
+            vault_dir: &store.vault_dir(),
+            bridge_host: Some(&bridge_host),
+            runner: &runner,
+            confirmation,
+        };
         if triage.subprofile == "web" {
             if let Some(adapter) = registry.get("web") {
-                let res = adapter.execute("web_cdp", json!({"url": project.target.location}), &ctx)?;
+                let res =
+                    adapter.execute("web_cdp", json!({"url": project.target.location}), &bridge_ctx)?;
                 if subsystems.is_empty() {
                     let title = res
                         .pointer("/summary/title")

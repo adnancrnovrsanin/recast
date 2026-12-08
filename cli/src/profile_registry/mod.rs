@@ -19,7 +19,7 @@ pub struct ActionContext<'a> {
     pub project: &'a ProjectConfig,
     pub workspace_root: &'a Path,
     pub vault_dir: &'a Path,
-    pub bridge_host: &'a BridgeHost,
+    pub bridge_host: Option<&'a BridgeHost>,
     pub runner: &'a dyn CommandRunner,
     pub confirmation: Confirmation,
 }
@@ -112,4 +112,14 @@ pub(crate) fn ensure_object_params(params: Value, tool: &str) -> Result<serde_js
             message: format!("params for '{tool}' must be a JSON object"),
         }),
     }
+}
+
+pub(crate) fn require_bridge_host<'a>(
+    ctx: &'a ActionContext<'_>,
+    tool: &str,
+) -> Result<&'a BridgeHost> {
+    ctx.bridge_host.ok_or_else(|| RecastError::ToolError {
+        tool: tool.to_string(),
+        message: format!("Python bridge host is required for '{tool}'"),
+    })
 }
