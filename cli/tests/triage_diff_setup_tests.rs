@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use recast::check_runner::{CommandOutput, CommandRequest, CommandRunner};
@@ -151,4 +152,117 @@ fn cli_doctor_setup_and_diff_commands_emit_json_and_expected_exit_codes() {
     ]);
     assert_eq!(c, 0);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&setup_out).unwrap()["config_saved"], true);
+
+    // Missing --ghidra-dir and --jdk-home must exit 2 (environment/input error), not 1.
+    let (c, err_ghidra) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop",
+        "--ghidra-dir",
+        dir.path().join("no_such_ghidra").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 2);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&err_ghidra).unwrap()["exit_code"], 2);
+
+    let (c, err_jdk) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop",
+        "--jdk-home",
+        dir.path().join("no_such_jdk").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 2);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&err_jdk).unwrap()["exit_code"], 2);
+}
+
+struct CaptureRunner(Mutex<Vec<(String, Vec<String>)>>);
+impl CommandRunner for CaptureRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((req.program.clone(), req.args.clone()));
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
+    let home = TempDir::new().unwrap();
+    let npm_cmd = home.path().join("nodejs").join("npm.cmd");
+    let probe = FakeProbe(HashMap::from([
+        ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+        ("node".into(), (PathBuf::from("node.exe"), "v22.0.0".into())),
+        ("npm".into(), (npm_cmd.clone(), "10.0.0".into())),
+    ]));
+    let runner = CaptureRunner(Mutex::new(Vec::new()));
+
+    // Dry-run plans autonomous mitmproxy install in ~/.recast/venv without confirmation gate.
+    let dry_report = run_setup(
+        &SetupOptions {
+            profile: "web".into(),
+            approve_pkg_manager: false,
+            ghidra_dir: None,
+            jdk_home: None,
+            dry_run: true,
+        },
+        &probe,
+        &runner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+    let mitm_action = dry_report
+        .actions
+        .iter()
+        .find(|a| a.id == "install_mitmproxy")
+        .expect("web setup should plan install_mitmproxy");
+    assert!(!mitm_action.requires_confirmation && !mitm_action.executed);
+    assert_eq!(
+        mitm_action.command.iter().map(String::as_str).collect::<Vec<_>>()[1..],
+        ["-m", "pip", "install", "mitmproxy"]
+    );
+
+    // Real execution with approve_pkg_manager: true installs mitmproxy and wraps npm.cmd via cmd /C on Windows.
+    let report = run_setup(
+        &SetupOptions {
+            profile: "web".into(),
+            approve_pkg_manager: true,
+            ghidra_dir: None,
+            jdk_home: None,
+            dry_run: false,
+        },
+        &probe,
+        &runner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+    assert!(report.actions.iter().any(|a| a.id == "install_mitmproxy" && a.executed));
+
+    let calls = runner.0.lock().unwrap();
+    assert!(calls.iter().any(|(prog, args)| {
+        prog.ends_with("python.exe") && args == &["-m", "pip", "install", "mitmproxy"]
+    }));
+    let npm_call = calls
+        .iter()
+        .find(|(_, args)| args.iter().any(|a| a == "playwright"))
+        .expect("playwright npm call should be executed");
+    assert_eq!(npm_call.0, "cmd");
+    assert_eq!(
+        npm_call.1,
+        vec![
+            "/C".to_string(),
+            npm_cmd.to_string_lossy().into_owned(),
+            "install".to_string(),
+            "-g".to_string(),
+            "playwright".to_string(),
+        ]
+    );
 }

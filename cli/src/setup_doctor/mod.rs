@@ -420,6 +420,36 @@ fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<S
     }
 }
 
+fn resolve_pkg_manager_command(
+    probe: &dyn ToolProbe,
+    cmd: &[String],
+    platform: &str,
+) -> Vec<String> {
+    let Some((prog, rest)) = cmd.split_first() else {
+        return Vec::new();
+    };
+    let resolved_prog = probe
+        .which(prog)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| prog.to_string());
+    let lower = resolved_prog.to_ascii_lowercase();
+    let needs_cmd_wrapper = platform == "windows"
+        && (lower.ends_with(".cmd") || lower.ends_with(".bat") || lower == "npm");
+    if needs_cmd_wrapper {
+        let mut wrapped = Vec::with_capacity(rest.len() + 2);
+        wrapped.push("cmd".to_string());
+        wrapped.push("/C".to_string());
+        wrapped.push(resolved_prog);
+        wrapped.extend(rest.iter().cloned());
+        wrapped
+    } else {
+        let mut out = Vec::with_capacity(rest.len() + 1);
+        out.push(resolved_prog);
+        out.extend(rest.iter().cloned());
+        out
+    }
+}
+
 /// Set up `~/.recast/venv`, optional `bridges` package, and `~/.recast/config.json`.
 /// System package managers (`winget`, `brew`, `npm`) are never executed unless
 /// `opts.approve_pkg_manager == true` and `!opts.dry_run`.
@@ -430,22 +460,24 @@ pub fn run_setup(
     home_dir: &Path,
     repo_bridges_dir: Option<&Path>,
 ) -> Result<SetupReport> {
-    parse_profile(&opts.profile)?;
+    let scope = parse_profile(&opts.profile)?;
     let mut cfg = load_user_config(home_dir)?;
 
     if let Some(ghidra_dir) = &opts.ghidra_dir {
         if !ghidra_dir.is_dir() {
-            return Err(RecastError::NotFound {
-                message: format!("ghidra directory does not exist: {}", ghidra_dir.display()),
-            });
+            return Err(RecastError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("ghidra directory does not exist: {}", ghidra_dir.display()),
+            )));
         }
         cfg.ghidra_install_dir = Some(ghidra_dir.clone());
     }
     if let Some(jdk_home) = &opts.jdk_home {
         if !jdk_home.is_dir() {
-            return Err(RecastError::NotFound {
-                message: format!("jdk directory does not exist: {}", jdk_home.display()),
-            });
+            return Err(RecastError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("jdk directory does not exist: {}", jdk_home.display()),
+            )));
         }
         cfg.jdk_home = Some(jdk_home.clone());
     }
@@ -546,8 +578,42 @@ pub fn run_setup(
     }
 
     let doctor = run_doctor(&opts.profile, probe, home_dir)?;
+    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
+        let mitm_missing = doctor
+            .tools
+            .iter()
+            .any(|t| t.name == "mitmdump" && !t.installed);
+        if mitm_missing {
+            let venv_python = venv_bin_path(&venv_dir, platform, "python");
+            let program = venv_python.to_string_lossy().into_owned();
+            let args = vec![
+                "-m".to_string(),
+                "pip".to_string(),
+                "install".to_string(),
+                "mitmproxy".to_string(),
+            ];
+            let (executed, note) = if opts.dry_run {
+                (false, Some("dry-run: skipped execution".to_string()))
+            } else {
+                run_setup_command(runner, &program, &args, home_dir)?;
+                (true, None)
+            };
+            let mut command = vec![program];
+            command.extend(args);
+            actions.push(SetupAction {
+                id: "install_mitmproxy".to_string(),
+                description: format!("Install mitmproxy in {}", venv_dir.display()),
+                command,
+                requires_confirmation: false,
+                executed,
+                note,
+            });
+        }
+    }
+
     for tool in doctor.tools.iter().filter(|t| !t.installed) {
-        if let Some(cmd) = pkg_manager_command_for_tool(&tool.name, platform) {
+        if let Some(raw_cmd) = pkg_manager_command_for_tool(&tool.name, platform) {
+            let cmd = resolve_pkg_manager_command(probe, &raw_cmd, platform);
             let (executed, note) = if opts.dry_run {
                 (
                     false,
@@ -667,8 +733,9 @@ mod tests {
         .unwrap();
 
         let calls = runner.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 2); // venv create + pip install bridges; brew/npm were NOT executed
+        assert_eq!(calls.len(), 3); // venv create + pip install bridges + pip install mitmproxy; brew/npm were NOT executed
         assert!(calls[1].contains(&"pip".to_string()));
+        assert!(calls[2].contains(&"mitmproxy".to_string()));
         assert!(rep.actions.iter().any(|a| a.requires_confirmation && !a.executed));
 
         let runner2 = RecordingRunner::new();
