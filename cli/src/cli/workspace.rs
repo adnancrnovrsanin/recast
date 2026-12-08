@@ -220,14 +220,14 @@ pub struct StudyFinishArgs {
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Target profile scope: desktop, web, or all
+    /// Target profile or subprofile scope (desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, or all)
     #[arg(long, default_value = "all")]
     pub profile: String,
 }
 
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// Target profile scope: desktop, web, or all
+    /// Target profile or subprofile scope (desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, or all)
     #[arg(long, default_value = "all")]
     pub profile: String,
 
@@ -242,6 +242,10 @@ pub struct SetupArgs {
     /// Path to an existing JDK home directory
     #[arg(long = "jdk-home")]
     pub jdk_home: Option<PathBuf>,
+
+    /// Path to an existing CFR decompiler JAR file
+    #[arg(long = "cfr-jar")]
+    pub cfr_jar: Option<PathBuf>,
 
     /// Path to Recast Python bridges/ directory (containing pyproject.toml)
     #[arg(long = "bridges-dir")]
@@ -356,6 +360,7 @@ pub(crate) fn cmd_setup(store: &StateStore, args: SetupArgs) -> Result<CommandOu
         approve_pkg_manager: args.yes_pkg_mgr,
         ghidra_dir: args.ghidra_dir,
         jdk_home: args.jdk_home,
+        cfr_jar: args.cfr_jar,
         dry_run: args.dry_run,
     };
     let report = run_setup(&opts, &probe, &runner, &home_dir, bridges_dir.as_deref())?;

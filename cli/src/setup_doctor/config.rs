@@ -17,6 +17,8 @@ pub struct UserConfig {
     pub ghidra_install_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jdk_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfr_jar: Option<PathBuf>,
 }
 
 impl Default for UserConfig {
@@ -26,6 +28,7 @@ impl Default for UserConfig {
             venv_dir: None,
             ghidra_install_dir: None,
             jdk_home: None,
+            cfr_jar: None,
         }
     }
 }

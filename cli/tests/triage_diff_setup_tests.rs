@@ -28,6 +28,18 @@ impl ToolProbe for FakeProbe {
     fn platform(&self) -> &str { "windows" }
 }
 
+struct EnvPlatformProbe {
+    bins: HashMap<String, (PathBuf, String)>,
+    env: HashMap<String, String>,
+    platform: &'static str,
+}
+impl ToolProbe for EnvPlatformProbe {
+    fn which(&self, bin: &str) -> Option<PathBuf> { self.bins.get(bin).map(|(p, _)| p.clone()) }
+    fn version_output(&self, bin: &str, _: &[&str]) -> Option<String> { self.bins.get(bin).map(|(_, v)| v.clone()) }
+    fn platform(&self) -> &str { self.platform }
+    fn env_var(&self, name: &str) -> Option<String> { self.env.get(name).cloned() }
+}
+
 #[test]
 fn binary_triage_fallback_handles_elf_pe_macho_and_macos_app_bundle() {
     let dir = TempDir::new().unwrap();
@@ -81,7 +93,7 @@ fn doctor_reports_fixes_and_setup_gates_pkg_mgr_and_saves_ghidra_jdk_paths() {
 
     let (ghidra, jdk) = (home.path().join("ghidra"), home.path().join("jdk"));
     fs::create_dir_all(&ghidra).unwrap(); fs::create_dir_all(&jdk).unwrap();
-    let report = run_setup(&SetupOptions { profile: "desktop".into(), approve_pkg_manager: false, ghidra_dir: Some(ghidra.clone()), jdk_home: Some(jdk.clone()), dry_run: true }, &probe, &OkRunner, home.path(), None).unwrap();
+    let report = run_setup(&SetupOptions { profile: "desktop".into(), approve_pkg_manager: false, ghidra_dir: Some(ghidra.clone()), jdk_home: Some(jdk.clone()), cfr_jar: None, dry_run: true }, &probe, &OkRunner, home.path(), None).unwrap();
     assert!(report.config_saved && report.actions.iter().any(|a| a.requires_confirmation && !a.executed));
     let saved = load_user_config(home.path()).unwrap();
     assert_eq!((saved.ghidra_install_dir.as_deref(), saved.jdk_home.as_deref()), (Some(ghidra.as_path()), Some(jdk.as_path())));
@@ -175,6 +187,88 @@ fn cli_doctor_setup_and_diff_commands_emit_json_and_expected_exit_codes() {
     ]);
     assert_eq!(c, 2);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&err_jdk).unwrap()["exit_code"], 2);
+
+    // Stage 1 config.json lacking `cfr_jar` loads cleanly and omits `cfr_jar` when saved as None.
+    let stage1_cfg = dir.path().join(".recast").join("config.json");
+    let raw_stage1 = fs::read_to_string(&stage1_cfg).unwrap();
+    assert!(!raw_stage1.contains("cfr_jar"), "None cfr_jar must be omitted: {raw_stage1}");
+    fs::write(
+        &stage1_cfg,
+        format!("{{\"schema_version\":1,\"ghidra_install_dir\":{}}}\n", serde_json::to_string(&ghidra).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(load_user_config(dir.path()).unwrap().cfr_jar, None);
+
+    let cfr_jar = dir.path().join("cfr.jar");
+    fs::write(&cfr_jar, b"PK\x03\x04dummy").unwrap();
+    let (c, cfr_out) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop:java",
+        "--cfr-jar",
+        cfr_jar.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(c, 0, "stdout: {cfr_out}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&cfr_out).unwrap()["config_saved"], true);
+    assert_eq!(load_user_config(dir.path()).unwrap().cfr_jar.as_deref(), Some(cfr_jar.as_path()));
+
+    let (c, err_cfr) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop:java",
+        "--cfr-jar",
+        dir.path().join("no_such_cfr.jar").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 2);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&err_cfr).unwrap()["exit_code"], 2);
+
+    let cfr_dir = dir.path().join("cfr_cli_dir");
+    fs::create_dir_all(&cfr_dir).unwrap();
+    let (c, err_cfr_dir) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop:java",
+        "--cfr-jar",
+        cfr_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 2);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&err_cfr_dir).unwrap()["exit_code"], 2);
+
+    // Real OsToolProbe::env_var picks up RECAST_CFR_JAR when set and ignores empty values.
+    let env_home = TempDir::new().unwrap();
+    let empty_bin = env_home.path().join("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let doc_with_env = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(env_home.path())
+        .env("HOME", env_home.path())
+        .env("USERPROFILE", env_home.path())
+        .env("PATH", &empty_bin)
+        .env("RECAST_CFR_JAR", &cfr_jar)
+        .args(["doctor", "--profile", "desktop:java", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(doc_with_env.status.code(), Some(1)); // python/jdk absent on empty PATH, cfr present
+    let doc_with_env_json: serde_json::Value = serde_json::from_slice(&doc_with_env.stdout).unwrap();
+    let cfr_tool = doc_with_env_json["tools"].as_array().unwrap().iter().find(|t| t["name"] == "cfr").unwrap();
+    assert_eq!(cfr_tool["installed"], true);
+    assert_eq!(cfr_tool["path"].as_str(), Some(cfr_jar.to_str().unwrap()));
+
+    let doc_empty_env = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(env_home.path())
+        .env("HOME", env_home.path())
+        .env("USERPROFILE", env_home.path())
+        .env("PATH", &empty_bin)
+        .env("RECAST_CFR_JAR", "")
+        .args(["doctor", "--profile", "desktop:java", "--json"])
+        .output()
+        .unwrap();
+    let doc_empty_json: serde_json::Value = serde_json::from_slice(&doc_empty_env.stdout).unwrap();
+    let cfr_empty = doc_empty_json["tools"].as_array().unwrap().iter().find(|t| t["name"] == "cfr").unwrap();
+    assert_eq!(cfr_empty["installed"], false);
 }
 
 struct CaptureRunner(Mutex<Vec<(String, Vec<String>)>>);
@@ -210,6 +304,7 @@ fn setup_web_installs_mitmproxy_and_playwright_chromium_in_venv_without_global_n
             approve_pkg_manager: false,
             ghidra_dir: None,
             jdk_home: None,
+            cfr_jar: None,
             dry_run: true,
         },
         &probe,
@@ -250,6 +345,7 @@ fn setup_web_installs_mitmproxy_and_playwright_chromium_in_venv_without_global_n
             approve_pkg_manager: true,
             ghidra_dir: None,
             jdk_home: None,
+            cfr_jar: None,
             dry_run: false,
         },
         &probe,
@@ -402,6 +498,7 @@ fn setup_installs_profile_bridges_extras_and_python_playwright_and_doctor_probes
                 approve_pkg_manager: false,
                 ghidra_dir: None,
                 jdk_home: None,
+                cfr_jar: None,
                 dry_run: true,
             },
             &probe,
@@ -430,6 +527,7 @@ fn setup_installs_profile_bridges_extras_and_python_playwright_and_doctor_probes
             approve_pkg_manager: false,
             ghidra_dir: None,
             jdk_home: None,
+            cfr_jar: None,
             dry_run: false,
         },
         &probe,
@@ -542,4 +640,298 @@ fn cli_setup_discovers_bridges_from_external_workspace_and_honors_explicit_bridg
         arg_spec.ends_with("bridges[desktop,web]"),
         "expected discovered bridges[desktop,web], got {arg_spec}"
     );
+}
+
+#[test]
+fn doctor_scopes_required_tools_per_subprofile_and_preserves_aggregates() {
+    let home = TempDir::new().unwrap();
+    let probe = EnvPlatformProbe {
+        bins: HashMap::from([("python".into(), (PathBuf::from("python"), "Python 3.13.3".into()))]),
+        env: HashMap::new(),
+        platform: "windows",
+    };
+
+    let req = |scope| {
+        run_doctor(scope, &probe, home.path())
+            .unwrap()
+            .tools
+            .into_iter()
+            .filter(|t| t.required)
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+    };
+    let all_names = |scope| {
+        run_doctor(scope, &probe, home.path())
+            .unwrap()
+            .tools
+            .into_iter()
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(req("desktop:native"), vec!["python", "diec"]);
+    assert_eq!(req("desktop:dotnet"), vec!["python", "ilspycmd"]);
+    assert_eq!(req("desktop:java"), vec!["python", "jdk", "cfr"]);
+    assert_eq!(req("desktop:electron"), vec!["python"]);
+    assert_eq!(req("desktop:pyinstaller"), vec!["python"]);
+    assert_eq!(req("web"), vec!["python", "node", "npm"]);
+    assert_eq!(req("desktop"), vec!["python", "diec"]);
+    assert_eq!(req("all"), vec!["python", "diec", "node", "npm"]);
+
+    assert_eq!(all_names("desktop:native"), vec!["python", "diec", "ghidra", "jdk", "rea", "tshark"]);
+    assert_eq!(all_names("desktop:dotnet"), vec!["python", "ilspycmd", "dotnet", "tshark"]);
+    assert_eq!(all_names("desktop:java"), vec!["python", "jdk", "cfr", "tshark"]);
+    assert_eq!(all_names("desktop:electron"), vec!["python", "node", "playwright", "tshark"]);
+    assert_eq!(all_names("desktop:pyinstaller"), vec!["python", "pycdc", "tshark"]);
+    assert_eq!(all_names("web"), vec!["python", "node", "npm", "playwright", "mitmdump", "tshark"]);
+    assert_eq!(
+        all_names("desktop"),
+        vec!["python", "diec", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "node", "playwright", "pycdc", "tshark"]
+    );
+    assert_eq!(
+        all_names("all"),
+        vec!["python", "diec", "node", "npm", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "playwright", "mitmdump", "pycdc", "tshark"]
+    );
+
+    assert!(run_doctor("desktop:electron", &probe, home.path()).unwrap().ok);
+    assert!(run_doctor("desktop:pyinstaller", &probe, home.path()).unwrap().ok);
+    assert!(!run_doctor("desktop:dotnet", &probe, home.path()).unwrap().ok);
+    assert!(!run_doctor("desktop:java", &probe, home.path()).unwrap().ok);
+
+    let jar = home.path().join("cfr-0.152.jar");
+    fs::write(&jar, b"PK\x03\x04dummy").unwrap();
+    let env_probe = EnvPlatformProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            ("java".into(), (PathBuf::from("java"), "openjdk 21".into())),
+        ]),
+        env: HashMap::from([("RECAST_CFR_JAR".into(), jar.to_string_lossy().into_owned())]),
+        platform: "windows",
+    };
+    let java_doc = run_doctor("desktop:java", &env_probe, home.path()).unwrap();
+    assert!(java_doc.ok);
+    assert!(java_doc
+        .tools
+        .iter()
+        .any(|t| t.name == "cfr" && t.installed && t.path.as_deref() == Some(jar.as_path())));
+
+    // A directory or missing path in RECAST_CFR_JAR must not count as installed.
+    let bad_dir = home.path().join("cfr_dir");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let bad_env_probe = EnvPlatformProbe {
+        bins: env_probe.bins.clone(),
+        env: HashMap::from([("RECAST_CFR_JAR".into(), bad_dir.to_string_lossy().into_owned())]),
+        platform: "windows",
+    };
+    let bad_java_doc = run_doctor("desktop:java", &bad_env_probe, home.path()).unwrap();
+    assert!(!bad_java_doc.ok);
+    assert!(bad_java_doc.tools.iter().any(|t| t.name == "cfr" && !t.installed));
+
+    // `cfr` on PATH also satisfies desktop:java even without RECAST_CFR_JAR or cfg.cfr_jar.
+    let bin_probe = EnvPlatformProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            ("java".into(), (PathBuf::from("java"), "openjdk 21".into())),
+            ("cfr".into(), (PathBuf::from("cfr"), "CFR 0.152".into())),
+        ]),
+        env: HashMap::new(),
+        platform: "macos",
+    };
+    let bin_java_doc = run_doctor("desktop:java", &bin_probe, home.path()).unwrap();
+    assert!(bin_java_doc.ok);
+    assert!(bin_java_doc
+        .tools
+        .iter()
+        .any(|t| t.name == "cfr" && t.installed && t.version.as_deref() == Some("CFR 0.152")));
+}
+
+#[test]
+fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
+    let home = TempDir::new().unwrap();
+    let probe_mac = EnvPlatformProbe {
+        bins: HashMap::from([("python".into(), (PathBuf::from("python"), "Python 3.13.3".into()))]),
+        env: HashMap::new(),
+        platform: "macos",
+    };
+    let missing_cfr = home.path().join("missing-cfr.jar");
+    let dir_cfr = home.path().join("cfr_is_dir");
+    fs::create_dir_all(&dir_cfr).unwrap();
+
+    let opts_missing_cfr = SetupOptions {
+        profile: "desktop:java".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: Some(missing_cfr),
+        dry_run: true,
+    };
+    let opts_dir_cfr = SetupOptions {
+        profile: "desktop:java".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: Some(dir_cfr),
+        dry_run: true,
+    };
+    assert_eq!(
+        run_setup(&opts_missing_cfr, &probe_mac, &OkRunner, home.path(), None)
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    assert_eq!(
+        run_setup(&opts_dir_cfr, &probe_mac, &OkRunner, home.path(), None)
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+
+    let cfr = home.path().join("cfr.jar");
+    fs::write(&cfr, b"PK\x03\x04dummy").unwrap();
+    let opts_valid_cfr_dry = SetupOptions {
+        profile: "desktop:java".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: Some(cfr.clone()),
+        dry_run: true,
+    };
+    let java_rep = run_setup(&opts_valid_cfr_dry, &probe_mac, &OkRunner, home.path(), None).unwrap();
+    assert!(java_rep.config_saved);
+    assert_eq!(
+        load_user_config(home.path()).unwrap().cfr_jar.as_deref(),
+        Some(cfr.as_path())
+    );
+    // Persisted cfg.cfr_jar must satisfy run_doctor("desktop:java", ...) even without RECAST_CFR_JAR.
+    let java_doc = run_doctor("desktop:java", &probe_mac, home.path()).unwrap();
+    assert!(java_doc
+        .tools
+        .iter()
+        .any(|t| t.name == "cfr" && t.installed && t.path.as_deref() == Some(cfr.as_path())));
+
+    // desktop:electron installs [desktop,web] + Playwright Chromium without mitmproxy.
+    let bridges = home.path().join("bridges");
+    fs::create_dir_all(&bridges).unwrap();
+    let runner = CaptureRunner(Mutex::new(Vec::new()));
+    let opts_electron = SetupOptions {
+        profile: "desktop:electron".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: None,
+        dry_run: false,
+    };
+    let el_rep = run_setup(&opts_electron, &probe_mac, &runner, home.path(), Some(&bridges)).unwrap();
+    assert!(el_rep
+        .actions
+        .iter()
+        .find(|a| a.id == "install_bridges")
+        .unwrap()
+        .command
+        .last()
+        .unwrap()
+        .ends_with("[desktop,web]"));
+    assert!(el_rep
+        .actions
+        .iter()
+        .any(|a| a.id == "install_playwright_chromium" && a.executed));
+    assert!(!el_rep.actions.iter().any(|a| a.id == "install_mitmproxy"));
+
+    // desktop:dotnet gates `dotnet tool install -g ilspycmd` behind approve_pkg_manager.
+    let runner_dn = CaptureRunner(Mutex::new(Vec::new()));
+    let opts_dotnet_unapproved = SetupOptions {
+        profile: "desktop:dotnet".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: None,
+        dry_run: false,
+    };
+    let opts_dotnet_approved = SetupOptions {
+        approve_pkg_manager: true,
+        ..opts_dotnet_unapproved.clone()
+    };
+    let dn_no = run_setup(&opts_dotnet_unapproved, &probe_mac, &runner_dn, home.path(), None).unwrap();
+    assert!(dn_no
+        .actions
+        .iter()
+        .any(|a| a.id == "install_ilspycmd" && a.requires_confirmation && !a.executed));
+    let dn_yes = run_setup(&opts_dotnet_approved, &probe_mac, &runner_dn, home.path(), None).unwrap();
+    assert!(dn_yes.actions.iter().any(|a| {
+        a.id == "install_ilspycmd"
+            && a.executed
+            && a.command
+                .ends_with(&["tool".into(), "install".into(), "-g".into(), "ilspycmd".into()])
+    }));
+
+    // desktop:native plans gated install_rea and install_tshark.
+    let runner_nat = CaptureRunner(Mutex::new(Vec::new()));
+    let opts_native_dry = SetupOptions {
+        profile: "desktop:native".into(),
+        approve_pkg_manager: false,
+        ghidra_dir: None,
+        jdk_home: None,
+        cfr_jar: None,
+        dry_run: true,
+    };
+    let nat = run_setup(&opts_native_dry, &probe_mac, &runner_nat, home.path(), None).unwrap();
+    assert!(nat
+        .actions
+        .iter()
+        .any(|a| a.id == "install_rea" && a.requires_confirmation && !a.executed));
+    assert!(nat
+        .actions
+        .iter()
+        .any(|a| a.id == "install_tshark" && a.requires_confirmation && !a.executed));
+
+    // Fresh home without cfr_jar: macOS desktop:java plans gated brew install cfr-decompiler,
+    // and Windows desktop:native plans winget install for tshark and npm install for rea.
+    let fresh_home = TempDir::new().unwrap();
+    let java_mac_dry = run_setup(
+        &SetupOptions {
+            profile: "desktop:java".into(),
+            approve_pkg_manager: false,
+            ghidra_dir: None,
+            jdk_home: None,
+            cfr_jar: None,
+            dry_run: true,
+        },
+        &probe_mac,
+        &OkRunner,
+        fresh_home.path(),
+        None,
+    )
+    .unwrap();
+    assert!(java_mac_dry.actions.iter().any(|a| {
+        a.id == "install_cfr"
+            && a.requires_confirmation
+            && !a.executed
+            && a.command == vec!["brew", "install", "cfr-decompiler"]
+    }));
+
+    let probe_win = EnvPlatformProbe {
+        bins: HashMap::from([("python".into(), (PathBuf::from("python"), "Python 3.13.3".into()))]),
+        env: HashMap::new(),
+        platform: "windows",
+    };
+    let nat_win_dry = run_setup(&opts_native_dry, &probe_win, &OkRunner, fresh_home.path(), None).unwrap();
+    assert!(nat_win_dry.actions.iter().any(|a| {
+        a.id == "install_tshark"
+            && a.requires_confirmation
+            && !a.executed
+            && a.command
+                == vec![
+                    "winget",
+                    "install",
+                    "--id",
+                    "WiresharkFoundation.Wireshark",
+                    "-e"
+                ]
+    }));
+    assert!(nat_win_dry.actions.iter().any(|a| {
+        a.id == "install_rea"
+            && a.requires_confirmation
+            && !a.executed
+            && a.command == vec!["cmd", "/C", "npm", "install", "-g", "rea-agents"]
+    }));
 }

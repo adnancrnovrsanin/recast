@@ -16,6 +16,10 @@ pub trait ToolProbe: Send + Sync {
     fn which(&self, bin: &str) -> Option<PathBuf>;
     fn version_output(&self, bin: &str, args: &[&str]) -> Option<String>;
     fn platform(&self) -> &str;
+    /// Read an environment variable for tool path fallbacks (e.g. `RECAST_CFR_JAR`).
+    fn env_var(&self, _name: &str) -> Option<String> {
+        None
+    }
     fn check_python_import(&self, python_exe: &Path, module: &str) -> bool {
         if !python_exe.is_file() {
             return false;
@@ -114,6 +118,10 @@ impl ToolProbe for OsToolProbe {
             "linux"
         }
     }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        env::var(name).ok().filter(|v| !v.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +155,7 @@ pub struct SetupOptions {
     pub approve_pkg_manager: bool,
     pub ghidra_dir: Option<PathBuf>,
     pub jdk_home: Option<PathBuf>,
+    pub cfr_jar: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -175,18 +184,30 @@ pub struct SetupReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileScope {
-    Desktop,
+    DesktopNative,
+    DesktopDotnet,
+    DesktopJava,
+    DesktopElectron,
+    DesktopPyinstaller,
     Web,
+    Desktop,
     All,
 }
 
 fn parse_profile(profile: &str) -> Result<ProfileScope> {
     match profile {
-        "desktop" | "desktop:native" => Ok(ProfileScope::Desktop),
+        "desktop:native" => Ok(ProfileScope::DesktopNative),
+        "desktop:dotnet" => Ok(ProfileScope::DesktopDotnet),
+        "desktop:java" => Ok(ProfileScope::DesktopJava),
+        "desktop:electron" => Ok(ProfileScope::DesktopElectron),
+        "desktop:pyinstaller" => Ok(ProfileScope::DesktopPyinstaller),
         "web" => Ok(ProfileScope::Web),
+        "desktop" => Ok(ProfileScope::Desktop),
         "all" => Ok(ProfileScope::All),
         _ => Err(RecastError::SchemaInvalid {
-            message: format!("unsupported profile '{profile}'; expected desktop, web, or all"),
+            message: format!(
+                "unsupported profile '{profile}'; expected desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, or all"
+            ),
         }),
     }
 }
@@ -252,6 +273,354 @@ fn platform_pkg_fix(platform: &str, win_cmd: &str, mac_cmd: &str, fallback: &str
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolId {
+    Python,
+    Diec,
+    Ghidra,
+    Jdk,
+    Rea,
+    Dotnet,
+    Ilspycmd,
+    Cfr,
+    Node,
+    Npm,
+    Playwright,
+    Mitmdump,
+    Pycdc,
+    Tshark,
+}
+
+fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
+    match scope {
+        ProfileScope::DesktopNative => &[
+            (ToolId::Python, true),
+            (ToolId::Diec, true),
+            (ToolId::Ghidra, false),
+            (ToolId::Jdk, false),
+            (ToolId::Rea, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::DesktopDotnet => &[
+            (ToolId::Python, true),
+            (ToolId::Ilspycmd, true),
+            (ToolId::Dotnet, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::DesktopJava => &[
+            (ToolId::Python, true),
+            (ToolId::Jdk, true),
+            (ToolId::Cfr, true),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::DesktopElectron => &[
+            (ToolId::Python, true),
+            (ToolId::Node, false),
+            (ToolId::Playwright, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::DesktopPyinstaller => &[
+            (ToolId::Python, true),
+            (ToolId::Pycdc, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::Web => &[
+            (ToolId::Python, true),
+            (ToolId::Node, true),
+            (ToolId::Npm, true),
+            (ToolId::Playwright, false),
+            (ToolId::Mitmdump, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::Desktop => &[
+            (ToolId::Python, true),
+            (ToolId::Diec, true),
+            (ToolId::Ghidra, false),
+            (ToolId::Jdk, false),
+            (ToolId::Rea, false),
+            (ToolId::Dotnet, false),
+            (ToolId::Ilspycmd, false),
+            (ToolId::Cfr, false),
+            (ToolId::Node, false),
+            (ToolId::Playwright, false),
+            (ToolId::Pycdc, false),
+            (ToolId::Tshark, false),
+        ],
+        ProfileScope::All => &[
+            (ToolId::Python, true),
+            (ToolId::Diec, true),
+            (ToolId::Node, true),
+            (ToolId::Npm, true),
+            (ToolId::Ghidra, false),
+            (ToolId::Jdk, false),
+            (ToolId::Rea, false),
+            (ToolId::Dotnet, false),
+            (ToolId::Ilspycmd, false),
+            (ToolId::Cfr, false),
+            (ToolId::Playwright, false),
+            (ToolId::Mitmdump, false),
+            (ToolId::Pycdc, false),
+            (ToolId::Tshark, false),
+        ],
+    }
+}
+
+fn status_from_path(
+    name: &str,
+    category: &str,
+    required: bool,
+    path: Option<PathBuf>,
+    version: Option<String>,
+    fix: String,
+) -> ToolStatus {
+    let installed = path.is_some();
+    ToolStatus {
+        name: name.to_string(),
+        category: category.to_string(),
+        required,
+        installed,
+        path,
+        version,
+        fix: if installed { None } else { Some(fix) },
+    }
+}
+
+fn check_catalog_tool(
+    tool: ToolId,
+    required: bool,
+    scope: ProfileScope,
+    probe: &dyn ToolProbe,
+    cfg: &config::UserConfig,
+    venv_dir: &Path,
+    platform: &str,
+) -> ToolStatus {
+    match tool {
+        ToolId::Python => check_tool(
+            probe,
+            ToolSpec {
+                name: "python",
+                category: "core",
+                required,
+                bins: &["python", "python3"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install Python.Python.3.13",
+                    "brew install python",
+                    "Install Python 3.11+ via your system package manager",
+                ),
+            },
+        ),
+        ToolId::Diec => check_tool(
+            probe,
+            ToolSpec {
+                name: "diec",
+                category: "desktop",
+                required,
+                bins: &["diec"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install horsicq.DetectItEasy",
+                    "brew install detect-it-easy",
+                    "Install Detect It Easy CLI (diec) from https://github.com/horsicq/DIE-engine/releases",
+                ),
+            },
+        ),
+        ToolId::Ghidra => {
+            let ghidra_path = cfg
+                .ghidra_install_dir
+                .clone()
+                .filter(|p| p.is_dir())
+                .or_else(|| probe.which("ghidraRun"));
+            status_from_path(
+                "ghidra",
+                "desktop",
+                required,
+                ghidra_path,
+                None,
+                "Install Ghidra and configure via: recast setup --ghidra-dir <path>".to_string(),
+            )
+        }
+        ToolId::Jdk => {
+            let (jdk_path, jdk_ver) = match cfg.jdk_home.clone().filter(|p| p.is_dir()) {
+                Some(dir) => (Some(dir), None),
+                None => probe_binary(probe, &["java"], &["-version"]),
+            };
+            status_from_path(
+                "jdk",
+                "desktop",
+                required,
+                jdk_path,
+                jdk_ver,
+                "Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string(),
+            )
+        }
+        ToolId::Rea => check_tool(
+            probe,
+            ToolSpec {
+                name: "rea",
+                category: "desktop",
+                required,
+                bins: &["rea"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Install rea-agents via npm: npm install -g rea-agents".to_string(),
+            },
+        ),
+        ToolId::Dotnet => check_tool(
+            probe,
+            ToolSpec {
+                name: "dotnet",
+                category: "desktop",
+                required,
+                bins: &["dotnet"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install Microsoft.DotNet.SDK.8",
+                    "brew install dotnet",
+                    "Install .NET SDK from https://dotnet.microsoft.com/",
+                ),
+            },
+        ),
+        ToolId::Ilspycmd => check_tool(
+            probe,
+            ToolSpec {
+                name: "ilspycmd",
+                category: "desktop",
+                required,
+                bins: &["ilspycmd"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Install ILSpy CLI via .NET tool: dotnet tool install -g ilspycmd".to_string(),
+            },
+        ),
+        ToolId::Cfr => {
+            let (mut cfr_path, cfr_ver) = probe_binary(probe, &["cfr"], &["--version"]);
+            if cfr_path.is_none() {
+                cfr_path = cfg.cfr_jar.clone().filter(|p| p.is_file()).or_else(|| {
+                    probe
+                        .env_var("RECAST_CFR_JAR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file())
+                });
+            }
+            let fix = if platform == "macos" {
+                "Install via Homebrew (brew install cfr-decompiler) or configure cfr.jar via: recast setup --cfr-jar <path>".to_string()
+            } else {
+                "Download cfr.jar (https://www.benf.org/other/cfr/) and configure via: recast setup --cfr-jar <path>".to_string()
+            };
+            status_from_path("cfr", "desktop", required, cfr_path, cfr_ver, fix)
+        }
+        ToolId::Node => check_tool(
+            probe,
+            ToolSpec {
+                name: "node",
+                category: "web",
+                required,
+                bins: &["node"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install OpenJS.NodeJS.LTS",
+                    "brew install node",
+                    "Install Node.js LTS from https://nodejs.org/",
+                ),
+            },
+        ),
+        ToolId::Npm => check_tool(
+            probe,
+            ToolSpec {
+                name: "npm",
+                category: "web",
+                required,
+                bins: &["npm"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Included with Node.js".to_string(),
+            },
+        ),
+        ToolId::Playwright => {
+            let venv_python = venv_bin_path(venv_dir, platform, "python");
+            let py_pw_installed =
+                venv_python.is_file() && probe.check_python_import(&venv_python, "playwright");
+            let py_pw_version = if py_pw_installed {
+                probe.version_output(
+                    &venv_python.to_string_lossy(),
+                    &[
+                        "-c",
+                        "import importlib.metadata\ntry:\n print(importlib.metadata.version('playwright'))\nexcept Exception:\n pass",
+                    ],
+                )
+            } else {
+                None
+            };
+            let setup_profile = if scope == ProfileScope::DesktopElectron {
+                "desktop:electron"
+            } else {
+                "web"
+            };
+            status_from_path(
+                "playwright",
+                "web",
+                required,
+                py_pw_installed.then_some(venv_python),
+                py_pw_version,
+                format!(
+                    "Install Python Playwright in ~/.recast/venv via: recast setup --profile {setup_profile}"
+                ),
+            )
+        }
+        ToolId::Mitmdump => check_tool(
+            probe,
+            ToolSpec {
+                name: "mitmdump",
+                category: "web",
+                required,
+                bins: &["mitmdump"],
+                version_args: &["--version"],
+                venv_candidate: Some(venv_bin_path(venv_dir, platform, "mitmdump")),
+                fix: "Install mitmproxy in ~/.recast/venv via: recast setup --profile web".to_string(),
+            },
+        ),
+        ToolId::Pycdc => check_tool(
+            probe,
+            ToolSpec {
+                name: "pycdc",
+                category: "desktop",
+                required,
+                bins: &["pycdc"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Install pycdc (https://github.com/zrax/pycdc) or rely on Python dis/xdis fallback".to_string(),
+            },
+        ),
+        ToolId::Tshark => check_tool(
+            probe,
+            ToolSpec {
+                name: "tshark",
+                category: "network",
+                required,
+                bins: &["tshark"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install WiresharkFoundation.Wireshark",
+                    "brew install wireshark",
+                    "Install tshark (Wireshark CLI) via your system package manager",
+                ),
+            },
+        ),
+    }
+}
+
 /// Inspect installed tools, `~/.recast/venv`, and `~/.recast/config.json` for `profile`.
 pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Result<DoctorReport> {
     let scope = parse_profile(profile)?;
@@ -263,157 +632,12 @@ pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Resu
         .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
     let venv_exists = venv_dir.is_dir();
 
-    let mut tools = Vec::new();
-    tools.push(check_tool(
-        probe,
-        ToolSpec {
-            name: "python",
-            category: "core",
-            required: true,
-            bins: &["python", "python3"],
-            version_args: &["--version"],
-            venv_candidate: None,
-            fix: platform_pkg_fix(
-                &platform,
-                "winget install Python.Python.3.13",
-                "brew install python",
-                "Install Python 3.11+ via your system package manager",
-            ),
-        },
-    ));
-
-    if matches!(scope, ProfileScope::Desktop | ProfileScope::All) {
-        tools.push(check_tool(
-            probe,
-            ToolSpec {
-                name: "diec",
-                category: "desktop",
-                required: true,
-                bins: &["diec"],
-                version_args: &["--version"],
-                venv_candidate: None,
-                fix: platform_pkg_fix(
-                    &platform,
-                    "winget install horsicq.DetectItEasy",
-                    "brew install detect-it-easy",
-                    "Install Detect It Easy CLI (diec) from https://github.com/horsicq/DIE-engine/releases",
-                ),
-            },
-        ));
-
-        let ghidra_path = cfg
-            .ghidra_install_dir
-            .clone()
-            .filter(|p| p.is_dir())
-            .or_else(|| probe.which("ghidraRun"));
-        let ghidra_installed = ghidra_path.is_some();
-        tools.push(ToolStatus {
-            name: "ghidra".to_string(),
-            category: "desktop".to_string(),
-            required: false,
-            installed: ghidra_installed,
-            path: ghidra_path,
-            version: None,
-            fix: if ghidra_installed {
-                None
-            } else {
-                Some("Install Ghidra and configure via: recast setup --ghidra-dir <path>".to_string())
-            },
-        });
-
-        let (jdk_path, jdk_ver) = match cfg.jdk_home.clone().filter(|p| p.is_dir()) {
-            Some(dir) => (Some(dir), None),
-            None => probe_binary(probe, &["java"], &["-version"]),
-        };
-        let jdk_installed = jdk_path.is_some();
-        tools.push(ToolStatus {
-            name: "jdk".to_string(),
-            category: "desktop".to_string(),
-            required: false,
-            installed: jdk_installed,
-            path: jdk_path,
-            version: jdk_ver,
-            fix: if jdk_installed {
-                None
-            } else {
-                Some("Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string())
-            },
-        });
-    }
-
-    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
-        tools.push(check_tool(
-            probe,
-            ToolSpec {
-                name: "node",
-                category: "web",
-                required: true,
-                bins: &["node"],
-                version_args: &["--version"],
-                venv_candidate: None,
-                fix: platform_pkg_fix(
-                    &platform,
-                    "winget install OpenJS.NodeJS.LTS",
-                    "brew install node",
-                    "Install Node.js LTS from https://nodejs.org/",
-                ),
-            },
-        ));
-        tools.push(check_tool(
-            probe,
-            ToolSpec {
-                name: "npm",
-                category: "web",
-                required: true,
-                bins: &["npm"],
-                version_args: &["--version"],
-                venv_candidate: None,
-                fix: "Included with Node.js".to_string(),
-            },
-        ));
-        let venv_python = venv_bin_path(&venv_dir, &platform, "python");
-        let py_pw_installed =
-            venv_python.is_file() && probe.check_python_import(&venv_python, "playwright");
-        let py_pw_version = if py_pw_installed {
-            probe.version_output(
-                &venv_python.to_string_lossy(),
-                &[
-                    "-c",
-                    "import importlib.metadata\ntry:\n print(importlib.metadata.version('playwright'))\nexcept Exception:\n pass",
-                ],
-            )
-        } else {
-            None
-        };
-        tools.push(ToolStatus {
-            name: "playwright".to_string(),
-            category: "web".to_string(),
-            required: false,
-            installed: py_pw_installed,
-            path: py_pw_installed.then_some(venv_python),
-            version: py_pw_version,
-            fix: if py_pw_installed {
-                None
-            } else {
-                Some(
-                    "Install Python Playwright in ~/.recast/venv via: recast setup --profile web"
-                        .to_string(),
-                )
-            },
-        });
-        tools.push(check_tool(
-            probe,
-            ToolSpec {
-                name: "mitmdump",
-                category: "web",
-                required: false,
-                bins: &["mitmdump"],
-                version_args: &["--version"],
-                venv_candidate: Some(venv_bin_path(&venv_dir, &platform, "mitmdump")),
-                fix: "Install mitmproxy in ~/.recast/venv via: recast setup --profile web".to_string(),
-            },
-        ));
-    }
+    let tools: Vec<ToolStatus> = scope_catalog(scope)
+        .iter()
+        .map(|&(tool, required)| {
+            check_catalog_tool(tool, required, scope, probe, &cfg, &venv_dir, &platform)
+        })
+        .collect();
 
     let ok = tools.iter().filter(|t| t.required).all(|t| t.installed);
     Ok(DoctorReport {
@@ -473,6 +697,28 @@ fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<S
             "-e".into(),
         ]),
         ("node", "macos") => Some(vec!["brew".into(), "install".into(), "node".into()]),
+        ("ilspycmd", _) => Some(vec![
+            "dotnet".into(),
+            "tool".into(),
+            "install".into(),
+            "-g".into(),
+            "ilspycmd".into(),
+        ]),
+        ("rea", _) => Some(vec![
+            "npm".into(),
+            "install".into(),
+            "-g".into(),
+            "rea-agents".into(),
+        ]),
+        ("tshark", "windows") => Some(vec![
+            "winget".into(),
+            "install".into(),
+            "--id".into(),
+            "WiresharkFoundation.Wireshark".into(),
+            "-e".into(),
+        ]),
+        ("tshark", "macos") => Some(vec!["brew".into(), "install".into(), "wireshark".into()]),
+        ("cfr", "macos") => Some(vec!["brew".into(), "install".into(), "cfr-decompiler".into()]),
         _ => None,
     }
 }
@@ -541,6 +787,15 @@ pub fn run_setup(
         }
         cfg.jdk_home = Some(jdk_home.clone());
     }
+    if let Some(cfr_jar) = &opts.cfr_jar {
+        if !cfr_jar.is_file() {
+            return Err(RecastError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cfr jar does not exist: {}", cfr_jar.display()),
+            )));
+        }
+        cfg.cfr_jar = Some(cfr_jar.clone());
+    }
 
     let venv_dir = cfg
         .venv_dir
@@ -548,8 +803,10 @@ pub fn run_setup(
         .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
     cfg.venv_dir = Some(venv_dir.clone());
 
-    let should_save_cfg =
-        !opts.dry_run || opts.ghidra_dir.is_some() || opts.jdk_home.is_some();
+    let should_save_cfg = !opts.dry_run
+        || opts.ghidra_dir.is_some()
+        || opts.jdk_home.is_some()
+        || opts.cfr_jar.is_some();
     if should_save_cfg {
         save_user_config(home_dir, &cfg)?;
     }
@@ -613,9 +870,13 @@ pub fn run_setup(
         let venv_python = venv_bin_path(&venv_dir, platform, "python");
         let program = venv_python.to_string_lossy().into_owned();
         let extra = match scope {
-            ProfileScope::Desktop => "[desktop]",
+            ProfileScope::Desktop
+            | ProfileScope::DesktopNative
+            | ProfileScope::DesktopDotnet
+            | ProfileScope::DesktopJava
+            | ProfileScope::DesktopPyinstaller => "[desktop]",
             ProfileScope::Web => "[web]",
-            ProfileScope::All => "[desktop,web]",
+            ProfileScope::DesktopElectron | ProfileScope::All => "[desktop,web]",
         };
         let editable_spec = format!("{}{}", bridges_dir.to_string_lossy(), extra);
         let args = vec![
@@ -706,7 +967,10 @@ pub fn run_setup(
         }
     }
 
-    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
+    if matches!(
+        scope,
+        ProfileScope::Web | ProfileScope::DesktopElectron | ProfileScope::All
+    ) {
         let playwright_installed = doctor
             .tools
             .iter()
@@ -867,6 +1131,7 @@ mod tests {
                 approve_pkg_manager: false,
                 ghidra_dir: None,
                 jdk_home: None,
+                cfr_jar: None,
                 dry_run: false,
             },
             &probe,
@@ -890,6 +1155,7 @@ mod tests {
                 approve_pkg_manager: true,
                 ghidra_dir: None,
                 jdk_home: None,
+                cfr_jar: None,
                 dry_run: false,
             },
             &probe,
