@@ -617,6 +617,72 @@ fn vault_io_rejects_path_traversal_and_symlink_escapes() {
     assert_eq!(resp["summary"]["count"], 1);
 }
 
+fn create_test_dir_symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let resolved = if target.is_relative() {
+                link.parent().unwrap().join(target)
+            } else {
+                target.to_path_buf()
+            };
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &resolved.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed creating symlink or junction at {}", link.display());
+        }
+    }
+}
+
+#[test]
+fn vault_io_rejects_ancestor_symlinks_and_popped_symlink_escapes() {
+    let outside = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+
+    // Bypass 1: existing escaping ancestor symlink `sub -> outside` even when `..` pops `sub`.
+    create_test_dir_symlink(outside.path(), &root.path().join("sub"));
+    assert!(matches!(
+        resolve_safe_extract_path(root.path(), "sub/file.txt").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(root.path(), "sub/link", "../foo").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(root.path(), "other_link", "sub/file.txt").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+
+    // Bypass 2: existing internal depth-aliasing symlink `a/up -> ..` (resolves inside root).
+    fs::create_dir_all(root.path().join("a")).unwrap();
+    create_test_dir_symlink(Path::new(".."), &root.path().join("a/up"));
+    assert!(matches!(
+        resolve_safe_extract_path(root.path(), "a/up/file.txt").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(root.path(), "a/up/escape", "../../outside").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+
+    // Normal existing subdirectory remains allowed.
+    fs::create_dir_all(root.path().join("real_sub")).unwrap();
+    assert!(resolve_safe_extract_path(root.path(), "real_sub/ok.txt").is_ok());
+    assert!(validate_symlink_target(root.path(), "real_sub/link", "../sibling/ok.txt").is_ok());
+}
+
 #[test]
 fn adapters_expose_shared_actions_and_web_recon_probe() {
     let dir = TempDir::new().unwrap();

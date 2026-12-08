@@ -56,16 +56,29 @@ fn check_existing_ancestors_within(
     })?;
 
     let mut cur = root.to_path_buf();
-    for seg in segments {
+    for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
-            Ok(_) => {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(RecastError::PathTraversal {
+                        message: format!(
+                            "path '{raw_label}' traverses existing symlink '{}'",
+                            cur.display()
+                        ),
+                    });
+                }
                 let canon_cur = fs::canonicalize(&cur).map_err(|_| RecastError::PathTraversal {
                     message: format!(
                         "dangling or unreadable symlink while resolving '{raw_label}'"
                     ),
                 })?;
-                if !canon_cur.starts_with(&canon_root) {
+                if !canon_cur.starts_with(&canon_root)
+                    || canon_cur
+                        .strip_prefix(&canon_root)
+                        .ok()
+                        .is_none_or(|rel| rel.components().count() != idx + 1)
+                {
                     return Err(RecastError::PathTraversal {
                         message: format!("path '{raw_label}' escapes destination root"),
                     });
@@ -201,6 +214,7 @@ pub fn resolve_safe_extract_path(dest_root: &Path, raw_entry: &str) -> Result<Pa
 /// Validate that a symlink at `link_rel` pointing to `target` stays strictly inside `dest_root`.
 pub fn validate_symlink_target(dest_root: &Path, link_rel: &str, target: &str) -> Result<()> {
     let link_segments = validate_archive_entry_path(link_rel)?;
+    check_existing_ancestors_within(dest_root, &link_segments, link_rel)?;
     if target.is_empty()
         || target.contains('\0')
         || target.starts_with('/')
