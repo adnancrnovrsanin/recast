@@ -280,3 +280,59 @@ fn recon_skip_bridges_succeeds_even_with_nonexistent_recast_python() {
     assert_eq!(parsed["state"]["recon_completed"], true);
     assert_eq!(parsed["slices"][0]["id"], "s1");
 }
+
+#[test]
+fn web_recon_without_skip_bridges_falls_back_to_http_when_playwright_absent() {
+    let dir = TempDir::new().unwrap();
+    let fdir = root().join("fixtures/local_http_sqlite");
+    let db = dir.path().join("shop.sqlite");
+    let mut srv = Command::new(py())
+        .args([
+            fdir.join("server.py").to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--seed",
+            fdir.join("seed.sql").to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(srv.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let _guard = ServerGuard(srv);
+    let url = ready.trim().strip_prefix("READY ").unwrap().to_string();
+
+    assert_eq!(
+        recast(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                &url,
+                "--kind",
+                "web",
+                "--mode",
+                "migration",
+                "--isolation",
+                "legacy-port",
+                "--trust",
+                "trusted",
+                "--profile",
+                "web",
+                "--subprofile",
+                "web",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (c, out, err) = recast(dir.path(), &["recon", "--json"]);
+    assert_eq!(c, 0, "stdout: {out}\nstderr: {err}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["recon"]["subsystems"][0]["name"], "web_surface");
+}

@@ -142,3 +142,53 @@ def test_local_http_sqlite_checkout_mutates_sqlite_db(tmp_path: Path):
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_web_cdp_defaults_to_auto_and_falls_back_to_http_when_playwright_missing(
+    tmp_path: Path, monkeypatch
+):
+    import builtins
+
+    import pytest
+    from recast_bridges.common import BridgeError
+
+    fdir = Path(__file__).resolve().parents[2] / "fixtures/local_http_sqlite"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(fdir / "server.py"),
+            "--db",
+            str(tmp_path / "shop.sqlite"),
+            "--seed",
+            str(fdir / "seed.sql"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    real_import = builtins.__import__
+
+    def no_playwright_import(name, *args, **kwargs):
+        if name == "playwright" or name.startswith("playwright."):
+            raise ImportError("playwright disabled in test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_playwright_import)
+    try:
+        ready = proc.stdout.readline().strip()
+        url = ready.split(" ", 1)[1]
+        vault = tmp_path / ".recast/vault"
+
+        # Omitted backend ("auto") falls back to http and succeeds.
+        out = inspect_page({"url": url}, vault)
+        assert out["summary"]["backend"] == "http"
+        assert out["summary"]["status_code"] == 200
+        assert any(a["kind"] == "dom_snapshot" for a in out["vault_artifacts"])
+
+        # Explicit backend="playwright" still fails cleanly with missing_dependency.
+        with pytest.raises(BridgeError) as exc_info:
+            inspect_page({"url": url, "backend": "playwright"}, vault)
+        assert exc_info.value.error_code == "missing_dependency"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

@@ -270,8 +270,8 @@ def inspect_page(
 ) -> dict[str, Any]:
     """Capture DOM HTML, accessibility tree, screenshot, and storage into the Vault."""
     url = _validate_url(params.get("url"))
-    selected_backend = backend if backend is not None else params.get("backend", "playwright")
-    if selected_backend not in {"playwright", "http"}:
+    selected_backend = backend if backend is not None else params.get("backend", "auto")
+    if selected_backend not in {"auto", "playwright", "http"}:
         raise BridgeError("invalid_params", f"unsupported web_cdp backend: {selected_backend!r}")
 
     timeout_secs = float(params.get("timeout_secs", DEFAULT_TIMEOUT_SECS))
@@ -280,9 +280,20 @@ def inspect_page(
 
     capture_storage = bool(params.get("capture_storage", True))
     if selected_backend == "http":
+        used_backend = "http"
         captured = _capture_http(url, timeout_secs, capture_storage)
-    else:
+    elif selected_backend == "playwright":
+        used_backend = "playwright"
         captured = _capture_playwright(url, params, timeout_secs, capture_storage)
+    else:
+        try:
+            captured = _capture_playwright(url, params, timeout_secs, capture_storage)
+            used_backend = "playwright"
+        except BridgeError as exc:
+            if exc.error_code != "missing_dependency":
+                raise
+            used_backend = "http"
+            captured = _capture_http(url, timeout_secs, capture_storage)
 
     parsed_final = urlsplit(captured["final_url"])
     stem = safe_label(f"{parsed_final.netloc}_{parsed_final.path or 'root'}", "page")
@@ -335,7 +346,7 @@ def inspect_page(
             "url": captured["final_url"],
             "status_code": captured["status_code"],
             "title": captured["title"],
-            "backend": selected_backend,
+            "backend": used_backend,
             "cookie_count": len(captured["cookies"]),
             "local_storage_keys": sorted(captured["local_storage"].keys()),
             "artifact_count": len(artifacts),
