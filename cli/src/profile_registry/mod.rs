@@ -81,6 +81,18 @@ impl ProfileRegistry {
         reg
     }
 
+    /// Build the Stage 2 default registry containing all six runtime adapters.
+    pub fn default_registry() -> Self {
+        let mut reg = Self::new();
+        reg.register(Box::new(desktop_native::DesktopNativeAdapter));
+        reg.register(Box::new(dotnet_ilspy::DesktopDotnetAdapter));
+        reg.register(Box::new(java_cfr::DesktopJavaAdapter));
+        reg.register(Box::new(electron_asar::DesktopElectronAdapter));
+        reg.register(Box::new(pyinstaller::DesktopPyinstallerAdapter));
+        reg.register(Box::new(web::WebAdapter));
+        reg
+    }
+
     pub fn register(&mut self, adapter: Box<dyn ProfileAdapter>) {
         self.adapters.insert(adapter.subprofile(), adapter);
     }

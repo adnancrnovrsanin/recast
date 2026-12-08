@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::bridge_host::{BridgeHost, ghidra_client::GhidraClient};
+use crate::bridge_host::BridgeHost;
 use crate::check_runner::{run_slice_checks, OsCommandRunner};
 use crate::error::{RecastError, Result};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
@@ -16,7 +16,6 @@ use crate::schema::slice::{
     UiCheckBlock, Viewport,
 };
 use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHEMA_VERSION};
-use crate::setup_doctor::config::load_user_config;
 use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
 use crate::triage::triage_target;
@@ -1103,6 +1102,44 @@ fn build_recon_slices(draft: &ReconDraftInput) -> Vec<SliceRecord> {
     vec![SliceRecord::planned("s1", "core", 1, vec![])]
 }
 
+/// Resolve effective `(profile, subprofile, auto_bound)` during `Recon`.
+///
+/// Auto-binds generic `""`, `"generic"`, or `"desktop"` `project_subprofile` values to
+/// `triaged_subprofile` whenever it is registered in `registry` (promoting `"generic"`/`""`
+/// `project_profile` to `"desktop"` for `desktop:*` or `"web"` for `web`), while keeping
+/// explicit `--subprofile` overrides intact.
+pub fn resolve_recon_subprofile(
+    project_profile: &str,
+    project_subprofile: &str,
+    triaged_subprofile: &str,
+    registry: &ProfileRegistry,
+) -> (String, String, bool) {
+    let trimmed_sub = project_subprofile.trim();
+    let is_generic_sub = matches!(trimmed_sub, "" | "generic" | "desktop");
+    if !is_generic_sub || registry.get(triaged_subprofile).is_none() {
+        return (
+            project_profile.to_string(),
+            project_subprofile.to_string(),
+            false,
+        );
+    }
+
+    let trimmed_prof = project_profile.trim();
+    let bound_profile = if matches!(trimmed_prof, "" | "generic") {
+        if triaged_subprofile.starts_with("desktop:") || triaged_subprofile == "desktop" {
+            "desktop".to_string()
+        } else if triaged_subprofile == "web" || triaged_subprofile.starts_with("web:") {
+            "web".to_string()
+        } else {
+            project_profile.to_string()
+        }
+    } else {
+        project_profile.to_string()
+    };
+
+    (bound_profile, triaged_subprofile.to_string(), true)
+}
+
 pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOutput> {
     let project = store.load_project()?;
     let initial_state = store.load_state()?;
@@ -1134,7 +1171,7 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     } else {
         Confirmation::None
     };
-    let registry = ProfileRegistry::stage1_default();
+    let registry = ProfileRegistry::default_registry();
     let triage_ctx = ActionContext {
         project: &project,
         workspace_root: store.root(),
@@ -1152,6 +1189,18 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         triage_target(&project.target, &runner, store.root())?
     };
 
+    let (bound_profile, bound_subprofile, auto_bound) = resolve_recon_subprofile(
+        &project.profile,
+        &project.subprofile,
+        &triage.subprofile,
+        &registry,
+    );
+    let mut effective_project = project.clone();
+    if auto_bound {
+        effective_project.profile = bound_profile.clone();
+        effective_project.subprofile = bound_subprofile.clone();
+    }
+
     let mut subsystems = draft.subsystems.clone().unwrap_or_default();
     let mut dependencies = draft.dependencies.clone().unwrap_or_default();
     let crown_jewels = draft.crown_jewels.clone().unwrap_or_default();
@@ -1159,98 +1208,24 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
 
     if !args.skip_bridges {
         let home_dir = resolve_home_dir()?;
-        let bridge_host = BridgeHost::discover(&home_dir, None)?;
-        let bridge_ctx = ActionContext {
-            project: &project,
+        let bridge_host = BridgeHost::discover(&home_dir, None).ok();
+        let probe_ctx = ActionContext {
+            project: &effective_project,
             workspace_root: store.root(),
             vault_dir: &store.vault_dir(),
-            bridge_host: Some(&bridge_host),
+            bridge_host: bridge_host.as_ref(),
             runner: &runner,
             confirmation,
             probe: &probe,
             home_dir: Some(&home_dir),
         };
-        if triage.subprofile == "web" {
-            if let Some(adapter) = registry.get("web") {
-                let res =
-                    adapter.execute("web_cdp", json!({"url": project.target.location}), &bridge_ctx)?;
-                if subsystems.is_empty() {
-                    let title = res
-                        .pointer("/summary/title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Web Application");
-                    let url = res
-                        .pointer("/summary/url")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&project.target.location);
-                    subsystems.push(SubsystemSummary {
-                        name: "web_surface".to_string(),
-                        summary: format!("Inspected page '{title}'"),
-                        entry_points: vec![url.to_string()],
-                    });
-                }
+        if let Some(adapter) = registry.get(&effective_project.subprofile) {
+            let probed = adapter.recon_probe(&probe_ctx, &triage)?;
+            if subsystems.is_empty() {
+                subsystems = probed.subsystems;
             }
-        } else if triage.subprofile == "desktop:native" {
-            let user_cfg = load_user_config(&home_dir).unwrap_or_default();
-            let target_path = {
-                let loc = PathBuf::from(&project.target.location);
-                if loc.is_absolute() {
-                    loc
-                } else {
-                    store.root().join(loc)
-                }
-            };
-            let runtime_path = store.recast_dir().join("runtime").join("ghidra.json");
-            let client = GhidraClient::new(
-                &runtime_path,
-                store.recast_dir().join("cache").join("ghidra"),
-                store.vault_dir(),
-                &bridge_host.python_exe,
-                "pyghidra",
-            );
-            let daemon_ready = if client.status()?.is_some() {
-                true
-            } else if user_cfg.ghidra_install_dir.as_ref().is_some_and(|p| p.is_dir())
-                && target_path.is_file()
-            {
-                client.ensure_started(&target_path, 1800).is_ok()
-            } else {
-                false
-            };
-
-            if daemon_ready {
-                if subsystems.is_empty() {
-                    if let Ok(funcs) = client.query("list_functions", json!({"limit": 20})) {
-                        let entries = funcs
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|item| item.get("name").and_then(Value::as_str))
-                                    .map(String::from)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        subsystems.push(SubsystemSummary {
-                            name: "binary_core".to_string(),
-                            summary: format!("Discovered {} function(s) via Ghidra", entries.len()),
-                            entry_points: entries,
-                        });
-                    }
-                }
-                if dependencies.is_empty() {
-                    if let Ok(imports) = client.query("list_imports", json!({"limit": 100})) {
-                        if let Some(items) = imports.get("items").and_then(Value::as_array) {
-                            for item in items {
-                                if let Some(lib) = item.get("library").and_then(Value::as_str) {
-                                    if !lib.is_empty() && !dependencies.iter().any(|d| d == lib) {
-                                        dependencies.push(lib.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if dependencies.is_empty() {
+                dependencies = probed.dependencies;
             }
         }
     }
@@ -1285,6 +1260,10 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
             return Err(RecastError::InvalidTransition {
                 message: "recon has already been completed".to_string(),
             });
+        }
+        if auto_bound {
+            snap.project.profile = bound_profile.clone();
+            snap.project.subprofile = bound_subprofile.clone();
         }
         workflow_engine::start_recon(&mut snap.state, &run_id, &start_now)?;
         let project_cfg = snap.project.clone();

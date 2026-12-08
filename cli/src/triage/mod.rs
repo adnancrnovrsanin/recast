@@ -29,18 +29,25 @@ fn parse_diec_output(raw_stdout: &str, target_path: &Path) -> Option<TriageResul
         .get("filetype")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-    let format = normalize_diec_format(filetype);
+    let diec_format = normalize_diec_format(filetype);
 
     let mut compiler_or_runtime: Option<String> = None;
-    let mut is_dotnet = false;
+    let mut diec_is_dotnet = false;
+    let mut diec_is_pyinstaller = false;
+    let mut diec_is_electron = false;
     if let Some(values) = detect.get("values").and_then(|v| v.as_array()) {
         for entry in values {
             let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name.to_ascii_lowercase().contains(".net")
-                || name.to_ascii_lowercase().contains("dotnet")
-            {
-                is_dotnet = true;
+            let name_lower = name.to_ascii_lowercase();
+            if name_lower.contains(".net") || name_lower.contains("dotnet") {
+                diec_is_dotnet = true;
+            }
+            if name_lower.contains("pyinstaller") {
+                diec_is_pyinstaller = true;
+            }
+            if name_lower.contains("electron") {
+                diec_is_electron = true;
             }
             if compiler_or_runtime.is_none()
                 && (entry_type.eq_ignore_ascii_case("compiler")
@@ -53,19 +60,67 @@ fn parse_diec_output(raw_stdout: &str, target_path: &Path) -> Option<TriageResul
     }
 
     let header_fallback = binary_headers::inspect_binary_headers(target_path).ok();
+    let header_subprofile = header_fallback.as_ref().map(|h| h.subprofile.as_str());
+
+    let subprofile = if header_subprofile == Some("desktop:electron") || diec_is_electron {
+        "desktop:electron"
+    } else if header_subprofile == Some("desktop:java") {
+        "desktop:java"
+    } else if header_subprofile == Some("desktop:pyinstaller") || diec_is_pyinstaller {
+        "desktop:pyinstaller"
+    } else if header_subprofile == Some("desktop:dotnet") || diec_is_dotnet {
+        "desktop:dotnet"
+    } else {
+        "desktop:native"
+    }
+    .to_string();
+
+    let format = match header_fallback.as_ref() {
+        Some(hdr)
+            if hdr.format != "unknown"
+                && (matches!(diec_format.as_str(), "unknown" | "zip" | "binary" | "data")
+                    || (subprofile == "desktop:java"
+                        && matches!(
+                            hdr.format.as_str(),
+                            "jar" | "war" | "ear" | "java-class"
+                        ))
+                    || (subprofile == "desktop:electron" && hdr.format == "asar")) =>
+        {
+            hdr.format.clone()
+        }
+        _ => diec_format,
+    };
+
     let arch = header_fallback
         .as_ref()
         .map(|h| h.arch.clone())
         .unwrap_or_else(|| "unknown".to_string());
     let bundle_id = header_fallback.as_ref().and_then(|h| h.bundle_id.clone());
-    let subprofile = if is_dotnet
-        || header_fallback
-            .as_ref()
-            .is_some_and(|h| h.subprofile == "desktop:dotnet")
-    {
-        "desktop:dotnet".to_string()
-    } else {
-        "desktop:native".to_string()
+
+    let compiler_or_runtime = match subprofile.as_str() {
+        "desktop:electron" => {
+            if compiler_or_runtime
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("electron"))
+            {
+                compiler_or_runtime
+            } else {
+                Some("Electron".to_string())
+            }
+        }
+        "desktop:java" => compiler_or_runtime.or_else(|| Some("JVM".to_string())),
+        "desktop:pyinstaller" => {
+            if compiler_or_runtime
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("pyinstaller"))
+            {
+                compiler_or_runtime
+            } else {
+                Some("PyInstaller".to_string())
+            }
+        }
+        "desktop:dotnet" => compiler_or_runtime.or_else(|| Some("dotnet".to_string())),
+        _ => compiler_or_runtime,
     };
 
     Some(TriageResult {
@@ -79,8 +134,8 @@ fn parse_diec_output(raw_stdout: &str, target_path: &Path) -> Option<TriageResul
     })
 }
 
-/// Triage a `TargetConfig`: returns `"web"` metadata for web targets, otherwise runs `diec -j`
-/// and falls back to native Rust binary header / `.app` bundle inspection if `diec` is unavailable.
+/// Triage a `TargetConfig`: returns `"web"` metadata for web targets, otherwise skips `diec` on
+/// directories and fuses `diec -j` with pure-Rust binary/archive inspection on files.
 pub fn triage_target(
     target: &TargetConfig,
     runner: &dyn CommandRunner,
@@ -110,6 +165,10 @@ pub fn triage_target(
     } else {
         workspace_root.join(loc_path)
     };
+
+    if target_path.is_dir() {
+        return binary_headers::inspect_binary_headers(&target_path);
+    }
 
     let req = CommandRequest {
         program: "diec".to_string(),

@@ -305,7 +305,7 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
     let project = store.load_project()?;
     let params = parse_json_object_arg(&args.params, "--params")?;
     let home_dir = resolve_home_dir()?;
-    let bridge_host = BridgeHost::discover(&home_dir, None)?;
+    let bridge_host = BridgeHost::discover(&home_dir, None).ok();
     let runner = OsCommandRunner;
     let probe = OsToolProbe;
     let confirmation = if args.confirm_target_exec {
@@ -314,13 +314,13 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
         Confirmation::None
     };
 
-    let registry = ProfileRegistry::stage1_default();
+    let registry = ProfileRegistry::default_registry();
     let adapter = registry.require(&args.adapter)?;
     let ctx = ActionContext {
         project: &project,
         workspace_root: store.root(),
         vault_dir: &store.vault_dir(),
-        bridge_host: Some(&bridge_host),
+        bridge_host: bridge_host.as_ref(),
         runner: &runner,
         confirmation,
         probe: &probe,
