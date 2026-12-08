@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import struct
 import sys
 import zlib
+from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from recast_bridges.common import BridgeError, run_stdin_bridge, safe_label, save_vault_artifact
 
@@ -185,6 +187,61 @@ def _minimal_png_bytes() -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
+def _window_title_regex(title: str) -> str:
+    return f".*{re.escape(str(title))}.*"
+
+
+def _ax_attr(ax_mod: Any, elem: Any, key: str, default: Any = None) -> Any:
+    err, val = ax_mod.AXUIElementCopyAttributeValue(elem, key, None)
+    return val if err == 0 else default
+
+
+def _unpack_ax_value(ax_mod: Any, raw_val: Any, type_names: tuple[str, ...], default_type: int) -> Any:
+    if raw_val is None:
+        return None
+    val_type = default_type
+    for name in type_names:
+        if hasattr(ax_mod, name):
+            val_type = getattr(ax_mod, name)
+            break
+    result = ax_mod.AXValueGetValue(raw_val, val_type, None)
+    if isinstance(result, tuple) and len(result) == 2:
+        ok, unpacked = result
+        return unpacked if ok else None
+    return result
+
+
+def _extract_ax_frame(
+    ax_mod: Any,
+    elem: Any,
+    attr_fn: Callable[[Any, str, Any], Any],
+) -> dict[str, int | float]:
+    """Extract {x, y, width, height} bounds from AXFrame or AXPosition + AXSize."""
+    raw_frame = attr_fn(elem, "AXFrame", None)
+    if isinstance(raw_frame, dict):
+        return _normalize_ax_bounds(raw_frame)
+    if raw_frame is not None:
+        rect = _unpack_ax_value(ax_mod, raw_frame, ("kAXValueCGRectType", "kAXValueTypeCGRect"), 3)
+        if rect is not None and hasattr(rect, "origin") and hasattr(rect, "size"):
+            return {
+                "x": rect.origin.x,
+                "y": rect.origin.y,
+                "width": rect.size.width,
+                "height": rect.size.height,
+            }
+
+    raw_pos = attr_fn(elem, "AXPosition", None)
+    raw_size = attr_fn(elem, "AXSize", None)
+    pt = _unpack_ax_value(ax_mod, raw_pos, ("kAXValueCGPointType", "kAXValueTypeCGPoint"), 1)
+    sz = _unpack_ax_value(ax_mod, raw_size, ("kAXValueCGSizeType", "kAXValueTypeCGSize"), 2)
+    return {
+        "x": getattr(pt, "x", 0) if pt is not None else 0,
+        "y": getattr(pt, "y", 0) if pt is not None else 0,
+        "width": getattr(sz, "width", 0) if sz is not None else 0,
+        "height": getattr(sz, "height", 0) if sz is not None else 0,
+    }
+
+
 def _capture_live_uia_tree(params: dict[str, Any]) -> dict[str, Any]:
     try:
         from pywinauto import Desktop
@@ -202,7 +259,7 @@ def _capture_live_uia_tree(params: dict[str, Any]) -> dict[str, Any]:
     if pid is not None:
         window = desktop.window(process=int(pid))
     elif title:
-        window = desktop.window(title_re=f".*{title}.*")
+        window = desktop.window(title_re=_window_title_regex(str(title)))
     else:
         window = desktop.active()
 
@@ -252,8 +309,7 @@ def _capture_live_ax_tree(params: dict[str, Any]) -> dict[str, Any]:
     app_ref = ax.AXUIElementCreateApplication(int(pid))
 
     def _attr(elem: Any, key: str, default: Any = None) -> Any:
-        err, val = ax.AXUIElementCopyAttributeValue(elem, key, None)
-        return val if err == 0 else default
+        return _ax_attr(ax, elem, key, default)
 
     def _extract(elem: Any, node_id: str, depth: int) -> dict[str, Any]:
         raw_children = _attr(elem, "AXChildren", []) if depth < max_depth else []
@@ -265,7 +321,7 @@ def _capture_live_ax_tree(params: dict[str, Any]) -> dict[str, Any]:
             "AXValue": _attr(elem, "AXValue"),
             "AXEnabled": _attr(elem, "AXEnabled", True),
             "AXFocused": _attr(elem, "AXFocused", False),
-            "AXFrame": {"x": 0, "y": 0, "width": 0, "height": 0},
+            "AXFrame": _extract_ax_frame(ax, elem, _attr),
             "AXChildren": [],
         }
         normalized = normalize_ax_node(raw_node, node_id=node_id)
@@ -390,7 +446,7 @@ def interact_ui(params: dict[str, Any]) -> dict[str, Any]:
         if params.get("pid") is not None:
             window = desktop.window(process=int(params["pid"]))
         elif params.get("window_title"):
-            window = desktop.window(title_re=f".*{params['window_title']}.*")
+            window = desktop.window(title_re=_window_title_regex(str(params["window_title"])))
         else:
             window = desktop.active()
 
@@ -415,7 +471,118 @@ def interact_ui(params: dict[str, Any]) -> dict[str, Any]:
             "vault_artifacts": [],
         }
 
+    if sys.platform == "darwin":
+        return _interact_live_ax(params, operation)
+
     raise BridgeError("unsupported_platform", f"live ui_tree interact unsupported on {sys.platform}")
+
+
+def _find_ax_target(
+    ax_mod: Any,
+    root: Any,
+    *,
+    automation_id: str | None,
+    name: str | None,
+    node_id: str | None,
+    max_depth: int = 12,
+) -> Any:
+    if not automation_id and not name and not node_id:
+        focused_win = _ax_attr(ax_mod, root, "AXFocusedWindow", None)
+        return focused_win if focused_win is not None else root
+
+    queue: deque[tuple[Any, str, int]] = deque([(root, "0", 0)])
+    while queue:
+        elem, cur_id, depth = queue.popleft()
+        elem_aid = str(_ax_attr(ax_mod, elem, "AXIdentifier", "") or "")
+        elem_name = str(
+            _ax_attr(ax_mod, elem, "AXTitle", None)
+            or _ax_attr(ax_mod, elem, "AXDescription", "")
+            or ""
+        )
+        aid_ok = (automation_id is None) or (elem_aid == automation_id)
+        name_ok = (name is None) or (elem_name == name)
+        id_ok = (node_id is None) or (cur_id == node_id)
+        if aid_ok and name_ok and id_ok:
+            return elem
+        if depth < max_depth:
+            for idx, child in enumerate(_ax_attr(ax_mod, elem, "AXChildren", []) or []):
+                queue.append((child, f"{cur_id}.{idx}", depth + 1))
+
+    raise BridgeError("target_not_found", "matching macOS AX element not found")
+
+
+def _interact_live_ax(
+    params: dict[str, Any],
+    operation: str,
+    *,
+    ax_mod: Any = None,
+    quartz_mod: Any = None,
+) -> dict[str, Any]:
+    if ax_mod is None:
+        try:
+            import ApplicationServices as ax_mod  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise BridgeError(
+                "missing_dependency",
+                "pyobjc-framework-ApplicationServices is required for macOS AX interaction",
+            ) from exc
+
+    pid = params.get("pid")
+    if pid is None:
+        try:
+            from AppKit import NSWorkspace  # type: ignore[import-not-found]
+
+            front = NSWorkspace.sharedWorkspace().frontmostApplication()
+            pid = int(front.processIdentifier()) if front is not None else None
+        except ImportError:
+            pid = None
+    if pid is None:
+        raise BridgeError("invalid_params", "macOS AX interaction requires 'pid'")
+
+    app_ref = ax_mod.AXUIElementCreateApplication(int(pid))
+    target_elem = _find_ax_target(
+        ax_mod,
+        app_ref,
+        automation_id=str(params["automation_id"]) if params.get("automation_id") else None,
+        name=str(params["name"]) if params.get("name") else None,
+        node_id=str(params["node_id"]) if params.get("node_id") else None,
+    )
+
+    if operation == "click":
+        err = ax_mod.AXUIElementPerformAction(target_elem, "AXPress")
+        if err != 0:
+            raise BridgeError("interaction_failed", f"AXPress failed with code {err}")
+    elif operation == "set_value":
+        err = ax_mod.AXUIElementSetAttributeValue(target_elem, "AXValue", str(params.get("value", "")))
+        if err != 0:
+            raise BridgeError("interaction_failed", f"AXValue set failed with code {err}")
+    elif operation == "focus":
+        err = ax_mod.AXUIElementSetAttributeValue(target_elem, "AXFocused", True)
+        if err != 0:
+            raise BridgeError("interaction_failed", f"AXFocused set failed with code {err}")
+    elif operation == "press_key":
+        if quartz_mod is None:
+            try:
+                import Quartz as quartz_mod  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise BridgeError(
+                    "missing_dependency",
+                    "pyobjc-framework-Quartz is required for macOS press_key interaction",
+                ) from exc
+        if params.get("automation_id") or params.get("name") or params.get("node_id"):
+            ax_mod.AXUIElementSetAttributeValue(target_elem, "AXFocused", True)
+        for ch in str(params.get("keys", "")):
+            for key_down in (True, False):
+                event = quartz_mod.CGEventCreateKeyboardEvent(None, 0, key_down)
+                quartz_mod.CGEventKeyboardSetUnicodeString(event, len(ch), ch)
+                quartz_mod.CGEventPost(quartz_mod.kCGHIDEventTap, event)
+    else:
+        raise BridgeError("invalid_params", f"unsupported interaction: {operation}")
+
+    return {
+        "summary": {"operation": operation, "performed": True},
+        "vault_artifacts": [],
+    }
 
 
 def handle_action(action: str, params: dict[str, Any], vault_dir: Path) -> dict[str, Any]:

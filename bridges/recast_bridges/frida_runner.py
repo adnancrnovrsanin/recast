@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 import time
@@ -11,8 +12,9 @@ from typing import Any, Callable
 from recast_bridges.common import BridgeError, run_stdin_bridge, safe_label, save_vault_artifact
 
 DEFAULT_TIMEOUT_SECS = 10.0
+CLEANUP_JOIN_TIMEOUT_SECS = 1.0
 
-TraceBackend = Callable[[dict[str, Any], Callable[[dict[str, Any]], None]], None]
+TraceBackend = Callable[..., None]
 
 
 def _default_frida_backend(
@@ -125,12 +127,16 @@ def run_trace(
             if not stop_event.is_set():
                 events.append(dict(event))
 
+    accepts_stop_event = backend is None or len(inspect.signature(backend).parameters) >= 3
+
     def _runner() -> None:
         try:
-            if backend is not None:
-                backend(params, emit)
-            else:
+            if backend is None:
                 _default_frida_backend(params, emit, stop_event)
+            elif accepts_stop_event:
+                backend(params, emit, stop_event)
+            else:
+                backend(params, emit)
         except BaseException as exc:  # Capture backend errors for deterministic propagation.
             errors.append(exc)
 
@@ -140,6 +146,8 @@ def run_trace(
     worker.join(timeout=timeout_secs)
     timed_out = worker.is_alive()
     stop_event.set()
+    if timed_out and accepts_stop_event:
+        worker.join(timeout=CLEANUP_JOIN_TIMEOUT_SECS)
     elapsed = time.monotonic() - started
 
     if errors and not timed_out:

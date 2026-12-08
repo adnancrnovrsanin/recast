@@ -76,6 +76,20 @@ def _paginate(
     }
 
 
+def _read_java_memory_bytes(mem: Any, addr: Any, length: int, jpype_mod: Any) -> bytes:
+    """Read bytes from Ghidra Program Memory into a mutable JPype JByte array."""
+    if length == 0:
+        return b""
+    jbuf = jpype_mod.JArray(jpype_mod.JByte)(length)
+    try:
+        read_len = mem.getBytes(addr, jbuf)
+    except Exception as exc:
+        if type(exc).__name__ == "MemoryAccessException" or "MemoryAccessException" in repr(exc):
+            raise ValueError(f"memory read failed at 0x{addr.toString()}: {exc}") from exc
+        raise
+    return bytes(int(b) & 0xFF for b in jbuf[: max(0, read_len)])
+
+
 class AnalysisBackend(Protocol):
     """Common interface implemented by both the stub and PyGhidra backends."""
 
@@ -427,14 +441,13 @@ class PyGhidraBackend:
         return {"address": f"0x{addr.toString()}", "items": items}
 
     def read_bytes(self, params: dict[str, Any]) -> dict[str, Any]:
+        import jpype  # Lazy import alongside pyghidra so stub/unit tests require no JVM.
+
         addr = self._resolve_address(params.get("address", "0x0"))
         length = int(params.get("length", 64))
         if length < 0 or length > MAX_READ_BYTES:
             raise ValueError(f"length must be between 0 and {MAX_READ_BYTES}")
-        mem = self._program.getMemory()
-        buf = bytearray(length)
-        read_len = mem.getBytes(addr, buf)
-        chunk = bytes(buf[: max(0, read_len)])
+        chunk = _read_java_memory_bytes(self._program.getMemory(), addr, length, jpype)
         ascii_repr = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
         return {
             "address": f"0x{addr.toString()}",

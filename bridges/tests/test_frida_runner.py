@@ -27,3 +27,24 @@ def test_save_vault_artifact_rejects_path_traversal(tmp_path: Path):
         save_vault_artifact(vault, "traces", "../escape.json", b"{}", "frida_trace")
     with pytest.raises(BridgeError):
         save_vault_artifact(vault, "../bad", "ok.json", b"{}", "frida_trace")
+
+
+def test_frida_runner_waits_for_cleanup_when_stop_event_backend_times_out(tmp_path: Path):
+    cleaned = []
+
+    def cleanup_backend(_params, emit, stop_event):
+        try:
+            emit({"symbol": "keygen", "event": "enter"})
+            while not stop_event.is_set():
+                stop_event.wait(0.02)
+            time.sleep(0.15)
+        finally:
+            cleaned.append("detached")
+
+    out = run_trace(
+        {"target": "puttygen.exe", "hooks": [{"symbol": "keygen"}], "timeout_secs": 0.1},
+        tmp_path / ".recast/vault",
+        backend=cleanup_backend,
+    )
+    assert out["summary"]["timed_out"] is True
+    assert cleaned == ["detached"]

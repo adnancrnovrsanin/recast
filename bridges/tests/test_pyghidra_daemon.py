@@ -6,6 +6,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import pytest
+from recast_bridges.pyghidra_daemon import _read_java_memory_bytes
+
 
 def rpc(port: int, token: str, method: str, params: dict | None = None) -> dict:
     req = urllib.request.Request(
@@ -88,3 +91,45 @@ def test_daemon_auth_all_methods_vault_cache_and_idle_shutdown(tmp_path: Path):
     finally:
         if p2.poll() is None:
             p2.terminate()
+
+
+def test_read_java_memory_bytes_uses_jarray_and_handles_signed_bytes_and_errors():
+    class FakeJByte:
+        pass
+
+    class FakeByteArray(list):
+        def __init__(self, length: int):
+            super().__init__([0] * length)
+
+    class FakeJpype:
+        JByte = FakeJByte
+
+        @staticmethod
+        def JArray(elem_type):
+            assert elem_type is FakeJByte
+            return FakeByteArray
+
+    class FakeMem:
+        def getBytes(self, _addr, jbuf):
+            assert isinstance(jbuf, FakeByteArray)
+            # Signed Java bytes: 0x7F -> 127, -1 -> 0xFF, -128 -> 0x80, 0 -> 0x00
+            for idx, val in enumerate([127, -1, -128, 0]):
+                jbuf[idx] = val
+            return 4
+
+    class FakeAddr:
+        def toString(self):
+            return "1000"
+
+    chunk = _read_java_memory_bytes(FakeMem(), FakeAddr(), 4, FakeJpype)
+    assert chunk == b"\x7f\xff\x80\x00"
+
+    class MemoryAccessException(Exception):
+        pass
+
+    class FailingMem:
+        def getBytes(self, _addr, _jbuf):
+            raise MemoryAccessException("unmapped")
+
+    with pytest.raises(ValueError, match="memory read failed"):
+        _read_java_memory_bytes(FailingMem(), FakeAddr(), 4, FakeJpype)
