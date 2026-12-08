@@ -22,25 +22,53 @@ pub trait ToolProbe: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsToolProbe;
 
+fn resolve_windows_ext(path: &Path) -> Option<PathBuf> {
+    if cfg!(windows) && path.extension().is_none() {
+        let base = path.to_string_lossy();
+        for ext in ["exe", "cmd", "bat"] {
+            let with_ext = PathBuf::from(format!("{base}.{ext}"));
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+/// Wraps Windows `.cmd`/`.bat` shims in `cmd /C` so `Command::new` executes them reliably.
+pub fn wrap_command_for_platform(program: &Path, args: &[String], platform: &str) -> (String, Vec<String>) {
+    let prog_str = program.to_string_lossy().into_owned();
+    let is_batch = platform == "windows"
+        && program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_batch {
+        let mut wrapped = Vec::with_capacity(args.len() + 2);
+        wrapped.push("/C".to_string());
+        wrapped.push(prog_str);
+        wrapped.extend(args.iter().cloned());
+        ("cmd".to_string(), wrapped)
+    } else {
+        (prog_str, args.to_vec())
+    }
+}
+
 impl ToolProbe for OsToolProbe {
     fn which(&self, bin: &str) -> Option<PathBuf> {
         let candidate = Path::new(bin);
         if candidate.is_absolute() || bin.contains('/') || bin.contains('\\') {
-            return candidate.is_file().then(|| candidate.to_path_buf());
+            return resolve_windows_ext(candidate)
+                .or_else(|| candidate.is_file().then(|| candidate.to_path_buf()));
         }
         let path_var = env::var_os("PATH")?;
         for dir in env::split_paths(&path_var) {
             let direct = dir.join(bin);
+            if let Some(with_ext) = resolve_windows_ext(&direct) {
+                return Some(with_ext);
+            }
             if direct.is_file() {
                 return Some(direct);
-            }
-            if cfg!(windows) && candidate.extension().is_none() {
-                for ext in ["exe", "cmd", "bat"] {
-                    let with_ext = dir.join(format!("{bin}.{ext}"));
-                    if with_ext.is_file() {
-                        return Some(with_ext);
-                    }
-                }
             }
         }
         None
@@ -48,7 +76,9 @@ impl ToolProbe for OsToolProbe {
 
     fn version_output(&self, bin: &str, args: &[&str]) -> Option<String> {
         let resolved = self.which(bin)?;
-        let out = Command::new(resolved).args(args).output().ok()?;
+        let arg_strings: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let (prog, wrapped_args) = wrap_command_for_platform(&resolved, &arg_strings, self.platform());
+        let out = Command::new(prog).args(&wrapped_args).output().ok()?;
         let text = if !out.stdout.is_empty() {
             String::from_utf8_lossy(&out.stdout).into_owned()
         } else {
@@ -432,22 +462,25 @@ fn resolve_pkg_manager_command(
         .which(prog)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| prog.to_string());
-    let lower = resolved_prog.to_ascii_lowercase();
-    let needs_cmd_wrapper = platform == "windows"
-        && (lower.ends_with(".cmd") || lower.ends_with(".bat") || lower == "npm");
-    if needs_cmd_wrapper {
-        let mut wrapped = Vec::with_capacity(rest.len() + 2);
-        wrapped.push("cmd".to_string());
+    let resolved_path = PathBuf::from(&resolved_prog);
+    let is_npm_shim = platform == "windows"
+        && resolved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("npm"));
+    let (prog_out, args_out) = if is_npm_shim {
+        let mut wrapped = Vec::with_capacity(rest.len() + 1);
         wrapped.push("/C".to_string());
         wrapped.push(resolved_prog);
         wrapped.extend(rest.iter().cloned());
-        wrapped
+        ("cmd".to_string(), wrapped)
     } else {
-        let mut out = Vec::with_capacity(rest.len() + 1);
-        out.push(resolved_prog);
-        out.extend(rest.iter().cloned());
-        out
-    }
+        wrap_command_for_platform(&resolved_path, rest, platform)
+    };
+    let mut out = Vec::with_capacity(args_out.len() + 1);
+    out.push(prog_out);
+    out.extend(args_out);
+    out
 }
 
 /// Set up `~/.recast/venv`, optional `bridges` package, and `~/.recast/config.json`.

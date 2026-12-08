@@ -266,3 +266,70 @@ fn setup_web_installs_mitmproxy_in_venv_and_resolves_windows_npm_cmd() {
         ]
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn doctor_and_setup_prefer_windows_cmd_shim_over_extensionless_posix_shim() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Extensionless POSIX shim (like nvm4w's npm) alongside npm.cmd in the same directory.
+    fs::write(bin_dir.join("npm"), "#!/bin/sh\necho 0.0.0\n").unwrap();
+    fs::write(bin_dir.join("npm.cmd"), "@echo off\r\necho 11.20.0\r\n").unwrap();
+    fs::write(bin_dir.join("node.cmd"), "@echo off\r\necho v26.13.1\r\n").unwrap();
+    fs::write(bin_dir.join("python.cmd"), "@echo off\r\necho Python 3.13.3\r\n").unwrap();
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let test_path = format!(
+        "{};{};{}",
+        bin_dir.display(),
+        PathBuf::from(&system_root).join("System32").display(),
+        system_root
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("PATH", &test_path)
+        .args(["doctor", "--profile", "web", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let npm = doc["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "npm")
+        .unwrap();
+    assert_eq!(npm["installed"], true);
+    assert!(
+        npm["path"].as_str().unwrap().to_ascii_lowercase().ends_with("npm.cmd"),
+        "expected npm.cmd path, got {}",
+        npm["path"]
+    );
+    assert_eq!(npm["version"].as_str(), Some("11.20.0"));
+
+    let setup_out = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("PATH", &test_path)
+        .args(["setup", "--profile", "web", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(setup_out.status.code(), Some(0));
+    let setup: serde_json::Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+    let pw = setup["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "install_playwright")
+        .unwrap();
+    let cmd = pw["command"].as_array().unwrap();
+    assert_eq!(cmd[0], "cmd");
+    assert_eq!(cmd[1], "/C");
+    assert!(cmd[2].as_str().unwrap().to_ascii_lowercase().ends_with("npm.cmd"));
+}
