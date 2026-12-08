@@ -9,6 +9,7 @@ target/
 # Python artifacts
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 
 # OS files
