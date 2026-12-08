@@ -15,6 +15,7 @@ use crate::schema::project::ProjectConfig;
 use crate::schema::slice::{CheckKind, CheckSpec, SliceRecord};
 use crate::schema::ui_check::UiCheckResponse;
 use crate::schema::validate_safe_id;
+use crate::setup_doctor::{wrap_command_for_platform, OsToolProbe, ToolProbe};
 use crate::trust_guard::{self, Confirmation, TrustAction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,8 +89,23 @@ impl CommandRunner for OsCommandRunner {
             });
         }
 
-        let mut cmd = Command::new(&req.program);
-        cmd.args(&req.args)
+        let probe = OsToolProbe;
+        let prog_path = Path::new(&req.program);
+        let resolved = if prog_path.is_relative()
+            && (req.program.contains('/') || req.program.contains('\\'))
+        {
+            let joined = req.cwd.join(prog_path);
+            probe.which(&joined.to_string_lossy()).unwrap_or(joined)
+        } else {
+            probe
+                .which(&req.program)
+                .unwrap_or_else(|| prog_path.to_path_buf())
+        };
+        let (spawn_prog, spawn_args) =
+            wrap_command_for_platform(&resolved, &req.args, probe.platform());
+
+        let mut cmd = Command::new(&spawn_prog);
+        cmd.args(&spawn_args)
             .current_dir(&req.cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

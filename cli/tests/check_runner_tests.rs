@@ -86,3 +86,88 @@ fn real_stub_ui_check_cmd_and_os_timeout_enforcement() {
     assert!(matches!(err, RecastError::Timeout { .. }));
     assert_eq!(err.exit_code(), 2);
 }
+
+#[cfg(windows)]
+#[test]
+fn os_command_runner_resolves_windows_cmd_shim_and_preserves_exit_codes() {
+    use recast::state_store::StateStore;
+
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    // Extensionless POSIX shim next to .cmd shim, mirroring npm/npx on Windows.
+    fs::write(bin_dir.join("parity-tool"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        bin_dir.join("parity-tool.cmd"),
+        "@echo off\r\nif \"%1\"==\"fail\" exit /b 1\r\necho ok\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let test_path = format!(
+        "{};{};{}",
+        bin_dir.display(),
+        PathBuf::from(&system_root).join("System32").display(),
+        system_root
+    );
+
+    let store = StateStore::new(dir.path());
+    store
+        .init_workspace(ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::LegacyPort,
+            TrustLevel::Trusted,
+            "web",
+            "web",
+            "web",
+            "http://127.0.0.1:3000",
+        ))
+        .unwrap();
+    store
+        .mutate_atomically(|snap| {
+            snap.state.recon_completed = true;
+            let mut s = SliceRecord::planned("s1", "core", 1, vec![]);
+            s.status = recast::schema::slice::SliceStatus::Build;
+            s.checks.push(CheckSpec {
+                id: "chk-cmd".into(),
+                kind: CheckKind::Parity,
+                command: vec!["parity-tool".into(), "pass".into()],
+                baseline_command: None,
+                fixtures_dir: ".".into(),
+                timeout_secs: 10,
+                ui: None,
+            });
+            snap.slices.insert("s1".into(), s);
+            Ok(())
+        })
+        .unwrap();
+
+    let out_pass = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("PATH", &test_path)
+        .args(["slice", "check", "s1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "expected exit 0 for .cmd shim, got {:?}: {}",
+        out_pass.status.code(),
+        String::from_utf8_lossy(&out_pass.stdout)
+    );
+
+    store
+        .mutate_atomically(|snap| {
+            snap.slices.get_mut("s1").unwrap().checks[0].command =
+                vec!["parity-tool".into(), "fail".into()];
+            Ok(())
+        })
+        .unwrap();
+    let out_fail = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("PATH", &test_path)
+        .args(["slice", "check", "s1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_fail.status.code(), Some(1));
+}
