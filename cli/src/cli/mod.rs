@@ -1,6 +1,8 @@
+pub mod tools;
 pub mod workflow;
 pub mod workspace;
 
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -61,6 +63,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: workspace::StudyCommands,
     },
+
+    /// Dispatch host SessionStart and Stop hooks
+    Hook {
+        #[command(subcommand)]
+        command: tools::HookCommands,
+    },
 }
 
 pub(crate) struct CommandOutput {
@@ -97,6 +105,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Evidence { command } => workspace::cmd_evidence(&store, command),
         Commands::Pause { command } => workspace::cmd_pause(&store, command),
         Commands::Study { command } => workspace::cmd_study(&store, command),
+        Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
 }
 
@@ -150,6 +159,22 @@ pub fn run_from_env() -> i32 {
     };
 
     let json_mode = cli.json;
+    if let Commands::Hook { command } = cli.command {
+        let fallback_cwd = cli
+            .workspace
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut raw_stdin = String::new();
+        let _ = std::io::stdin().read_to_string(&mut raw_stdin);
+        let output = tools::run_hook(command, &raw_stdin, &fallback_cwd);
+        if !output.is_empty() {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(output.as_bytes());
+            let _ = stdout.flush();
+        }
+        return 0;
+    }
+
     match dispatch(cli) {
         Ok(out) => {
             if json_mode {
