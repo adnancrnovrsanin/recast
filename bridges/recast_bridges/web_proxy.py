@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -200,23 +202,34 @@ def parse_har_to_contracts(har_doc: dict[str, Any], vault_dir: Path) -> dict[str
 
 
 def _default_mitmdump_runner(cmd: list[str], _har_path: Path, timeout_secs: float) -> bool:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     timed_out = False
     try:
         _, stderr = proc.communicate(timeout=timeout_secs)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.terminate()
+        graceful_sig = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
         try:
+            proc.send_signal(graceful_sig)
             _, stderr = proc.communicate(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            _, stderr = proc.communicate()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    _, stderr = proc.communicate(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr = proc.communicate()
+            else:
+                _, stderr = proc.communicate()
 
     if not timed_out and proc.returncode != 0:
         raise BridgeError(

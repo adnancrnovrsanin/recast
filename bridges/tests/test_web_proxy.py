@@ -1,10 +1,16 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
-from recast_bridges.web_proxy import parse_har_to_contracts, record_proxy_session
+from recast_bridges import web_proxy
+from recast_bridges.web_proxy import (
+    _default_mitmdump_runner,
+    parse_har_to_contracts,
+    record_proxy_session,
+)
 
 
 def _run_web_proxy_cli(payload: dict) -> tuple[int, dict]:
@@ -143,3 +149,53 @@ def test_record_proxy_session_archives_har_and_emits_contracts(tmp_path: Path):
     kinds = {a["kind"] for a in out["vault_artifacts"]}
     assert kinds == {"http_contracts", "golden_fixture", "har_capture"}
     assert (tmp_path / out["summary"]["har_vault_path"]).is_file()
+
+
+def test_default_mitmdump_runner_graceful_shutdown_flushes_output_on_timeout(
+    tmp_path: Path, monkeypatch
+):
+    out_file = tmp_path / "flushed.har"
+    child_code = (
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "out = Path(sys.argv[1])\n"
+        "stop = False\n"
+        "def on_sig(_signum, _frame):\n"
+        "    global stop\n"
+        "    stop = True\n"
+        "sig = signal.SIGBREAK if os.name == 'nt' else signal.SIGINT\n"
+        "signal.signal(sig, on_sig)\n"
+        "while not stop:\n"
+        "    time.sleep(0.02)\n"
+        "out.write_text('{\"log\": {\"version\": \"1.2\", \"entries\": []}}', encoding='utf-8')\n"
+    )
+
+    recorded_kwargs = []
+    recorded_signals = []
+    real_popen = subprocess.Popen
+
+    class SpyPopen(real_popen):
+        def __init__(self, *args, **kwargs):
+            recorded_kwargs.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+        def send_signal(self, sig):
+            recorded_signals.append(sig)
+            return super().send_signal(sig)
+
+    monkeypatch.setattr(web_proxy.subprocess, "Popen", SpyPopen)
+
+    timed_out = _default_mitmdump_runner(
+        [sys.executable, "-c", child_code, str(out_file)],
+        out_file,
+        timeout_secs=0.25,
+    )
+
+    assert timed_out is True
+    if os.name == "nt":
+        assert recorded_kwargs[0].get("creationflags", 0) & subprocess.CREATE_NEW_PROCESS_GROUP
+        assert recorded_signals == [signal.CTRL_BREAK_EVENT]
+    else:
+        assert recorded_signals == [signal.SIGINT]
+    assert out_file.is_file() and json.loads(out_file.read_text(encoding="utf-8"))["log"]["version"] == "1.2"
+
