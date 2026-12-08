@@ -736,10 +736,20 @@ fn execute_cfr_decompile(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Re
     let (program, mut args, resolver) = resolve_cfr_invocation(ctx, &user_cfg)?;
     let target_path = resolve_jar_path(ctx, jar_override.as_deref())?;
     let target_str = target_path.to_string_lossy().into_owned();
+    let is_class_file = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("class"));
 
-    args.push(target_str.clone());
-    if let Some(ref cls) = class_name {
-        args.push(cls.clone());
+    match (&class_name, is_class_file) {
+        (Some(cls), false) => {
+            args.push(cls.clone());
+            args.push("--extraclasspath".to_string());
+            args.push(target_str.clone());
+        }
+        _ => {
+            args.push(target_str.clone());
+        }
     }
     if let Some(ref method) = method_name {
         args.push("--methodname".to_string());

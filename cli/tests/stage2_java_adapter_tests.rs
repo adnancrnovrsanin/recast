@@ -284,8 +284,16 @@ fn java_adapter_resolves_cfr_precedence_and_blocks_zip_slip_and_symlink_escape_b
     let calls1 = runner1.calls();
     let req1 = &calls1[0];
     assert_eq!(req1.program, "cfr");
-    assert!(req1.args.windows(2).any(|w| w == ["--methodname", "calc"]));
-    assert!(req1.args.contains(&"com.acme.Foo".to_string()));
+    assert_eq!(
+        req1.args,
+        vec![
+            "com.acme.Foo".to_string(),
+            "--extraclasspath".to_string(),
+            jar_path.to_string_lossy().into_owned(),
+            "--methodname".to_string(),
+            "calc".to_string(),
+        ]
+    );
 
     // 2. Falls back to `java -jar <UserConfig.cfr_jar>` when `cfr` is absent from PATH.
     let probe_cfg = FakeProbe::with_bins_and_env(
@@ -320,6 +328,14 @@ fn java_adapter_resolves_cfr_precedence_and_blocks_zip_slip_and_symlink_escape_b
         ),
         ("java", "-jar", cfr_cfg_jar.to_str().unwrap())
     );
+    assert_eq!(
+        &req2.args[2..],
+        &[
+            "com.acme.Foo".to_string(),
+            "--extraclasspath".to_string(),
+            jar_path.to_string_lossy().into_owned(),
+        ]
+    );
 
     // 3. Falls back to `java -jar <RECAST_CFR_JAR>` when UserConfig.cfr_jar is unset.
     let runner3 = RecordingCfrRunner::ok();
@@ -345,6 +361,14 @@ fn java_adapter_resolves_cfr_precedence_and_blocks_zip_slip_and_symlink_escape_b
     assert_eq!(
         (req3.program.as_str(), req3.args[1].as_str()),
         ("java", cfr_env_jar.to_str().unwrap())
+    );
+    assert_eq!(
+        &req3.args[2..],
+        &[
+            "com.acme.Foo".to_string(),
+            "--extraclasspath".to_string(),
+            jar_path.to_string_lossy().into_owned(),
+        ]
     );
 
     // 4. Missing cfr and cfr_jar returns ToolError exit 2.
@@ -494,6 +518,29 @@ fn java_adapter_extracts_clean_jar_uses_jdk_home_validates_inputs_and_gates_shar
     assert_eq!(calls[0].program, jdk_java.to_string_lossy().as_ref());
     assert_eq!(calls[0].args[0], "-jar");
     assert_eq!(calls[0].args[1], cfr_jar.to_string_lossy().as_ref());
+    assert_eq!(calls[0].args[2..], [jar_path.to_string_lossy().into_owned()]);
+
+    // Targeting a `.class` file omits duplicate positional `class_name` and `--extraclasspath`.
+    let raw_class = dir.path().join("Foo.class");
+    fs::write(&raw_class, b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D").unwrap();
+    DesktopJavaAdapter
+        .execute(
+            "cfr_decompile",
+            json!({"jar_path": raw_class, "class_name": "com.acme.Foo", "method_name": "calc"}),
+            &ctx,
+        )
+        .unwrap();
+    let calls = runner_ok.calls();
+    assert_eq!(
+        calls[1].args,
+        vec![
+            "-jar".to_string(),
+            cfr_jar.to_string_lossy().into_owned(),
+            raw_class.to_string_lossy().into_owned(),
+            "--methodname".to_string(),
+            "calc".to_string(),
+        ]
+    );
 
     // Flag injection and invalid parameters fail SchemaInvalid exit 2.
     for (action, params) in [
