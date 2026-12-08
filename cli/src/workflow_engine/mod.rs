@@ -57,12 +57,14 @@ fn find_slice_mut<'a>(
     slices: &'a mut BTreeMap<String, SliceRecord>,
     slice_id: &str,
 ) -> Result<&'a mut SliceRecord> {
+    validate_safe_id(slice_id)?;
     slices.get_mut(slice_id).ok_or_else(|| RecastError::NotFound {
         message: format!("slice '{slice_id}' not found"),
     })
 }
 
 fn find_claim_mut<'a>(ledger: &'a mut Ledger, claim_id: &str) -> Result<&'a mut Claim> {
+    validate_safe_id(claim_id)?;
     ledger
         .claims
         .iter_mut()
@@ -125,7 +127,17 @@ fn check_parity_claims_for_build(slice: &SliceRecord, ledger: &Ledger) -> Result
 
 fn check_parity_claims_for_verify(slice: &SliceRecord, ledger: &Ledger) -> Result<()> {
     check_parity_claims(slice, ledger, |_decision, claim| match claim.status {
-        ClaimStatus::Proven => Ok(()),
+        ClaimStatus::Proven => {
+            if claim.evidence_ids.is_empty() {
+                return Err(RecastError::GateBlocked {
+                    message: format!(
+                        "proven parity claim '{}' requires at least one evidence ID before verify",
+                        claim.id
+                    ),
+                });
+            }
+            Ok(())
+        }
         ClaimStatus::Waived => {
             let valid_waiver = claim
                 .waiver
@@ -273,6 +285,7 @@ pub fn advance_slice(
     now: &str,
 ) -> Result<()> {
     ensure_not_paused(state)?;
+    validate_safe_id(slice_id)?;
 
     let slice = slices.get(slice_id).ok_or_else(|| RecastError::NotFound {
         message: format!("slice '{slice_id}' not found"),
@@ -304,10 +317,10 @@ pub fn advance_slice(
                 .claims
                 .iter()
                 .any(|c| c.slice_ids.iter().any(|sid| sid == slice_id));
-            if !has_claim {
+            if !has_claim && !slice.no_target_claim {
                 return Err(RecastError::GateBlocked {
                     message: format!(
-                        "slice '{slice_id}' requires at least one recorded claim before decide"
+                        "slice '{slice_id}' requires at least one recorded claim (or no_target_claim=true) before decide"
                     ),
                 });
             }
@@ -499,11 +512,15 @@ pub fn add_claim(
         });
     }
     for sid in &claim.slice_ids {
+        validate_safe_id(sid)?;
         if !slices.contains_key(sid) {
             return Err(RecastError::NotFound {
                 message: format!("slice '{sid}' not found"),
             });
         }
+    }
+    for ev_id in &claim.evidence_ids {
+        validate_safe_id(ev_id)?;
     }
     if ledger.claims.iter().any(|c| c.id == claim.id) {
         return Err(RecastError::InvalidTransition {
@@ -520,12 +537,14 @@ pub fn prove_claim(
     claim_id: &str,
     evidence_ids: Vec<String>,
 ) -> Result<()> {
+    validate_safe_id(claim_id)?;
     if evidence_ids.is_empty() {
         return Err(RecastError::GateBlocked {
             message: format!("prove_claim('{claim_id}') requires at least one evidence ID"),
         });
     }
     for ev_id in &evidence_ids {
+        validate_safe_id(ev_id)?;
         if !ledger.evidence.iter().any(|e| e.id == *ev_id) {
             return Err(RecastError::NotFound {
                 message: format!("evidence '{ev_id}' not found"),
@@ -589,6 +608,9 @@ pub fn refute_claim(
     reason: String,
     now: &str,
 ) -> Result<Vec<String>> {
+    validate_safe_id(claim_id)?;
+    validate_safe_id(by_slice_id)?;
+    validate_safe_id(evidence_id)?;
     if reason.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "refute_claim requires a non-blank reason".to_string(),
@@ -732,6 +754,7 @@ pub fn route_slice(
     reason: String,
     now: &str,
 ) -> Result<()> {
+    validate_safe_id(slice_id)?;
     if reason.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "route_slice requires a non-blank reason".to_string(),

@@ -96,7 +96,9 @@ recast evidence add --id ev-ppk-vectors --kind fixture --file .\ppk_golden.json 
 recast claim add --id c-ppk-mac --slice ppk-format --statement "PPK v3 computes HMAC-SHA-256 over cipher, kdf, comment, public blob, and encrypted private blob" --status unknown
 recast claim prove c-ppk-mac --evidence ev-ppk-vectors
 recast slice decide ppk-format --behavior "PPK v2 and v3 serialization and MAC parity" --kind parity --claim c-ppk-mac
+# Author clean-room .recast/slices/ppk-format/spec.md (no .recast/vault/ paths or disassembly identifiers)
 recast slice build ppk-format
+recast slice check-add ppk-format --id chk-ppk --kind parity --fixtures-dir . -- cargo test --manifest-path .\candidate\Cargo.toml
 recast slice check ppk-format
 recast slice verify ppk-format
 ```

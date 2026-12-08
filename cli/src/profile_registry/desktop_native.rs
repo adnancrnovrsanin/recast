@@ -83,12 +83,15 @@ impl ProfileAdapter for DesktopNativeAdapter {
 
                 let params = Value::Object(map);
                 let is_stub = params.get("backend").and_then(|v| v.as_str()) == Some("stub");
-                let has_raw_tree = params.get("raw_tree").is_some();
+                let has_raw_tree = params
+                    .get("raw_tree")
+                    .is_some_and(serde_json::Value::is_object);
                 let launches_target =
                     params.get("launch").and_then(|v| v.as_bool()).unwrap_or(false);
                 let requires_trust = match sub_action.as_str() {
                     "interact" | "launch" => true,
-                    "snapshot" | "screenshot" => !has_raw_tree && !is_stub,
+                    "snapshot" => !has_raw_tree && !is_stub,
+                    "screenshot" => !is_stub,
                     _ => launches_target,
                 };
                 if requires_trust {
@@ -212,5 +215,86 @@ mod tests {
             .unwrap();
         assert_eq!(raw_ok["ok"], true);
         assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn desktop_native_denies_screenshot_even_with_raw_tree_under_sandbox_and_unconfirmed_prompt() {
+        let dir = TempDir::new().unwrap();
+        let host = BridgeHost {
+            python_exe: PathBuf::from("python"),
+        };
+        let runner = RecordingRunner::new();
+        let adapter = DesktopNativeAdapter;
+
+        let sandbox_project = ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::CleanRoom,
+            TrustLevel::SandboxOnly,
+            "desktop",
+            "desktop:native",
+            "binary",
+            "app.exe",
+        );
+        let ctx_sandbox = ActionContext {
+            project: &sandbox_project,
+            workspace_root: dir.path(),
+            vault_dir: &dir.path().join(".recast/vault"),
+            bridge_host: Some(&host),
+            runner: &runner,
+            confirmation: Confirmation::ExplicitFlag,
+        };
+        let err_sandbox = adapter
+            .execute(
+                "ui_tree",
+                json!({"action": "screenshot", "raw_tree": {}}),
+                &ctx_sandbox,
+            )
+            .unwrap_err();
+        assert!(matches!(err_sandbox, RecastError::TrustDenied { .. }));
+        assert_eq!(err_sandbox.exit_code(), 2);
+
+        let prompt_project = ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::CleanRoom,
+            TrustLevel::Prompt,
+            "desktop",
+            "desktop:native",
+            "binary",
+            "app.exe",
+        );
+        let ctx_prompt_unconfirmed = ActionContext {
+            project: &prompt_project,
+            workspace_root: dir.path(),
+            vault_dir: &dir.path().join(".recast/vault"),
+            bridge_host: Some(&host),
+            runner: &runner,
+            confirmation: Confirmation::None,
+        };
+        let err_prompt = adapter
+            .execute(
+                "ui_tree",
+                json!({"action": "screenshot", "raw_tree": {}}),
+                &ctx_prompt_unconfirmed,
+            )
+            .unwrap_err();
+        assert!(matches!(err_prompt, RecastError::TrustDenied { .. }));
+        assert_eq!(err_prompt.exit_code(), 2);
+
+        let err_direct = adapter
+            .execute("ui_tree_screenshot", json!({"raw_tree": {}}), &ctx_sandbox)
+            .unwrap_err();
+        assert!(matches!(err_direct, RecastError::TrustDenied { .. }));
+        assert_eq!(err_direct.exit_code(), 2);
+
+        // Non-object raw_tree on snapshot must NOT exempt trust_guard.
+        let err_bad_raw = adapter
+            .execute(
+                "ui_tree",
+                json!({"action": "snapshot", "raw_tree": null}),
+                &ctx_sandbox,
+            )
+            .unwrap_err();
+        assert!(matches!(err_bad_raw, RecastError::TrustDenied { .. }));
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 }

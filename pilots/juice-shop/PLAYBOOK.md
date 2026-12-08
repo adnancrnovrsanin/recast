@@ -74,7 +74,7 @@ Capture live DOM state, console output, and HTTP HAR traffic during Study with t
 
 ```powershell
 recast tool web web_cdp --params '{"url":"http://127.0.0.1:3000/#/search"}'
-recast tool web web_proxy --params '{"action":"record","url":"http://127.0.0.1:3000"}'
+recast tool web web_proxy --params '{"action":"record","listen_port":8080,"timeout_secs":30}'
 ```
 
 ## 4. Execute required Slices and Decision rules

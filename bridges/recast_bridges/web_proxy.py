@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -239,6 +240,15 @@ def _default_mitmdump_runner(cmd: list[str], _har_path: Path, timeout_secs: floa
     return timed_out
 
 
+def _resolve_mitmdump_bin(mitmdump_bin: str) -> str | None:
+    if mitmdump_bin == "mitmdump":
+        exe_name = "mitmdump.exe" if os.name == "nt" else "mitmdump"
+        sibling = Path(sys.executable).parent / exe_name
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which(mitmdump_bin)
+
+
 def record_proxy_session(
     params: dict[str, Any],
     vault_dir: Path,
@@ -255,17 +265,22 @@ def record_proxy_session(
         raise BridgeError("invalid_params", "'listen_port' must be between 0 and 65535")
 
     mitmdump_bin = str(params.get("mitmdump_bin") or "mitmdump")
-    if runner is None and shutil.which(mitmdump_bin) is None:
-        raise BridgeError(
-            "missing_dependency",
-            f"{mitmdump_bin} is required for live web_proxy recording; install mitmproxy",
-        )
+    resolved_mitmdump = _resolve_mitmdump_bin(mitmdump_bin)
+    if runner is None:
+        if resolved_mitmdump is None:
+            raise BridgeError(
+                "missing_dependency",
+                f"{mitmdump_bin} is required for live web_proxy recording; install mitmproxy",
+            )
+        exec_bin = resolved_mitmdump
+    else:
+        exec_bin = resolved_mitmdump or mitmdump_bin
 
     vault_root = Path(vault_dir)
     with tempfile.TemporaryDirectory() as tmp_dir:
         har_path = Path(tmp_dir) / "session.har"
         cmd = [
-            mitmdump_bin,
+            exec_bin,
             "--listen-host",
             listen_host,
             "--listen-port",

@@ -243,6 +243,10 @@ pub struct SetupArgs {
     #[arg(long = "jdk-home")]
     pub jdk_home: Option<PathBuf>,
 
+    /// Path to Recast Python bridges/ directory (containing pyproject.toml)
+    #[arg(long = "bridges-dir")]
+    pub bridges_dir: Option<PathBuf>,
+
     /// Plan setup actions without running installation commands
     #[arg(long)]
     pub dry_run: bool,
@@ -290,12 +294,63 @@ pub(crate) fn cmd_doctor(args: DoctorArgs) -> Result<CommandOutput> {
     })
 }
 
+fn is_bridges_package_dir(dir: &std::path::Path) -> bool {
+    dir.is_dir() && dir.join("pyproject.toml").is_file()
+}
+
+fn resolve_bridges_dir(
+    workspace_root: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+    compile_manifest_dir: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    if let Some(dir) = explicit {
+        if !dir.is_dir() {
+            return Err(RecastError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("bridges directory does not exist: {}", dir.display()),
+            )));
+        }
+        return Ok(Some(dir.to_path_buf()));
+    }
+
+    let ws_bridges = workspace_root.join("bridges");
+    if is_bridges_package_dir(&ws_bridges) {
+        return Ok(Some(ws_bridges));
+    }
+
+    if let Some(exe) = current_exe {
+        for ancestor in exe.ancestors() {
+            let cand = ancestor.join("bridges");
+            if is_bridges_package_dir(&cand) {
+                return Ok(Some(cand));
+            }
+        }
+    }
+
+    if let Some(manifest_dir) = compile_manifest_dir {
+        if let Some(parent) = std::path::Path::new(manifest_dir).parent() {
+            let cand = parent.join("bridges");
+            if is_bridges_package_dir(&cand) {
+                return Ok(Some(cand));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 pub(crate) fn cmd_setup(store: &StateStore, args: SetupArgs) -> Result<CommandOutput> {
     let home_dir = resolve_home_dir()?;
     let probe = OsToolProbe;
     let runner = OsCommandRunner;
-    let candidate_bridges = store.root().join("bridges");
-    let bridges_dir = candidate_bridges.is_dir().then_some(candidate_bridges.as_path());
+    let current_exe = std::env::current_exe().ok();
+    let bridges_dir = resolve_bridges_dir(
+        store.root(),
+        args.bridges_dir.as_deref(),
+        current_exe.as_deref(),
+        option_env!("CARGO_MANIFEST_DIR"),
+    )?;
     let opts = SetupOptions {
         profile: args.profile,
         approve_pkg_manager: args.yes_pkg_mgr,
@@ -303,14 +358,18 @@ pub(crate) fn cmd_setup(store: &StateStore, args: SetupArgs) -> Result<CommandOu
         jdk_home: args.jdk_home,
         dry_run: args.dry_run,
     };
-    let report = run_setup(&opts, &probe, &runner, &home_dir, bridges_dir)?;
-    let human = format!(
+    let report = run_setup(&opts, &probe, &runner, &home_dir, bridges_dir.as_deref())?;
+    let mut human = format!(
         "Setup {} for profile '{}' ({} action(s), venv={}).",
         if report.dry_run { "dry-run" } else { "completed" },
         report.profile,
         report.actions.len(),
         report.venv_dir.display()
     );
+    for w in &report.warnings {
+        human.push_str("\nwarning: ");
+        human.push_str(w);
+    }
     let mut json_val = serde_json::to_value(&report)?;
     if let Some(obj) = json_val.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
@@ -441,17 +500,19 @@ pub(crate) fn cmd_evidence(store: &StateStore, command: EvidenceCommands) -> Res
 }
 
 fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.subdir)?;
+    if let Some(ref id) = args.id {
+        validate_safe_id(id)?;
+    }
     if args.kind.trim().is_empty() || args.summary.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "evidence add requires non-blank --kind and --summary".to_string(),
         });
     }
-    validate_safe_id(&args.subdir)?;
 
     let ledger = store.load_ledger()?;
     let ev_id = match args.id {
         Some(id) => {
-            validate_safe_id(&id)?;
             if ledger.evidence.iter().any(|e| e.id == id) {
                 return Err(RecastError::InvalidTransition {
                     message: format!("evidence '{id}' already exists"),
@@ -644,6 +705,10 @@ fn cmd_study_start(store: &StateStore, args: StudyStartArgs) -> Result<CommandOu
 }
 
 fn cmd_study_finish(store: &StateStore, args: StudyFinishArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
+    for ev_id in &args.evidence {
+        validate_safe_id(ev_id)?;
+    }
     if args.summary.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "study finish --summary must not be blank".to_string(),
@@ -683,4 +748,76 @@ fn cmd_study_finish(store: &StateStore, args: StudyFinishArgs) -> Result<Command
         }),
         human,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn resolve_bridges_dir_prefers_explicit_then_workspace_exe_and_manifest() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let exe_root = dir.path().join("install");
+        let exe_path = exe_root.join("bin/recast");
+        let manifest_root = dir.path().join("repo");
+        let manifest_cli = manifest_root.join("cli");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&manifest_cli).unwrap();
+
+        // Missing explicit path returns exit 2 error.
+        let err = resolve_bridges_dir(
+            &ws,
+            Some(&dir.path().join("missing")),
+            Some(&exe_path),
+            manifest_cli.to_str(),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        // None when nothing has bridges/pyproject.toml.
+        assert_eq!(
+            resolve_bridges_dir(&ws, None, Some(&exe_path), manifest_cli.to_str()).unwrap(),
+            None
+        );
+
+        // Falls back to compile-time manifest parent bridges/.
+        let manifest_bridges = manifest_root.join("bridges");
+        fs::create_dir_all(&manifest_bridges).unwrap();
+        fs::write(manifest_bridges.join("pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(
+            resolve_bridges_dir(&ws, None, Some(&exe_path), manifest_cli.to_str()).unwrap(),
+            Some(manifest_bridges.clone())
+        );
+
+        // Prefers exe ancestor sibling bridges/ over manifest fallback.
+        let exe_bridges = exe_root.join("bridges");
+        fs::create_dir_all(&exe_bridges).unwrap();
+        fs::write(exe_bridges.join("pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(
+            resolve_bridges_dir(&ws, None, Some(&exe_path), manifest_cli.to_str()).unwrap(),
+            Some(exe_bridges.clone())
+        );
+
+        // Prefers workspace bridges/ over exe ancestor.
+        let ws_bridges = ws.join("bridges");
+        fs::create_dir_all(&ws_bridges).unwrap();
+        fs::write(ws_bridges.join("pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(
+            resolve_bridges_dir(&ws, None, Some(&exe_path), manifest_cli.to_str()).unwrap(),
+            Some(ws_bridges.clone())
+        );
+
+        // Prefers explicit --bridges-dir over all.
+        let explicit = dir.path().join("explicit");
+        fs::create_dir_all(&explicit).unwrap();
+        assert_eq!(
+            resolve_bridges_dir(&ws, Some(&explicit), Some(&exe_path), manifest_cli.to_str())
+                .unwrap(),
+            Some(explicit)
+        );
+    }
 }

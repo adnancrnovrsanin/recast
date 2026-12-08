@@ -199,3 +199,34 @@ def test_default_mitmdump_runner_graceful_shutdown_flushes_output_on_timeout(
         assert recorded_signals == [signal.SIGINT]
     assert out_file.is_file() and json.loads(out_file.read_text(encoding="utf-8"))["log"]["version"] == "1.2"
 
+
+def test_record_proxy_session_resolves_mitmdump_sibling_to_sys_executable(
+    tmp_path: Path, monkeypatch
+):
+    venv_dir = tmp_path / "recast_venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_dir.mkdir(parents=True)
+    fake_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+    fake_py.write_bytes(b"")
+    fake_mitmdump = venv_dir / ("mitmdump.exe" if os.name == "nt" else "mitmdump")
+    fake_mitmdump.write_bytes(b"")
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_default_runner(cmd: list[str], har_path: Path, timeout_secs: float) -> bool:
+        seen_cmds.append(cmd)
+        har_path.write_text(
+            json.dumps({"log": {"version": "1.2", "entries": []}}),
+            encoding="utf-8",
+        )
+        return False
+
+    monkeypatch.setattr(web_proxy, "_default_mitmdump_runner", fake_default_runner)
+
+    out = record_proxy_session({}, tmp_path / ".recast/vault", runner=None)
+    assert out["summary"]["endpoint_count"] == 0
+    assert seen_cmds and seen_cmds[0][0] == str(fake_mitmdump)
+
+

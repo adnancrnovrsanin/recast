@@ -94,6 +94,8 @@ pub struct SliceRecord {
     pub checks: Vec<CheckSpec>,
     #[serde(default)]
     pub checks_locked: bool,
+    #[serde(default)]
+    pub no_target_claim: bool,
     pub consecutive_check_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_route: Option<RouteRecord>,
@@ -118,6 +120,7 @@ impl SliceRecord {
             decisions: Vec::new(),
             checks: Vec::new(),
             checks_locked: false,
+            no_target_claim: false,
             consecutive_check_failures: 0,
             last_route: None,
         }

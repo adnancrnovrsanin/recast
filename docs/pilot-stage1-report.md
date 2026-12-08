@@ -56,7 +56,7 @@ Final Pilot 1 ledger and slice state (`recast status`): 8 verified slices, 9 cla
 | 7 | `openssh-interop` | `interop` | `parity` | `chk-openssh` | Verified, `checks_locked: true` |
 | 8 | `gui-workbench` | `ui` | `parity`, `improve` | `chk-gui-tree`, `chk-gui-ui` | Verified, `checks_locked: true` |
 
-The compiled binary `puttygen-recast.exe` exposes `generate`, `inspect-ppk`, `fingerprint`, `export-openssh`, and `gui-tree`. Vault artifacts include `.recast/vault/decompilations/5bee19b98b5c-entry.c`, `.recast/vault/screenshots/43739c566e26-PuTTY_Key_Generator.png`, two normalized UI tree JSON files under `.recast/vault/ui_trees/`, and 10 evidence artifacts under `.recast/vault/evidence/`.
+The compiled binary `puttygen-recast.exe` exposes `generate`, `inspect-ppk`, `fingerprint`, `export-openssh`, and `gui-tree`. Vault artifacts include `.recast/vault/decompilations/5bee19b98b5c-entry.c`, `.recast/vault/screenshots/43739c566e26-PuTTY_Key_Generator.png`, two normalized UI tree JSON files under `.recast/vault/ui_trees/`, and 10 evidence artifacts under `.recast/vault/evidence/`. Note that `puttygen-recast`'s `launch_native_win32_window()` is a stub returning `Ok(())`, and `gui-workbench` parity was verified via `gui-tree` JSON + synthetic wireframe PNG (`render_workbench_png`) + `ui_check_cmd` (`ui_check.py`) rather than live Win32 window capture via `ui_tree`.
 
 ### Live `claim refute` cascade exercise
 
@@ -104,13 +104,29 @@ Every Recast defect found during the pilots received a failing test first, a fix
 | 3 | No CLI subcommand existed to register `CheckSpec` entries or configure `ui_check_cmd` without editing `.recast/slices/<id>.json` manually and risking bypass of `checks_locked`. Added `recast slice check-add` and `recast project ui-check` with `checks_locked` protection against overwriting existing check IDs. | `cli/tests/cli_workflow_tests.rs` (`cli_slice_check_add_and_project_ui_check_enforce_locks_and_run_real_checks`) | `cli/src/workflow_engine/mod.rs`, `cli/src/cli/mod.rs`, `cli/src/cli/workflow.rs`, `cli/src/cli/workspace.rs`, `skills/recast/SKILL.md`, `skills/recast/references/builder-brief.md` | `b6615f8` |
 | 4 | `web_cdp.inspect_page` defaulted to `backend="playwright"`, causing `recast recon` without `--skip-bridges` to exit `2` when optional Playwright was not installed. Defaulted to `backend="auto"` with fallback to `http` on `missing_dependency`, preserving explicit `playwright` strictness. | `bridges/tests/test_web_cdp.py` (`test_web_cdp_defaults_to_auto_and_falls_back_to_http_when_playwright_missing`), `cli/tests/bridge_integration_tests.rs` (`web_recon_without_skip_bridges_falls_back_to_http_when_playwright_absent`) | `bridges/recast_bridges/web_cdp.py` | `46e2a57` |
 
+## Stage 1 pilot caveats and final-review fix wave
+
+1. **Pilot 1 GUI candidate stub caveat:** In the external Pilot 1 candidate (`D:\Projects - Current\recast-pilots\puttygen\candidate\src\gui.rs`), `launch_native_win32_window()` is a stub returning `Ok(())`. Consequently, `gui-workbench` parity was verified using `puttygen-recast gui-tree` JSON (`build_workbench_ui_tree`) and synthetic wireframe PNG rendering (`render_workbench_png`) evaluated by `ui_check_cmd` (`ui_check.py`), rather than capturing a live Win32 candidate window through `ui_tree`.
+2. **Global tool coverage during live Phase 1B:** Live Phase 1B ran on a Windows host without `diec`, `ghidra`, `playwright`, and `mitmdump` installed globally (`winget` and `npm install -g` were not invoked). Pilot 1 exercised built-in `rust-headers` triage and `pyghidra_daemon --backend stub`, and Pilot 2 exercised `web_cdp` `http` fallback and `web_proxy` `parse_har` over a pre-captured HAR rather than live `PyGhidraBackend`, Playwright Chromium, or live `mitmdump` recording.
+3. **Final-review fix wave (`feat/recast-stage1`, following baseline `141424e`):** Closed all 9 code/spec findings and 3 documentation items surfaced in `.lucy/runs/2026-12-08-recast-stage1/final-review.md` with TDD regressions:
+   - `GhidraClient::startup_poll_timeout`: `120s` startup poll timeout for `--backend pyghidra` (`10s` for `--backend stub`).
+   - `web_proxy.py`: resolves `mitmdump`/`mitmdump.exe` sibling to `sys.executable` (`~/.recast/venv`) before `shutil.which`.
+   - `setup_doctor`: installs profile-matched `bridges` optional extras (`[desktop]`, `[web]`, `[desktop,web]`), adds autonomous venv `pip install playwright` for `web`/`all`, and probes `venv_python` for `import playwright` in `run_doctor`.
+   - `DesktopNativeAdapter`: gates `screenshot` strictly on `!is_stub` and restricts the `raw_tree` offline trust exemption to `snapshot` when `raw_tree` is a JSON object.
+   - `OsCommandRunner`: attaches Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`, `taskkill /F /T` fallback) on Windows and `process_group(0)` + `SIGKILL` to `-pid` on Unix, with bounded pipe-drain joins on timeout.
+   - `recast setup`: adds `--bridges-dir <path>` (exit `2` if missing) and falls back to `store.root()/bridges`, `current_exe()` ancestors, and compile-time `CARGO_MANIFEST_DIR` parent `bridges/`.
+   - `claim add` & `verify`: requires non-empty `--evidence` for `claim add --status proven`, rejects direct `waived`/`refuted` creation in `claim add`, and requires non-empty `evidence_ids` on `Proven` parity claims at `Verify`.
+   - `Study -> Decide`: adds additive `SliceRecord::no_target_claim` and `recast slice decide --no-target-claim` for purely net-new `improve`/`drop` slices.
+   - CLI ID safety: enforces `validate_safe_id` (exit `2`, `path_traversal`) across all slice, claim, decision, check, evidence, and study ID arguments before `NotFound` lookups.
+   - Doc polish: updated `skills/recast/SKILL.md`, `pilots/puttygen/PLAYBOOK.md`, `pilots/juice-shop/PLAYBOOK.md`, and `README.md`.
+
 ## Verification gate
 
-The full repository verification suite passes on `feat/recast-stage1`:
+The full repository verification suite passes on `feat/recast-stage1` after the final-review fix wave:
 
-- `cargo test --manifest-path cli/Cargo.toml`: 48 passed, 0 failed across unit tests (`11`) and 10 integration test suites (`bridge_integration_tests`: `4`, `check_runner_tests`: `3`, `cli_workflow_tests`: `3`, `hook_dispatcher_tests`: `4`, `host_manifests_tests`: `1`, `pilot_playbooks_tests`: `1`, `spec_linter_trust_tests`: `3`, `state_store_tests`: `6`, `triage_diff_setup_tests`: `6`, `workflow_engine_tests`: `6`).
+- `cargo test --manifest-path cli/Cargo.toml`: 61 passed, 0 failed across unit tests (`16`) and 10 integration test suites (`bridge_integration_tests`: `4`, `check_runner_tests`: `4`, `cli_workflow_tests`: `6`, `hook_dispatcher_tests`: `4`, `host_manifests_tests`: `1`, `pilot_playbooks_tests`: `1`, `spec_linter_trust_tests`: `3`, `state_store_tests`: `6`, `triage_diff_setup_tests`: `8`, `workflow_engine_tests`: `8`).
 - `cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`: 0 warnings, exit `0`.
-- `python -m pytest -p no:cacheprovider bridges/tests -v`: 18 passed, 0 failed.
+- `python -m pytest -p no:cacheprovider bridges/tests -v`: 19 passed, 0 failed.
 - `node --test .opencode-plugin/index.test.mjs`: 1 passed, 0 failed.
-- Pilot candidate suites: `cargo test --manifest-path "D:\Projects - Current\recast-pilots\puttygen\candidate\Cargo.toml"` passed 9/9 integration tests; `npm --prefix "D:\Projects - Current\recast-pilots\juice-shop\candidate" test` passed 8/8 integration tests.
+- Pilot candidate suites (unchanged from Phase 1B): `cargo test --manifest-path "D:\Projects - Current\recast-pilots\puttygen\candidate\Cargo.toml"` passed 9/9 integration tests; `npm --prefix "D:\Projects - Current\recast-pilots\juice-shop\candidate" test` passed 8/8 integration tests.
 - `git status --short`: zero third-party pilot binaries or pilot directories tracked or untracked in the `recast` repository (only pre-existing untracked `cli/Cargo.lock`).

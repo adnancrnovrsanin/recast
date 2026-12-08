@@ -86,7 +86,9 @@ fn transitive_refutation_reopens_verified_slices_and_reverify_skips_first_slice_
 
     // Re-verifying reopened s1 (while s2 is still reopened) must not re-fire after_first_slice or group_boundary.
     reopen_slice(&mut state, &mut slices, "s1", SliceStatus::Study, NOW).unwrap();
-    add_claim(&mut ledger, &slices, Claim::new("c1b", "s1", "fixed rule", ClaimStatus::Proven)).unwrap();
+    let mut c1b = Claim::new("c1b", "s1", "fixed rule", ClaimStatus::Proven);
+    c1b.evidence_ids.push("ev-1".into());
+    add_claim(&mut ledger, &slices, c1b).unwrap();
     advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW).unwrap();
     record_decision(&mut slices, "s1", Decision { id: "d1b".into(), behavior: "rule".into(), kind: DecisionKind::Parity, claim_ids: vec!["c1b".into()], notes: String::new() }).unwrap();
     advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW).unwrap();
@@ -237,4 +239,88 @@ fn parity_decision_rejects_empty_claim_ids_at_record_build_and_verify() {
         advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW),
         Err(RecastError::GateBlocked { .. })
     ));
+}
+
+#[test]
+fn proven_parity_claim_without_evidence_blocks_verify() {
+    let (proj, mut ledger, mut state, mut slices) = fixture();
+    state.recon_completed = true;
+    slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Study, None, NOW).unwrap();
+    add_claim(&mut ledger, &slices, Claim::new("c1", "s1", "rule", ClaimStatus::Proven)).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW).unwrap();
+    record_decision(
+        &mut slices,
+        "s1",
+        Decision {
+            id: "d1".into(),
+            behavior: "rule".into(),
+            kind: DecisionKind::Parity,
+            claim_ids: vec!["c1".into()],
+            notes: String::new(),
+        },
+    )
+    .unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Check, None, NOW).unwrap();
+
+    let err = advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW)
+        .unwrap_err();
+    assert!(matches!(err, RecastError::GateBlocked { .. }), "expected GateBlocked, got {err:?}");
+    assert_eq!(err.exit_code(), 1);
+
+    prove_claim(&mut ledger, "c1", vec!["ev-1".into()]).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW).unwrap();
+}
+
+#[test]
+fn study_to_decide_allows_no_target_claim_marker_for_net_new_improvements() {
+    let (proj, ledger, mut state, mut slices) = fixture();
+    state.recon_completed = true;
+    let s = SliceRecord::planned("s1", "net-new", 1, vec![]);
+    assert!(!s.no_target_claim);
+    slices.insert("s1".into(), s);
+
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Study, None, NOW).unwrap();
+    assert!(matches!(
+        advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW),
+        Err(RecastError::GateBlocked { .. })
+    ));
+
+    slices.get_mut("s1").unwrap().no_target_claim = true;
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW).unwrap();
+
+    record_decision(
+        &mut slices,
+        "s1",
+        Decision {
+            id: "d1".into(),
+            behavior: "net-new security hardening".into(),
+            kind: DecisionKind::Improve,
+            claim_ids: vec![],
+            notes: "no legacy target behavior".into(),
+        },
+    )
+    .unwrap();
+    // Parity decisions still require claims even when no_target_claim is set.
+    assert!(matches!(
+        record_decision(
+            &mut slices,
+            "s1",
+            Decision {
+                id: "d2".into(),
+                behavior: "legacy rule".into(),
+                kind: DecisionKind::Parity,
+                claim_ids: vec![],
+                notes: String::new(),
+            },
+        ),
+        Err(RecastError::GateBlocked { .. })
+    ));
+
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Net-new\nHardening."), NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Check, None, NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW).unwrap();
+    assert_eq!(slices["s1"].status, SliceStatus::Verified);
 }

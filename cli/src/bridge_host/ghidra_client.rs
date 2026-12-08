@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{RecastError, Result};
 use crate::setup_doctor::config::load_user_config;
 
-const STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const STUB_STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const PYGHIDRA_STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -62,6 +63,14 @@ impl GhidraClient {
 
     pub fn runtime_path(&self) -> &Path {
         &self.runtime_path
+    }
+
+    pub fn startup_poll_timeout(&self) -> Duration {
+        if self.backend == "pyghidra" {
+            PYGHIDRA_STARTUP_POLL_TIMEOUT
+        } else {
+            STUB_STARTUP_POLL_TIMEOUT
+        }
     }
 
     /// Ensure a healthy daemon is running for `binary_path`, reusing an existing matching
@@ -165,7 +174,8 @@ impl GhidraClient {
             ),
         })?;
 
-        let deadline = Instant::now() + STARTUP_POLL_TIMEOUT;
+        let startup_timeout = self.startup_poll_timeout();
+        let deadline = Instant::now() + startup_timeout;
         loop {
             if let Some(status) = child.try_wait().map_err(|err| RecastError::ToolError {
                 tool: "pyghidra_daemon".to_string(),
@@ -190,8 +200,10 @@ impl GhidraClient {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(RecastError::Timeout {
-                    message: "timed out waiting for pyghidra_daemon health check after 10s"
-                        .to_string(),
+                    message: format!(
+                        "timed out waiting for pyghidra_daemon health check after {}s",
+                        startup_timeout.as_secs()
+                    ),
                 });
             }
             thread::sleep(POLL_INTERVAL);
@@ -601,5 +613,26 @@ mod tests {
         assert!(client.status().unwrap().is_none());
         assert!(!runtime.exists());
         assert!(!client.stop().unwrap());
+    }
+
+    #[test]
+    fn startup_poll_timeout_allows_120s_for_pyghidra_and_10s_for_stub() {
+        let dir = TempDir::new().unwrap();
+        let pyghidra = GhidraClient::new(
+            dir.path().join("r1.json"),
+            dir.path().join("c"),
+            dir.path().join("v"),
+            "python",
+            "pyghidra",
+        );
+        let stub = GhidraClient::new(
+            dir.path().join("r2.json"),
+            dir.path().join("c"),
+            dir.path().join("v"),
+            "python",
+            "stub",
+        );
+        assert!(pyghidra.startup_poll_timeout() >= Duration::from_secs(120));
+        assert_eq!(stub.startup_poll_timeout(), Duration::from_secs(10));
     }
 }

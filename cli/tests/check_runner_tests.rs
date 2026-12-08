@@ -171,3 +171,64 @@ fn os_command_runner_resolves_windows_cmd_shim_and_preserves_exit_codes() {
         .unwrap();
     assert_eq!(out_fail.status.code(), Some(1));
 }
+
+#[test]
+fn os_command_runner_reaps_timeout_with_sleeping_grandchild_without_hanging() {
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+
+    #[cfg(windows)]
+    let (program, args) = {
+        let script = dir.path().join("hang_tree.cmd");
+        let py_code = "import pathlib, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); pathlib.Path('grandchild.pid').write_text(str(p.pid)); time.sleep(10)";
+        fs::write(&script, format!("@echo off\r\n{py} -c \"{py_code}\"\r\n")).unwrap();
+        (script.to_string_lossy().into_owned(), Vec::<String>::new())
+    };
+
+    #[cfg(unix)]
+    let (program, args) = {
+        let py_code = "import pathlib, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); pathlib.Path('grandchild.pid').write_text(str(p.pid)); time.sleep(10)";
+        (
+            "sh".to_string(),
+            vec!["-c".to_string(), format!("{py} -c \"{py_code}\"")],
+        )
+    };
+
+    let start = Instant::now();
+    let err = OsCommandRunner
+        .run(&CommandRequest {
+            program,
+            args,
+            cwd: dir.path().to_path_buf(),
+            timeout_secs: 1,
+            stdin: None,
+        })
+        .unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert!(matches!(err, RecastError::Timeout { .. }), "got {err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "reap_and_drain hung on grandchild pipes for {elapsed:?}"
+    );
+
+    if let Ok(pid_raw) = fs::read_to_string(dir.path().join("grandchild.pid")) {
+        let pid = pid_raw.trim();
+        assert!(!pid.is_empty());
+        #[cfg(windows)]
+        {
+            let tl = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&tl.stdout);
+            assert!(
+                !stdout.contains(&format!("\"{pid}\"")),
+                "grandchild PID {pid} survived timeout reap: {stdout}"
+            );
+        }
+    }
+}

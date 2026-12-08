@@ -16,6 +16,19 @@ pub trait ToolProbe: Send + Sync {
     fn which(&self, bin: &str) -> Option<PathBuf>;
     fn version_output(&self, bin: &str, args: &[&str]) -> Option<String>;
     fn platform(&self) -> &str;
+    fn check_python_import(&self, python_exe: &Path, module: &str) -> bool {
+        if !python_exe.is_file() {
+            return false;
+        }
+        let args = vec!["-c".to_string(), format!("import {module}")];
+        let (prog, wrapped_args) =
+            wrap_command_for_platform(python_exe, &args, self.platform());
+        Command::new(prog)
+            .args(&wrapped_args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }
 
 /// Production `ToolProbe` querying `PATH` and spawning `--version` checks.
@@ -156,6 +169,8 @@ pub struct SetupReport {
     pub venv_dir: PathBuf,
     pub config_saved: bool,
     pub actions: Vec<SetupAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,18 +371,36 @@ pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Resu
                 fix: "Included with Node.js".to_string(),
             },
         ));
-        tools.push(check_tool(
-            probe,
-            ToolSpec {
-                name: "playwright",
-                category: "web",
-                required: false,
-                bins: &["playwright"],
-                version_args: &["--version"],
-                venv_candidate: Some(venv_bin_path(&venv_dir, &platform, "playwright")),
-                fix: "Install Playwright via: npm install -g playwright".to_string(),
+        let venv_python = venv_bin_path(&venv_dir, &platform, "python");
+        let py_pw_installed =
+            venv_python.is_file() && probe.check_python_import(&venv_python, "playwright");
+        let py_pw_version = if py_pw_installed {
+            probe.version_output(
+                &venv_python.to_string_lossy(),
+                &[
+                    "-c",
+                    "import importlib.metadata\ntry:\n print(importlib.metadata.version('playwright'))\nexcept Exception:\n pass",
+                ],
+            )
+        } else {
+            None
+        };
+        tools.push(ToolStatus {
+            name: "playwright".to_string(),
+            category: "web".to_string(),
+            required: false,
+            installed: py_pw_installed,
+            path: py_pw_installed.then_some(venv_python),
+            version: py_pw_version,
+            fix: if py_pw_installed {
+                None
+            } else {
+                Some(
+                    "Install Python Playwright in ~/.recast/venv via: recast setup --profile web"
+                        .to_string(),
+                )
             },
-        ));
+        });
         tools.push(check_tool(
             probe,
             ToolSpec {
@@ -585,12 +618,18 @@ pub fn run_setup(
     if let Some(bridges_dir) = repo_bridges_dir {
         let venv_python = venv_bin_path(&venv_dir, platform, "python");
         let program = venv_python.to_string_lossy().into_owned();
+        let extra = match scope {
+            ProfileScope::Desktop => "[desktop]",
+            ProfileScope::Web => "[web]",
+            ProfileScope::All => "[desktop,web]",
+        };
+        let editable_spec = format!("{}{}", bridges_dir.to_string_lossy(), extra);
         let args = vec![
             "-m".to_string(),
             "pip".to_string(),
             "install".to_string(),
             "-e".to_string(),
-            bridges_dir.to_string_lossy().into_owned(),
+            editable_spec,
         ];
         let (executed, note) = if opts.dry_run {
             (false, Some("dry-run: skipped execution".to_string()))
@@ -673,6 +712,56 @@ pub fn run_setup(
         }
     }
 
+    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
+        let playwright_installed = doctor
+            .tools
+            .iter()
+            .any(|t| t.name == "playwright" && t.installed);
+        let venv_python = venv_bin_path(&venv_dir, platform, "python");
+        let covered_by_bridges = repo_bridges_dir.is_some()
+            && (opts.dry_run
+                || !venv_python.is_file()
+                || probe.check_python_import(&venv_python, "playwright"));
+        if !playwright_installed && !covered_by_bridges {
+            let program = venv_python.to_string_lossy().into_owned();
+            let args = vec![
+                "-m".to_string(),
+                "pip".to_string(),
+                "install".to_string(),
+                "playwright".to_string(),
+            ];
+            let (executed, note) = if opts.dry_run {
+                (false, Some("dry-run: skipped execution".to_string()))
+            } else {
+                run_setup_command(runner, &program, &args, home_dir)?;
+                (true, None)
+            };
+            let mut command = vec![program];
+            command.extend(args);
+            actions.push(SetupAction {
+                id: "install_python_playwright".to_string(),
+                description: format!("Install Python playwright in {}", venv_dir.display()),
+                command,
+                requires_confirmation: false,
+                executed,
+                note,
+            });
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if repo_bridges_dir.is_none() {
+        let venv_python = venv_bin_path(&venv_dir, platform, "python");
+        let bridges_importable =
+            venv_python.is_file() && probe.check_python_import(&venv_python, "recast_bridges");
+        if !bridges_importable {
+            warnings.push(
+                "bridges/ directory not found and recast_bridges is not importable in venv; rerun with --bridges-dir <path>"
+                    .to_string(),
+            );
+        }
+    }
+
     Ok(SetupReport {
         schema_version: SCHEMA_VERSION,
         profile: opts.profile.clone(),
@@ -680,6 +769,7 @@ pub fn run_setup(
         venv_dir,
         config_saved: should_save_cfg,
         actions,
+        warnings,
     })
 }
 
@@ -790,5 +880,16 @@ mod tests {
         assert!(calls2.iter().any(|c| c[0] == "brew"));
         assert!(calls2.iter().any(|c| c[0] == "npm"));
         assert!(rep2.actions.iter().filter(|a| a.requires_confirmation).all(|a| a.executed));
+    }
+
+    #[test]
+    fn os_tool_probe_checks_python_module_importability() {
+        let probe = OsToolProbe;
+        let py = probe
+            .which("python")
+            .or_else(|| probe.which("python3"))
+            .expect("python available for test");
+        assert!(probe.check_python_import(&py, "json"));
+        assert!(!probe.check_python_import(&py, "recast_nonexistent_module_xyz"));
     }
 }

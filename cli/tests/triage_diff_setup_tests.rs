@@ -333,3 +333,197 @@ fn doctor_and_setup_prefer_windows_cmd_shim_over_extensionless_posix_shim() {
     assert_eq!(cmd[1], "/C");
     assert!(cmd[2].as_str().unwrap().to_ascii_lowercase().ends_with("npm.cmd"));
 }
+
+struct PlaywrightProbe {
+    bins: HashMap<String, (PathBuf, String)>,
+    playwright_importable: bool,
+}
+impl ToolProbe for PlaywrightProbe {
+    fn which(&self, bin: &str) -> Option<PathBuf> {
+        self.bins.get(bin).map(|(p, _)| p.clone())
+    }
+    fn version_output(&self, bin: &str, _: &[&str]) -> Option<String> {
+        self.bins.get(bin).map(|(_, v)| v.clone())
+    }
+    fn platform(&self) -> &str {
+        if cfg!(windows) {
+            "windows"
+        } else {
+            "linux"
+        }
+    }
+    fn check_python_import(&self, python_exe: &std::path::Path, module: &str) -> bool {
+        python_exe.is_file() && module == "playwright" && self.playwright_importable
+    }
+}
+
+#[test]
+fn setup_installs_profile_bridges_extras_and_python_playwright_and_doctor_probes_venv() {
+    let home = TempDir::new().unwrap();
+    let bridges = home.path().join("bridges");
+    fs::create_dir_all(&bridges).unwrap();
+    fs::write(bridges.join("pyproject.toml"), "[project]\nname='recast-bridges'\n").unwrap();
+
+    let mut probe = PlaywrightProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            // Node's playwright CLI on PATH must NOT fool doctor into reporting Python playwright installed.
+            ("playwright".into(), (PathBuf::from("playwright"), "Version 1.50.0".into())),
+        ]),
+        playwright_importable: false,
+    };
+
+    // 1. Bridges extras match profile scope.
+    for (profile, expected_suffix) in [
+        ("desktop", "[desktop]"),
+        ("desktop:native", "[desktop]"),
+        ("web", "[web]"),
+        ("all", "[desktop,web]"),
+    ] {
+        let rep = run_setup(
+            &SetupOptions {
+                profile: profile.into(),
+                approve_pkg_manager: false,
+                ghidra_dir: None,
+                jdk_home: None,
+                dry_run: true,
+            },
+            &probe,
+            &OkRunner,
+            home.path(),
+            Some(&bridges),
+        )
+        .unwrap();
+        let install_bridges = rep
+            .actions
+            .iter()
+            .find(|a| a.id == "install_bridges")
+            .expect("install_bridges action");
+        assert!(
+            install_bridges.command.last().unwrap().ends_with(expected_suffix),
+            "profile {profile} expected suffix {expected_suffix}, got {:?}",
+            install_bridges.command
+        );
+    }
+
+    // 2. When repo_bridges_dir is None on web profile, Python playwright installs autonomously in venv.
+    let runner = CaptureRunner(Mutex::new(Vec::new()));
+    let rep_web = run_setup(
+        &SetupOptions {
+            profile: "web".into(),
+            approve_pkg_manager: false,
+            ghidra_dir: None,
+            jdk_home: None,
+            dry_run: false,
+        },
+        &probe,
+        &runner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+    let py_pw_action = rep_web
+        .actions
+        .iter()
+        .find(|a| !a.requires_confirmation && a.command.ends_with(&["-m".into(), "pip".into(), "install".into(), "playwright".into()]))
+        .expect("autonomous pip install playwright action missing");
+    assert!(py_pw_action.executed);
+
+    // 3. Doctor probes venv python for playwright importability rather than Node CLI on PATH.
+    let venv_py = if cfg!(windows) {
+        home.path().join(".recast/venv/Scripts/python.exe")
+    } else {
+        home.path().join(".recast/venv/bin/python")
+    };
+    fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+    fs::write(&venv_py, b"").unwrap();
+
+    let doc_missing = run_doctor("web", &probe, home.path()).unwrap();
+    let pw_missing = doc_missing.tools.iter().find(|t| t.name == "playwright").unwrap();
+    assert!(!pw_missing.installed, "Node playwright CLI must not mark Python playwright installed");
+
+    probe.playwright_importable = true;
+    let doc_present = run_doctor("web", &probe, home.path()).unwrap();
+    let pw_present = doc_present.tools.iter().find(|t| t.name == "playwright").unwrap();
+    assert!(pw_present.installed);
+    assert_eq!(pw_present.path.as_deref(), Some(venv_py.as_path()));
+}
+
+#[test]
+fn cli_setup_discovers_bridges_from_external_workspace_and_honors_explicit_bridges_dir() {
+    let dir = TempDir::new().unwrap();
+    let run_cli = |args: &[&str]| -> (i32, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into(),
+        )
+    };
+
+    // Missing explicit --bridges-dir exits 2.
+    let (code_missing, out_missing) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop",
+        "--bridges-dir",
+        dir.path().join("nope_bridges").to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(code_missing, 2, "stdout: {out_missing}");
+
+    // Valid explicit --bridges-dir installs from that directory with matching extras.
+    let custom_bridges = dir.path().join("custom_bridges");
+    fs::create_dir_all(&custom_bridges).unwrap();
+    fs::write(custom_bridges.join("pyproject.toml"), "[project]\nname='custom'\n").unwrap();
+    let (code_custom, out_custom) = run_cli(&[
+        "setup",
+        "--profile",
+        "desktop",
+        "--bridges-dir",
+        custom_bridges.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(code_custom, 0, "stdout: {out_custom}");
+    let custom_json: serde_json::Value = serde_json::from_str(&out_custom).unwrap();
+    let custom_action = custom_json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "install_bridges")
+        .expect("explicit --bridges-dir should schedule install_bridges");
+    let expected_custom = format!("{}[desktop]", custom_bridges.display());
+    assert_eq!(
+        custom_action["command"].as_array().unwrap().last().unwrap().as_str(),
+        Some(expected_custom.as_str())
+    );
+
+    // Omitting --bridges-dir in an external workspace without local bridges/ still discovers repo bridges/.
+    let (code_ext, out_ext) = run_cli(&["setup", "--profile", "all", "--dry-run", "--json"]);
+    assert_eq!(code_ext, 0, "stdout: {out_ext}");
+    let ext_json: serde_json::Value = serde_json::from_str(&out_ext).unwrap();
+    let ext_action = ext_json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "install_bridges")
+        .expect("external workspace setup should discover repo bridges/");
+    let arg_spec = ext_action["command"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        arg_spec.ends_with("bridges[desktop,web]"),
+        "expected discovered bridges[desktop,web], got {arg_spec}"
+    );
+}

@@ -737,3 +737,277 @@ fn cli_slice_check_add_and_project_ui_check_enforce_locks_and_run_real_checks() 
     );
 }
 
+#[test]
+fn cli_claim_add_requires_evidence_for_proven_and_rejects_direct_waived_or_refuted() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "desktop",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let store = StateStore::new(dir.path());
+    store
+        .mutate_atomically(|snap| {
+            snap.state.recon_completed = true;
+            snap.slices
+                .insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+
+    for (status, expected_msg_part) in [
+        ("proven", "evidence"),
+        ("waived", "claim waive"),
+        ("refuted", "claim refute"),
+    ] {
+        let (code, out) = run(
+            dir.path(),
+            &[
+                "claim",
+                "add",
+                "--slice",
+                "s1",
+                "--statement",
+                "some statement",
+                "--status",
+                status,
+                "--json",
+            ],
+        );
+        assert_eq!(code, 1, "status {status} should exit 1, got stdout: {out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["error_code"], "gate_blocked");
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains(expected_msg_part),
+            "expected '{expected_msg_part}' in error message: {out}"
+        );
+    }
+}
+
+#[test]
+fn cli_slice_decide_no_target_claim_advances_net_new_slice_and_blocks_without_flag() {
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "desktop",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let store = StateStore::new(dir.path());
+    store
+        .mutate_atomically(|snap| {
+            snap.state.recon_completed = true;
+            let mut s1 = SliceRecord::planned("s1", "net-new", 1, vec![]);
+            s1.checks.push(CheckSpec {
+                id: "chk-1".into(),
+                kind: CheckKind::Regression,
+                command: vec![py.into(), "-c".into(), "print('ok')".into()],
+                baseline_command: None,
+                fixtures_dir: ".".into(),
+                timeout_secs: 5,
+                ui: None,
+            });
+            snap.slices.insert("s1".into(), s1);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+
+    // Without --no-target-claim and zero claims, Study -> Decide must be blocked (exit 1).
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--behavior",
+                "net-new improvement",
+                "--kind",
+                "improve",
+                "--json",
+            ]
+        )
+        .0,
+        1
+    );
+
+    // --no-target-claim is rejected with --kind parity (exit 1).
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--behavior",
+                "parity claim",
+                "--kind",
+                "parity",
+                "--no-target-claim",
+                "--json",
+            ]
+        )
+        .0,
+        1
+    );
+
+    // With --no-target-claim on improve, Study -> Decide succeeds and persists no_target_claim=true.
+    let (code, dec_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "decide",
+            "s1",
+            "--behavior",
+            "net-new improvement",
+            "--kind",
+            "improve",
+            "--no-target-claim",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {dec_out}");
+    let dec_json: Value = serde_json::from_str(&dec_out).unwrap();
+    assert_eq!(dec_json["slice"]["no_target_claim"], true);
+    assert_eq!(dec_json["slice"]["status"], "decide");
+
+    fs::write(store.slice_dir("s1").unwrap().join("spec.md"), "# Net-new\nImprovement spec.").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "verify", "s1", "--json"]).0, 0);
+}
+
+#[test]
+fn cli_rejects_unsafe_ids_with_exit2_path_traversal_across_all_subcommands() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "desktop",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let ev_file = dir.path().join("ev.txt");
+    fs::write(&ev_file, "payload").unwrap();
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["slice", "show", "../escape", "--json"],
+        vec!["slice", "start", "../escape", "--json"],
+        vec!["slice", "start", "a/b", "--json"],
+        vec!["slice", "decide", "../escape", "--behavior", "b", "--kind", "improve", "--json"],
+        vec!["slice", "decide", "s1", "--id", "../bad", "--behavior", "b", "--kind", "improve", "--json"],
+        vec!["slice", "decide", "s1", "--behavior", "b", "--kind", "parity", "--claim", "a/b", "--json"],
+        vec!["slice", "build", "../escape", "--json"],
+        vec!["slice", "check-add", "../escape", "--cmd", "echo", "--json"],
+        vec!["slice", "check-add", "s1", "--id", "a/b", "--cmd", "echo", "--json"],
+        vec!["slice", "check", "../escape", "--json"],
+        vec!["slice", "verify", "../escape", "--json"],
+        vec!["slice", "route", "../escape", "--to", "builder", "--reason", "r", "--json"],
+        vec!["slice", "reopen", "../escape", "--to", "study", "--json"],
+        vec!["claim", "add", "--slice", "../escape", "--statement", "x", "--json"],
+        vec!["claim", "add", "--id", "a/b", "--slice", "s1", "--statement", "x", "--json"],
+        vec!["claim", "add", "--slice", "s1", "--statement", "x", "--evidence", "../ev", "--json"],
+        vec!["claim", "prove", "../escape", "--evidence", "ev-1", "--json"],
+        vec!["claim", "prove", "c1", "--evidence", "a/b", "--json"],
+        vec!["claim", "waive", "../escape", "--reason", "r", "--approved-by", "a", "--json"],
+        vec!["claim", "refute", "../escape", "--by-slice", "s1", "--evidence", "ev-1", "--reason", "r", "--json"],
+        vec!["claim", "refute", "c1", "--by-slice", "a/b", "--evidence", "ev-1", "--reason", "r", "--json"],
+        vec!["claim", "refute", "c1", "--by-slice", "s1", "--evidence", "../ev", "--reason", "r", "--json"],
+        vec![
+            "evidence",
+            "add",
+            "--id",
+            "../escape",
+            "--kind",
+            "trace",
+            "--file",
+            ev_file.to_str().unwrap(),
+            "--summary",
+            "s",
+            "--json",
+        ],
+        vec![
+            "evidence",
+            "add",
+            "--kind",
+            "trace",
+            "--file",
+            ev_file.to_str().unwrap(),
+            "--summary",
+            "s",
+            "--subdir",
+            "a/b",
+            "--json",
+        ],
+    ];
+
+    for args in cases {
+        let (code, out) = run(dir.path(), &args);
+        assert_eq!(code, 2, "args {args:?} expected exit 2, got {code}: {out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["error_code"], "path_traversal",
+            "args {args:?} expected path_traversal, got {out}"
+        );
+    }
+}
+

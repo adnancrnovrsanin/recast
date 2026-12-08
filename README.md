@@ -80,6 +80,6 @@ Run the Rust CLI tests, Python bridge tests, and OpenCode shim tests from the re
 
 ```powershell
 cargo test --manifest-path cli/Cargo.toml
-PYTHONPATH=bridges pytest -p no:cacheprovider bridges/tests -v
+$env:PYTHONPATH = "bridges"; python -m pytest -p no:cacheprovider bridges/tests -v
 node --test .opencode-plugin/index.test.mjs
 ```

@@ -221,6 +221,10 @@ pub struct SliceDecideArgs {
     #[arg(long = "claim")]
     pub claims: Vec<String>,
 
+    /// Explicit marker allowing Study -> Decide with zero Target claims for net-new improve/drop slices
+    #[arg(long)]
+    pub no_target_claim: bool,
+
     /// Optional notes
     #[arg(long, default_value = "")]
     pub notes: String,
@@ -459,6 +463,7 @@ fn cmd_slice_advance(
     slice_id: &str,
     target: SliceStatus,
 ) -> Result<CommandOutput> {
+    validate_safe_id(slice_id)?;
     let now = now_rfc3339();
     let (slice, state) = store.mutate_atomically(|snap| {
         workflow_engine::advance_slice(
@@ -493,6 +498,18 @@ fn cmd_slice_advance(
 }
 
 fn cmd_slice_decide(store: &StateStore, args: SliceDecideArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
+    if let Some(ref dec_id) = args.decision_id {
+        validate_safe_id(dec_id)?;
+    }
+    for cid in &args.claims {
+        validate_safe_id(cid)?;
+    }
+    if args.no_target_claim && matches!(args.kind, DecisionKindArg::Parity) {
+        return Err(RecastError::GateBlocked {
+            message: "--no-target-claim is only valid for improve or drop decisions".to_string(),
+        });
+    }
     let now = now_rfc3339();
     let (slice, decision, state) = store.mutate_atomically(|snap| {
         let current_status = snap
@@ -502,6 +519,12 @@ fn cmd_slice_decide(store: &StateStore, args: SliceDecideArgs) -> Result<Command
             .ok_or_else(|| RecastError::NotFound {
                 message: format!("slice '{}' not found", args.id),
             })?;
+
+        if args.no_target_claim {
+            if let Some(slice_mut) = snap.slices.get_mut(&args.id) {
+                slice_mut.no_target_claim = true;
+            }
+        }
 
         if current_status == SliceStatus::Study {
             workflow_engine::advance_slice(
@@ -618,6 +641,10 @@ fn parse_viewport(raw: &str) -> Result<Viewport> {
 }
 
 fn cmd_slice_check_add(store: &StateStore, args: SliceCheckAddArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
+    if let Some(ref check_id) = args.check_id {
+        validate_safe_id(check_id)?;
+    }
     if !args.cmd_args.is_empty() && !args.command.is_empty() {
         return Err(RecastError::GateBlocked {
             message: "pass either --cmd or trailing `-- <command>`, not both".to_string(),
@@ -700,6 +727,7 @@ fn cmd_slice_check_add(store: &StateStore, args: SliceCheckAddArgs) -> Result<Co
 }
 
 fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
     let now = now_rfc3339();
     let (project, slice) = store.mutate_atomically(|snap| {
         if let Some(pause) = &snap.state.pause {
@@ -804,6 +832,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
 }
 
 fn cmd_slice_route(store: &StateStore, args: SliceRouteArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
     let now = now_rfc3339();
     let target: RouteTarget = args.to.into();
     let slice = store.mutate_atomically(|snap| {
@@ -824,6 +853,7 @@ fn cmd_slice_route(store: &StateStore, args: SliceRouteArgs) -> Result<CommandOu
 }
 
 fn cmd_slice_reopen(store: &StateStore, args: SliceReopenArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
     let now = now_rfc3339();
     let target_phase: SliceStatus = args.to.into();
     let (slice, state) = store.mutate_atomically(|snap| {
@@ -867,6 +897,36 @@ fn find_claim_cloned(claims: &[Claim], claim_id: &str) -> Result<Claim> {
 }
 
 fn cmd_claim_add(store: &StateStore, args: ClaimAddArgs) -> Result<CommandOutput> {
+    if let Some(ref id) = args.id {
+        validate_safe_id(id)?;
+    }
+    for sid in &args.slices {
+        validate_safe_id(sid)?;
+    }
+    for ev_id in &args.evidence {
+        validate_safe_id(ev_id)?;
+    }
+
+    match args.status {
+        ClaimStatusArg::Proven if args.evidence.is_empty() => {
+            return Err(RecastError::GateBlocked {
+                message: "claim add --status proven requires at least one --evidence ID"
+                    .to_string(),
+            });
+        }
+        ClaimStatusArg::Waived => {
+            return Err(RecastError::GateBlocked {
+                message: "cannot create a waived claim directly with claim add; add as unknown or inferred and run 'recast claim waive'".to_string(),
+            });
+        }
+        ClaimStatusArg::Refuted => {
+            return Err(RecastError::GateBlocked {
+                message: "cannot create a refuted claim directly with claim add; run 'recast claim refute'".to_string(),
+            });
+        }
+        _ => {}
+    }
+
     let claim = store.mutate_atomically(|snap| {
         let claim_id = match args.id {
             Some(id) => id,
@@ -911,6 +971,10 @@ fn cmd_claim_add(store: &StateStore, args: ClaimAddArgs) -> Result<CommandOutput
 }
 
 fn cmd_claim_prove(store: &StateStore, args: ClaimProveArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
+    for ev_id in &args.evidence {
+        validate_safe_id(ev_id)?;
+    }
     let claim = store.mutate_atomically(|snap| {
         workflow_engine::prove_claim(&mut snap.ledger, &args.id, args.evidence)?;
         find_claim_cloned(&snap.ledger.claims, &args.id)
@@ -926,6 +990,7 @@ fn cmd_claim_prove(store: &StateStore, args: ClaimProveArgs) -> Result<CommandOu
 }
 
 fn cmd_claim_waive(store: &StateStore, args: ClaimWaiveArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
     let now = now_rfc3339();
     let claim = store.mutate_atomically(|snap| {
         workflow_engine::waive_claim(
@@ -948,6 +1013,9 @@ fn cmd_claim_waive(store: &StateStore, args: ClaimWaiveArgs) -> Result<CommandOu
 }
 
 fn cmd_claim_refute(store: &StateStore, args: ClaimRefuteArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.id)?;
+    validate_safe_id(&args.by_slice)?;
+    validate_safe_id(&args.evidence)?;
     let now = now_rfc3339();
     let (claim, reopened, state) = store.mutate_atomically(|snap| {
         let reopened = workflow_engine::refute_claim(
