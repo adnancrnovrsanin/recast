@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::error::{RecastError, Result};
 use crate::schema::ledger::{Claim, ClaimStatus, Ledger, Refutation, Waiver};
 use crate::schema::project::{IsolationMode, ProjectConfig};
-use crate::schema::slice::{Decision, DecisionKind, RouteRecord, RouteTarget, SliceRecord, SliceStatus};
+use crate::schema::slice::{
+    CheckKind, CheckSpec, Decision, DecisionKind, RouteRecord, RouteTarget, SliceRecord, SliceStatus,
+};
 use crate::schema::state::{ActiveRun, PauseKind, PauseState, ResumeStrategy, RuntimeState};
 use crate::schema::validate_safe_id;
 use crate::spec_linter::lint_spec;
@@ -418,6 +420,63 @@ pub fn record_decision(
         *existing = decision;
     } else {
         slice.decisions.push(decision);
+    }
+    Ok(())
+}
+
+/// Add or update a `CheckSpec` on a Slice while enforcing `checks_locked` protection.
+pub fn add_slice_check(
+    slices: &mut BTreeMap<String, SliceRecord>,
+    slice_id: &str,
+    check: CheckSpec,
+) -> Result<()> {
+    validate_safe_id(&check.id)?;
+    if check.timeout_secs == 0 {
+        return Err(RecastError::GateBlocked {
+            message: format!("check '{}' timeout_secs must be > 0", check.id),
+        });
+    }
+    match check.kind {
+        CheckKind::Ui => {
+            let Some(ui) = check.ui.as_ref() else {
+                return Err(RecastError::GateBlocked {
+                    message: format!("ui check '{}' requires ui configuration", check.id),
+                });
+            };
+            if ui.baseline_image.trim().is_empty()
+                || ui.candidate_image.trim().is_empty()
+                || ui.rubric_path.trim().is_empty()
+            {
+                return Err(RecastError::GateBlocked {
+                    message: format!(
+                        "ui check '{}' requires non-blank baseline_image, candidate_image, and rubric_path",
+                        check.id
+                    ),
+                });
+            }
+        }
+        CheckKind::Parity | CheckKind::Regression => {
+            if check.command.is_empty() {
+                return Err(RecastError::GateBlocked {
+                    message: format!("check '{}' requires a non-empty command", check.id),
+                });
+            }
+        }
+    }
+
+    let slice = find_slice_mut(slices, slice_id)?;
+    if let Some(existing) = slice.checks.iter_mut().find(|c| c.id == check.id) {
+        if slice.checks_locked {
+            return Err(RecastError::GateBlocked {
+                message: format!(
+                    "cannot overwrite locked check '{}' on slice '{}'",
+                    check.id, slice_id
+                ),
+            });
+        }
+        *existing = check;
+    } else {
+        slice.checks.push(check);
     }
     Ok(())
 }

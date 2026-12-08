@@ -40,6 +40,12 @@ pub enum Commands {
         command: workflow::SliceCommands,
     },
 
+    /// Configure project-level settings in .recast/project.json
+    Project {
+        #[command(subcommand)]
+        command: workspace::ProjectCommands,
+    },
+
     /// Manage Claims in the Evidence Ledger
     Claim {
         #[command(subcommand)]
@@ -125,6 +131,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Init(args) => workspace::cmd_init(&store, args),
         Commands::Status => workspace::cmd_status(&store),
         Commands::Slice { command } => workflow::cmd_slice(&store, command),
+        Commands::Project { command } => workspace::cmd_project(&store, command),
         Commands::Claim { command } => workflow::cmd_claim(&store, command),
         Commands::Evidence { command } => workspace::cmd_evidence(&store, command),
         Commands::Pause { command } => workspace::cmd_pause(&store, command),

@@ -11,7 +11,10 @@ use crate::error::{RecastError, Result};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
 use crate::schema::ledger::{Claim, ClaimStatus};
 use crate::schema::recon::{CrownJewel, ReconReport, SubsystemSummary};
-use crate::schema::slice::{Decision, DecisionKind, RouteTarget, SliceRecord, SliceStatus};
+use crate::schema::slice::{
+    CheckKind, CheckSpec, Decision, DecisionKind, RouteTarget, SliceRecord, SliceStatus,
+    UiCheckBlock, Viewport,
+};
 use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHEMA_VERSION};
 use crate::setup_doctor::config::load_user_config;
 use crate::state_store::StateStore;
@@ -64,6 +67,24 @@ struct DraftSliceInput {
     order: Option<u32>,
     #[serde(default)]
     depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum CheckKindArg {
+    Parity,
+    Regression,
+    Ui,
+}
+
+impl From<CheckKindArg> for CheckKind {
+    fn from(value: CheckKindArg) -> Self {
+        match value {
+            CheckKindArg::Parity => Self::Parity,
+            CheckKindArg::Regression => Self::Regression,
+            CheckKindArg::Ui => Self::Ui,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -157,6 +178,9 @@ pub enum SliceCommands {
     /// Lint clean-room spec.md (when configured) and advance Decide -> Build
     Build(SliceIdArg),
 
+    /// Add or update a Parity, Regression, or UI Check on a Slice
+    CheckAdd(SliceCheckAddArgs),
+
     /// Advance Build -> Check (if needed), execute Slice checks, and record outcomes
     Check(SliceCheckArgs),
 
@@ -210,6 +234,56 @@ pub struct SliceCheckArgs {
     /// Explicitly authorize running Target baseline_command under TrustLevel::Prompt
     #[arg(long)]
     pub confirm_target_exec: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SliceCheckAddArgs {
+    /// Slice identifier
+    pub id: String,
+
+    /// Check identifier (auto-generated as chk-<n> if omitted)
+    #[arg(long = "id")]
+    pub check_id: Option<String>,
+
+    /// Check kind
+    #[arg(long, value_enum, default_value_t = CheckKindArg::Parity)]
+    pub kind: CheckKindArg,
+
+    /// Directory holding fixtures and optional baseline.golden
+    #[arg(long, default_value = ".")]
+    pub fixtures_dir: String,
+
+    /// Check execution timeout in seconds
+    #[arg(long, default_value_t = 60)]
+    pub timeout_secs: u64,
+
+    /// Repeated baseline command arguments (optional)
+    #[arg(long = "baseline-cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
+    pub baseline_command: Vec<String>,
+
+    /// Repeated candidate check command arguments (alternative to trailing `-- <COMMAND>...`)
+    #[arg(long = "cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
+    pub cmd_args: Vec<String>,
+
+    /// Baseline screenshot path (required for --kind ui)
+    #[arg(long)]
+    pub baseline_image: Option<String>,
+
+    /// Candidate screenshot path (required for --kind ui)
+    #[arg(long)]
+    pub candidate_image: Option<String>,
+
+    /// UI rubric JSON path (required for --kind ui)
+    #[arg(long)]
+    pub rubric: Option<String>,
+
+    /// Optional UI viewport formatted as WIDTHxHEIGHT (e.g., 1280x800)
+    #[arg(long)]
+    pub viewport: Option<String>,
+
+    /// Trailing command and arguments after `--`
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -323,6 +397,7 @@ pub(crate) fn cmd_slice(store: &StateStore, command: SliceCommands) -> Result<Co
         SliceCommands::Start(arg) => cmd_slice_advance(store, &arg.id, SliceStatus::Study),
         SliceCommands::Decide(args) => cmd_slice_decide(store, args),
         SliceCommands::Build(arg) => cmd_slice_build(store, &arg.id),
+        SliceCommands::CheckAdd(args) => cmd_slice_check_add(store, args),
         SliceCommands::Check(args) => cmd_slice_check(store, args),
         SliceCommands::Verify(arg) => cmd_slice_advance(store, &arg.id, SliceStatus::Verified),
         SliceCommands::Route(args) => cmd_slice_route(store, args),
@@ -519,6 +594,106 @@ fn cmd_slice_build(store: &StateStore, slice_id: &str) -> Result<CommandOutput> 
             "ok": true,
             "slice": slice,
             "state": state,
+        }),
+        human,
+    ))
+}
+
+fn parse_viewport(raw: &str) -> Result<Viewport> {
+    let (w, h) = raw.split_once('x').ok_or_else(|| RecastError::SchemaInvalid {
+        message: format!("invalid --viewport '{raw}'; expected WIDTHxHEIGHT"),
+    })?;
+    let width = w.parse::<u32>().map_err(|_| RecastError::SchemaInvalid {
+        message: format!("invalid viewport width in '{raw}'"),
+    })?;
+    let height = h.parse::<u32>().map_err(|_| RecastError::SchemaInvalid {
+        message: format!("invalid viewport height in '{raw}'"),
+    })?;
+    if width == 0 || height == 0 {
+        return Err(RecastError::SchemaInvalid {
+            message: "viewport width and height must be > 0".to_string(),
+        });
+    }
+    Ok(Viewport { width, height })
+}
+
+fn cmd_slice_check_add(store: &StateStore, args: SliceCheckAddArgs) -> Result<CommandOutput> {
+    if !args.cmd_args.is_empty() && !args.command.is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "pass either --cmd or trailing `-- <command>`, not both".to_string(),
+        });
+    }
+    let command = if !args.command.is_empty() {
+        args.command
+    } else {
+        args.cmd_args
+    };
+    let kind: CheckKind = args.kind.into();
+    let ui = if kind == CheckKind::Ui {
+        let baseline_image = args.baseline_image.ok_or_else(|| RecastError::GateBlocked {
+            message: "--kind ui requires --baseline-image".to_string(),
+        })?;
+        let candidate_image = args.candidate_image.ok_or_else(|| RecastError::GateBlocked {
+            message: "--kind ui requires --candidate-image".to_string(),
+        })?;
+        let rubric_path = args.rubric.ok_or_else(|| RecastError::GateBlocked {
+            message: "--kind ui requires --rubric".to_string(),
+        })?;
+        let viewport = args.viewport.as_deref().map(parse_viewport).transpose()?;
+        Some(UiCheckBlock {
+            baseline_image,
+            candidate_image,
+            rubric_path,
+            viewport,
+        })
+    } else {
+        None
+    };
+
+    let (slice, check) = store.mutate_atomically(|snap| {
+        let slice_existing = snap.slices.get(&args.id).ok_or_else(|| RecastError::NotFound {
+            message: format!("slice '{}' not found", args.id),
+        })?;
+        let check_id = match args.check_id {
+            Some(id) => {
+                validate_safe_id(&id)?;
+                id
+            }
+            None => {
+                let mut n = slice_existing.checks.len() + 1;
+                while slice_existing
+                    .checks
+                    .iter()
+                    .any(|c| c.id == format!("chk-{n}"))
+                {
+                    n += 1;
+                }
+                format!("chk-{n}")
+            }
+        };
+
+        let spec = CheckSpec {
+            id: check_id,
+            kind,
+            command,
+            baseline_command: (!args.baseline_command.is_empty()).then_some(args.baseline_command),
+            fixtures_dir: args.fixtures_dir,
+            timeout_secs: args.timeout_secs,
+            ui,
+        };
+        workflow_engine::add_slice_check(&mut snap.slices, &args.id, spec.clone())?;
+        Ok((snap.slices[&args.id].clone(), spec))
+    })?;
+
+    let human = format!(
+        "Recorded {:?} check '{}' on slice '{}'",
+        check.kind, check.id, slice.id
+    );
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "slice": slice,
+            "check": check,
         }),
         human,
     ))

@@ -465,3 +465,275 @@ fn cli_global_flags_workspace_json_errors_and_check_trust_exit_codes() {
     );
 }
 
+#[test]
+fn cli_slice_check_add_and_project_ui_check_enforce_locks_and_run_real_checks() {
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut pe = vec![0u8; 128];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[60] = 0x40;
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+    fs::write(dir.path().join("app.exe"), &pe).unwrap();
+
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "desktop",
+                "--subprofile",
+                "desktop:native",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let draft = dir.path().join("recon.json");
+    fs::write(
+        &draft,
+        r#"{"schema_version":1,"slices":[{"id":"s1","group":"core","order":1,"depends_on":[]},{"id":"s2","group":"ui","order":2,"depends_on":["s1"]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &["recon", "--input", draft.to_str().unwrap(), "--skip-bridges", "--json"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 0);
+
+    let ev_file = dir.path().join("vec.txt");
+    fs::write(&ev_file, "golden vector").unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "evidence",
+                "add",
+                "--id",
+                "ev-1",
+                "--kind",
+                "fixture",
+                "--file",
+                ev_file.to_str().unwrap(),
+                "--summary",
+                "golden",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "claim",
+                "add",
+                "--id",
+                "c1",
+                "--slice",
+                "s1",
+                "--statement",
+                "exact output",
+                "--status",
+                "proven",
+                "--evidence",
+                "ev-1",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--behavior",
+                "exact output",
+                "--kind",
+                "parity",
+                "--claim",
+                "c1",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+    let store = StateStore::new(dir.path());
+    fs::write(store.slice_dir("s1").unwrap().join("spec.md"), "# Clean\nExact output.\n").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+
+    // Declare Parity Check via CLI using trailing `-- <command>`.
+    let (c, add_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "check-add",
+            "s1",
+            "--id",
+            "chk-1",
+            "--kind",
+            "parity",
+            "--fixtures-dir",
+            ".",
+            "--json",
+            "--",
+            py,
+            "-c",
+            "import sys; sys.exit(0)",
+        ],
+    );
+    assert_eq!(c, 0, "check-add failed: {add_out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&add_out).unwrap()["check"]["id"],
+        "chk-1"
+    );
+
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "verify", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 0);
+
+    // Refuting c1 reopens s1 with checks_locked: true.
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "claim",
+                "refute",
+                "c1",
+                "--by-slice",
+                "s2",
+                "--evidence",
+                "ev-1",
+                "--reason",
+                "missed edge",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            dir.path(),
+            &["pause", "resume", "--strategy", "reopened-first", "--json"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["slice", "reopen", "s1", "--to", "build", "--json"]).0, 0);
+
+    // Overwriting locked check chk-1 must be blocked (exit 1), while adding a new chk-2 succeeds.
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "check-add",
+                "s1",
+                "--id",
+                "chk-1",
+                "--json",
+                "--",
+                py,
+                "-c",
+                "import sys; sys.exit(0)",
+            ]
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "check-add",
+                "s1",
+                "--id",
+                "chk-2",
+                "--kind",
+                "regression",
+                "--json",
+                "--",
+                py,
+                "-c",
+                "import sys; sys.exit(0)",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Configure project ui_check_cmd and attach a UI check to s2 via CLI.
+    let stub = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/stub_ui_check/stub_ui_check.py");
+    let rubric = dir.path().join("rubric.json");
+    fs::write(&rubric, r#"{"mode":"pass"}"#).unwrap();
+    let (c, ui_cfg_out) = run(
+        dir.path(),
+        &[
+            "project",
+            "ui-check",
+            "--timeout-secs",
+            "10",
+            "--json",
+            "--",
+            py,
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "project ui-check failed: {ui_cfg_out}");
+    let (c, ui_add_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "check-add",
+            "s2",
+            "--id",
+            "chk-ui",
+            "--kind",
+            "ui",
+            "--baseline-image",
+            "base.png",
+            "--candidate-image",
+            "cand.png",
+            "--rubric",
+            rubric.to_str().unwrap(),
+            "--viewport",
+            "1280x800",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0, "ui check-add failed: {ui_add_out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ui_add_out).unwrap()["check"]["ui"]["viewport"]["width"],
+        1280
+    );
+}
+

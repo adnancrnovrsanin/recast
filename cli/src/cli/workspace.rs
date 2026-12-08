@@ -8,7 +8,9 @@ use serde_json::json;
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::schema::ledger::{ClaimStatus, Evidence};
-use crate::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
+use crate::schema::project::{
+    IsolationMode, ProjectConfig, ProjectMode, TrustLevel, UiCheckCmdConfig,
+};
 use crate::schema::slice::SliceRecord;
 use crate::schema::state::ResumeStrategy;
 use crate::schema::study::{StudyRecord, StudyStatus};
@@ -159,6 +161,27 @@ pub struct PauseResumeArgs {
     /// Required when resuming a claim_refuted escalation
     #[arg(long, value_enum)]
     pub strategy: Option<ResumeStrategyArg>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommands {
+    /// Configure external ui_check_cmd command and timeout on .recast/project.json
+    UiCheck(ProjectUiCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectUiCheckArgs {
+    /// Timeout in seconds for ui_check_cmd
+    #[arg(long, default_value_t = 30)]
+    pub timeout_secs: u64,
+
+    /// Repeated command arguments (alternative to trailing `-- <COMMAND>...`)
+    #[arg(long = "cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
+    pub cmd_args: Vec<String>,
+
+    /// Trailing command and arguments after `--`
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -518,6 +541,48 @@ pub(crate) fn cmd_pause(store: &StateStore, command: PauseCommands) -> Result<Co
                     "state": state,
                 }),
                 "Resumed workspace pause.",
+            ))
+        }
+    }
+}
+
+pub(crate) fn cmd_project(store: &StateStore, command: ProjectCommands) -> Result<CommandOutput> {
+    match command {
+        ProjectCommands::UiCheck(args) => {
+            if !args.cmd_args.is_empty() && !args.command.is_empty() {
+                return Err(RecastError::GateBlocked {
+                    message: "pass either --cmd or trailing `-- <command>`, not both".to_string(),
+                });
+            }
+            let command = if !args.command.is_empty() {
+                args.command
+            } else {
+                args.cmd_args
+            };
+            if command.is_empty() {
+                return Err(RecastError::GateBlocked {
+                    message: "project ui-check requires a non-empty command".to_string(),
+                });
+            }
+            if args.timeout_secs == 0 {
+                return Err(RecastError::GateBlocked {
+                    message: "project ui-check --timeout-secs must be > 0".to_string(),
+                });
+            }
+            let cfg = UiCheckCmdConfig {
+                command,
+                timeout_secs: args.timeout_secs,
+            };
+            let project = store.mutate_atomically(|snap| {
+                snap.project.ui_check_cmd = Some(cfg.clone());
+                Ok(snap.project.clone())
+            })?;
+            Ok(CommandOutput::ok(
+                json!({
+                    "ok": true,
+                    "project": project,
+                }),
+                format!("Configured project.ui_check_cmd ({}s timeout).", args.timeout_secs),
             ))
         }
     }
