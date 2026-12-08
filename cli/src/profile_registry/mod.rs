@@ -1,4 +1,5 @@
 pub mod desktop_native;
+pub mod dotnet_ilspy;
 pub mod rea;
 pub mod tshark;
 pub mod ui_tree;
