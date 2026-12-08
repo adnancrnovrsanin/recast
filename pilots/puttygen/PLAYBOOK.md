@@ -33,10 +33,34 @@ recast init `
 
 ## 3. Run Recon and clear the opening Milestone
 
-Start `Recon` with the PyGhidra bridge and triage probe, review `.recast/recon.md`, and seed the `Slice Queue` from `pilots/puttygen/acceptance_checklist.json`.
+Without `--input`, `recast recon` creates only a single placeholder `s1` `Slice`. Write `recon-draft.json` in your external workspace to seed `crown_jewels` and the `Slice Queue` from `pilots/puttygen/acceptance_checklist.json`, then run `Recon` with `--input`.
+
+```json
+{
+  "schema_version": 1,
+  "crown_jewels": [
+    {
+      "id": "cj-ppk",
+      "name": "PPK v2/v3 serialization and MAC",
+      "location": "ppk-format",
+      "risk": "Exact byte layout, Argon2id parameters, and HMAC-SHA-256 verification must match PuTTYgen 0.83"
+    }
+  ],
+  "slices": [
+    { "id": "ppk-format", "title": "PPK v2 and v3 Crown Jewel serialization", "group": "crown-jewel", "order": 1, "depends_on": [] },
+    { "id": "keygen-rsa", "title": "RSA keypair generation", "group": "crypto", "order": 2, "depends_on": ["ppk-format"] },
+    { "id": "keygen-ed25519", "title": "Ed25519 keypair generation", "group": "crypto", "order": 3, "depends_on": ["ppk-format"] },
+    { "id": "keygen-ecdsa", "title": "ECDSA keypair generation", "group": "crypto", "order": 4, "depends_on": ["ppk-format"] },
+    { "id": "fingerprints", "title": "Key fingerprint formatting", "group": "crypto", "order": 5, "depends_on": ["keygen-rsa", "keygen-ed25519", "keygen-ecdsa"] },
+    { "id": "passphrase-crypto", "title": "Passphrase protection and KDF", "group": "crypto", "order": 6, "depends_on": ["ppk-format"] },
+    { "id": "openssh-interop", "title": "OpenSSH and ssh.com import and export", "group": "interop", "order": 7, "depends_on": ["ppk-format", "passphrase-crypto"] },
+    { "id": "gui-workbench", "title": "GUI controls and visual parity", "group": "ui", "order": 8, "depends_on": ["ppk-format"] }
+  ]
+}
+```
 
 ```powershell
-recast recon
+recast recon --input .\recon-draft.json
 recast pause status --json
 ```
 
@@ -77,11 +101,11 @@ recast slice check ppk-format
 recast slice verify ppk-format
 ```
 
-For `gui-workbench`, capture UI tree controls and screenshots during Study and Check:
+For `gui-workbench`, capture UI tree controls and screenshots during Study and Check. Snapshots are stored under `.recast/vault/ui_trees/` and screenshots are stored under `.recast/vault/screenshots/`.
 
 ```powershell
-recast tool desktop:native ui_tree_snapshot --params '{"title":"PuTTY Key Generator"}'
-recast tool desktop:native ui_tree_screenshot --params '{"title":"PuTTY Key Generator","out":"puttygen_ui.png"}'
+recast tool desktop:native ui_tree_snapshot --params '{"window_title":"PuTTY Key Generator"}'
+recast tool desktop:native ui_tree_screenshot --params '{"window_title":"PuTTY Key Generator"}'
 ```
 
 ## 5. Fault injection: live Claim refutation cascade

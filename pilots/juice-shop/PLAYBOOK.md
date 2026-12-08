@@ -26,7 +26,33 @@ npm start
 
 ## 3. Initialize the migration workspace and run Recon
 
-Create an external workspace directory, initialize Recast with `legacy-port`, run `Recon`, review `.recast/recon.md`, and clear the opening `Milestone` pause.
+Create an external workspace directory and initialize Recast with `legacy-port`. Without `--input`, `recast recon` creates only a single placeholder `s1` `Slice`, so write `recon-draft.json` first to seed `crown_jewels` and the `Slice Queue` from `pilots/juice-shop/acceptance_checklist.json`.
+
+```json
+{
+  "schema_version": 1,
+  "crown_jewels": [
+    {
+      "id": "cj-pricing",
+      "name": "Basket, coupon, and pricing calculation",
+      "location": "basket-pricing",
+      "risk": "Discount stacking, rounding, and SQLite line-item state must match Juice Shop v17.1.1"
+    }
+  ],
+  "slices": [
+    { "id": "catalog-search", "title": "Product catalog and search", "group": "storefront", "order": 1, "depends_on": [] },
+    { "id": "auth-profile", "title": "Authentication and user profile", "group": "identity", "order": 2, "depends_on": [] },
+    { "id": "basket-pricing", "title": "Basket, coupon, and pricing Crown Jewel", "group": "crown-jewel", "order": 3, "depends_on": ["catalog-search", "auth-profile"] },
+    { "id": "reviews", "title": "Product reviews", "group": "storefront", "order": 4, "depends_on": ["catalog-search", "auth-profile"] },
+    { "id": "addresses", "title": "Delivery addresses", "group": "checkout", "order": 5, "depends_on": ["auth-profile"] },
+    { "id": "checkout", "title": "Checkout and payment flow", "group": "checkout", "order": 6, "depends_on": ["basket-pricing", "addresses"] },
+    { "id": "order-history", "title": "Order history and tracking", "group": "checkout", "order": 7, "depends_on": ["checkout"] },
+    { "id": "admin-views", "title": "Admin management views", "group": "admin", "order": 8, "depends_on": ["auth-profile", "catalog-search"] }
+  ]
+}
+```
+
+Then run `Recon` with `--input`, review `.recast/recon.md`, and clear the opening `Milestone` pause.
 
 ```powershell
 mkdir C:\work\migrations\juice-shop-recast
@@ -39,7 +65,7 @@ recast init `
   --trust trusted `
   --profile web `
   --subprofile web
-recast recon
+recast recon --input .\recon-draft.json
 recast pause status --json
 recast pause resume
 ```

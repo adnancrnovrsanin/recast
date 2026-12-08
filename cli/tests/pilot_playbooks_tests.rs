@@ -127,6 +127,10 @@ fn pilot_checklists_fetchers_and_readme_satisfy_stage1_contract() {
     for term in [
         "clean-room",
         "desktop:native",
+        "recast recon --input",
+        "\"schema_version\": 1",
+        "\"window_title\"",
+        ".recast/vault/screenshots/",
         "claim refute",
         "reopened-first",
     ] {
@@ -135,10 +139,32 @@ fn pilot_checklists_fetchers_and_readme_satisfy_stage1_contract() {
             "puttygen PLAYBOOK.md missing {term}"
         );
     }
+    for line in putty_playbook
+        .lines()
+        .filter(|l| l.contains("ui_tree_snapshot") || l.contains("ui_tree_screenshot"))
+    {
+        assert!(
+            line.contains("\"window_title\""),
+            "ui_tree command must use \"window_title\": {line}"
+        );
+        assert!(
+            !line.contains("\"title\"") && !line.contains("\"out\""),
+            "ui_tree command must not use \"title\" or \"out\": {line}"
+        );
+    }
 
     let juice_playbook =
         fs::read_to_string(root().join("pilots/juice-shop/PLAYBOOK.md")).unwrap();
-    for term in ["legacy-port", "web", "diff sqlite", "parity", "improve", "drop"] {
+    for term in [
+        "legacy-port",
+        "web",
+        "recast recon --input",
+        "\"schema_version\": 1",
+        "diff sqlite",
+        "parity",
+        "improve",
+        "drop",
+    ] {
         assert!(
             juice_playbook.contains(term),
             "juice-shop PLAYBOOK.md missing {term}"
