@@ -2,6 +2,7 @@ pub mod desktop_native;
 pub mod dotnet_ilspy;
 pub mod electron_asar;
 pub mod java_cfr;
+pub mod pyinstaller;
 pub mod rea;
 pub mod tshark;
 pub mod ui_tree;
