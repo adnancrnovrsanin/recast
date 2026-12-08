@@ -1,8 +1,10 @@
+pub mod bridge_host;
 pub mod check_runner;
 pub mod cli;
 pub mod diff;
 pub mod error;
 pub mod hook_dispatcher;
+pub mod profile_registry;
 pub mod schema;
 pub mod setup_doctor;
 pub mod spec_linter;

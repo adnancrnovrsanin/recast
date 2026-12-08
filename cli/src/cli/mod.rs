@@ -81,6 +81,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: tools::DiffCommands,
     },
+
+    /// Run Recon triage and optional bridge probes to populate the Slice Queue
+    Recon(workflow::ReconArgs),
+
+    /// Manage and query the persistent loopback PyGhidra daemon
+    Ghidra {
+        #[command(subcommand)]
+        command: tools::GhidraCommands,
+    },
+
+    /// Invoke a ProfileAdapter tool action (trust-gated for dynamic execution)
+    Tool(tools::ToolArgs),
 }
 
 pub(crate) struct CommandOutput {
@@ -120,6 +132,9 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Doctor(args) => workspace::cmd_doctor(args),
         Commands::Setup(args) => workspace::cmd_setup(&store, args),
         Commands::Diff { command } => tools::cmd_diff(command),
+        Commands::Recon(args) => workflow::cmd_recon(&store, args),
+        Commands::Ghidra { command } => tools::cmd_ghidra(&store, command),
+        Commands::Tool(args) => tools::cmd_tool(&store, args),
         Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
 }

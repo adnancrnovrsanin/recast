@@ -225,7 +225,7 @@ pub struct SetupArgs {
     pub dry_run: bool,
 }
 
-fn resolve_home_dir() -> Result<PathBuf> {
+pub(crate) fn resolve_home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))

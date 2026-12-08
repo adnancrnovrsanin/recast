@@ -1,0 +1,205 @@
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::error::{RecastError, Result};
+use crate::schema::recon::TriageResult;
+use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
+use crate::triage::triage_target;
+
+use super::{
+    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, ActionContext,
+    ProfileAdapter,
+};
+
+const SUPPORTED_ACTIONS: &[&str] = &[
+    "web_cdp",
+    "web_proxy",
+    "web_proxy_parse_har",
+    "web_proxy_record",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WebAdapter;
+
+impl ProfileAdapter for WebAdapter {
+    fn subprofile(&self) -> &'static str {
+        "web"
+    }
+
+    fn probe_tools(&self, probe: &dyn ToolProbe, home_dir: &Path) -> Result<Vec<ToolStatus>> {
+        Ok(run_doctor("web", probe, home_dir)?.tools)
+    }
+
+    fn triage(&self, ctx: &ActionContext<'_>) -> Result<TriageResult> {
+        triage_target(&ctx.project.target, ctx.runner, ctx.workspace_root)
+    }
+
+    fn supported_actions(&self) -> &'static [&'static str] {
+        SUPPORTED_ACTIONS
+    }
+
+    fn execute(&self, action: &str, params: Value, ctx: &ActionContext<'_>) -> Result<Value> {
+        match action {
+            "web_cdp" => {
+                let mut map = ensure_object_params(params, action)?;
+                if !map.contains_key("url") {
+                    map.insert(
+                        "url".to_string(),
+                        Value::String(ctx.project.target.location.clone()),
+                    );
+                }
+                let params = Value::Object(map);
+                authorize_dynamic_action(
+                    ctx,
+                    "web_cdp",
+                    "inspect live web Target via web_cdp",
+                    params.get("url").and_then(|v| v.as_str()),
+                )?;
+                let timeout = extract_timeout_secs(&params, 30, 10);
+                let resp = ctx.bridge_host.invoke_one_shot(
+                    ctx.runner,
+                    "recast_bridges.web_cdp",
+                    "inspect",
+                    params,
+                    ctx.vault_dir,
+                    timeout,
+                )?;
+                Ok(serde_json::to_value(resp)?)
+            }
+            "web_proxy" | "web_proxy_parse_har" | "web_proxy_record" => {
+                let mut map = ensure_object_params(params, action)?;
+                let proxy_action = match action {
+                    "web_proxy_parse_har" => "parse_har".to_string(),
+                    "web_proxy_record" => "record".to_string(),
+                    _ => map
+                        .remove("action")
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_else(|| {
+                            if map.contains_key("har_doc") || map.contains_key("har_path") {
+                                "parse_har".to_string()
+                            } else {
+                                "record".to_string()
+                            }
+                        }),
+                };
+
+                let params = Value::Object(map);
+                if matches!(proxy_action.as_str(), "record" | "record_proxy_session") {
+                    authorize_dynamic_action(
+                        ctx,
+                        "web_proxy",
+                        "record live web traffic via mitmproxy",
+                        None,
+                    )?;
+                }
+
+                let timeout = extract_timeout_secs(&params, 15, 10);
+                let resp = ctx.bridge_host.invoke_one_shot(
+                    ctx.runner,
+                    "recast_bridges.web_proxy",
+                    &proxy_action,
+                    params,
+                    ctx.vault_dir,
+                    timeout,
+                )?;
+                Ok(serde_json::to_value(resp)?)
+            }
+            _ => Err(RecastError::ToolError {
+                tool: self.subprofile().to_string(),
+                message: format!(
+                    "unsupported action '{action}' for '{}' (supported: {})",
+                    self.subprofile(),
+                    SUPPORTED_ACTIONS.join(", ")
+                ),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::bridge_host::BridgeHost;
+    use crate::check_runner::{CommandOutput, CommandRequest, CommandRunner};
+    use crate::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
+    use crate::trust_guard::Confirmation;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<CommandRequest>>,
+    }
+    impl RecordingRunner {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
+            self.calls.lock().unwrap().push(req.clone());
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: r#"{"ok":true,"summary":{"endpoint_count":1},"vault_artifacts":[]}"#.into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn web_adapter_gates_cdp_and_live_record_but_allows_parse_har() {
+        let dir = TempDir::new().unwrap();
+        let host = BridgeHost {
+            python_exe: PathBuf::from("python"),
+        };
+        let runner = RecordingRunner::new();
+        let adapter = WebAdapter;
+
+        let prompt_project = ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::LegacyPort,
+            TrustLevel::Prompt,
+            "web",
+            "web",
+            "web",
+            "http://127.0.0.1:8080",
+        );
+        let ctx_no_confirm = ActionContext {
+            project: &prompt_project,
+            workspace_root: dir.path(),
+            vault_dir: &dir.path().join(".recast/vault"),
+            bridge_host: &host,
+            runner: &runner,
+            confirmation: Confirmation::None,
+        };
+
+        assert_eq!(
+            adapter
+                .execute("web_cdp", json!({}), &ctx_no_confirm)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            adapter
+                .execute("web_proxy", json!({"action": "record"}), &ctx_no_confirm)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        // Offline HAR parsing does not require live target execution trust.
+        let har_res = adapter
+            .execute("web_proxy", json!({"har_doc": {"log": {"entries": []}}}), &ctx_no_confirm)
+            .unwrap();
+        assert_eq!(har_res["ok"], true);
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    }
+}

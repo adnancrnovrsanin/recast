@@ -1,18 +1,70 @@
 use std::fs;
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
+use crate::bridge_host::{BridgeHost, ghidra_client::GhidraClient};
 use crate::check_runner::{run_slice_checks, OsCommandRunner};
 use crate::error::{RecastError, Result};
+use crate::profile_registry::{ActionContext, ProfileRegistry};
 use crate::schema::ledger::{Claim, ClaimStatus};
+use crate::schema::recon::{CrownJewel, ReconReport, SubsystemSummary};
 use crate::schema::slice::{Decision, DecisionKind, RouteTarget, SliceRecord, SliceStatus};
-use crate::schema::{now_rfc3339, validate_safe_id};
+use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHEMA_VERSION};
+use crate::setup_doctor::config::load_user_config;
 use crate::state_store::StateStore;
+use crate::triage::triage_target;
 use crate::trust_guard::Confirmation;
 use crate::workflow_engine::{self, CheckOutcome};
 
+use super::workspace::resolve_home_dir;
 use super::CommandOutput;
+
+#[derive(Debug, Args)]
+pub struct ReconArgs {
+    /// Optional JSON draft specifying subsystems, dependencies, crown jewels, or initial slices
+    #[arg(long, value_name = "FILE")]
+    pub input: Option<PathBuf>,
+
+    /// Skip optional Python bridge probes during Recon
+    #[arg(long)]
+    pub skip_bridges: bool,
+
+    /// Explicitly authorize running Target bridges under TrustLevel::Prompt
+    #[arg(long)]
+    pub confirm_target_exec: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReconDraftInput {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    subsystems: Option<Vec<SubsystemSummary>>,
+    #[serde(default)]
+    dependencies: Option<Vec<String>>,
+    #[serde(default)]
+    crown_jewels: Option<Vec<CrownJewel>>,
+    #[serde(default)]
+    slices: Option<Vec<DraftSliceInput>>,
+    #[serde(default)]
+    slice_queue: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftSliceInput {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    order: Option<u32>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
@@ -751,4 +803,295 @@ fn cmd_claim_refute(store: &StateStore, args: ClaimRefuteArgs) -> Result<Command
         }),
         human,
     ))
+}
+
+fn load_recon_draft(path: &PathBuf) -> Result<ReconDraftInput> {
+    if !path.is_file() {
+        return Err(RecastError::ToolError {
+            tool: "recon".to_string(),
+            message: format!("recon input file not found: {}", path.display()),
+        });
+    }
+    let raw = fs::read_to_string(path)?;
+    let draft: ReconDraftInput =
+        serde_json::from_str(&raw).map_err(|err| RecastError::SchemaInvalid {
+            message: format!("malformed JSON in {}: {err}", path.display()),
+        })?;
+    if let Some(version) = draft.schema_version {
+        validate_schema_version(version, &path.display().to_string())?;
+    }
+    Ok(draft)
+}
+
+fn build_recon_slices(draft: &ReconDraftInput) -> Vec<SliceRecord> {
+    if let Some(items) = &draft.slices {
+        if !items.is_empty() {
+            return items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let mut slice = SliceRecord::planned(
+                        item.id.clone(),
+                        item.group.clone().unwrap_or_else(|| "core".to_string()),
+                        item.order.unwrap_or((idx + 1) as u32),
+                        vec![],
+                    );
+                    if let Some(title) = &item.title {
+                        if !title.trim().is_empty() {
+                            slice.title = title.clone();
+                        }
+                    }
+                    slice.depends_on = item.depends_on.clone();
+                    slice
+                })
+                .collect();
+        }
+    }
+    if let Some(queue) = &draft.slice_queue {
+        if !queue.is_empty() {
+            return queue
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| SliceRecord::planned(id.clone(), "core", (idx + 1) as u32, vec![]))
+                .collect();
+        }
+    }
+    vec![SliceRecord::planned("s1", "core", 1, vec![])]
+}
+
+pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOutput> {
+    let project = store.load_project()?;
+    let initial_state = store.load_state()?;
+    if let Some(pause) = &initial_state.pause {
+        return Err(RecastError::Paused {
+            message: format!("workspace paused ({}): {}", pause.reason_code, pause.message),
+        });
+    }
+    if initial_state.recon_completed {
+        return Err(RecastError::InvalidTransition {
+            message: "recon has already been completed".to_string(),
+        });
+    }
+    if initial_state.active_run.is_some() {
+        return Err(RecastError::InvalidTransition {
+            message: "an active run is already in progress".to_string(),
+        });
+    }
+
+    let draft = match &args.input {
+        Some(path) => load_recon_draft(path)?,
+        None => ReconDraftInput::default(),
+    };
+
+    let runner = OsCommandRunner;
+    let home_dir = resolve_home_dir()?;
+    let bridge_host = BridgeHost::discover(&home_dir, None)?;
+    let confirmation = if args.confirm_target_exec {
+        Confirmation::ExplicitFlag
+    } else {
+        Confirmation::None
+    };
+    let registry = ProfileRegistry::stage1_default();
+    let ctx = ActionContext {
+        project: &project,
+        workspace_root: store.root(),
+        vault_dir: &store.vault_dir(),
+        bridge_host: &bridge_host,
+        runner: &runner,
+        confirmation,
+    };
+
+    let triage = if let Some(adapter) = registry.get(&project.subprofile) {
+        adapter.triage(&ctx)?
+    } else {
+        triage_target(&project.target, &runner, store.root())?
+    };
+
+    let mut subsystems = draft.subsystems.clone().unwrap_or_default();
+    let mut dependencies = draft.dependencies.clone().unwrap_or_default();
+    let crown_jewels = draft.crown_jewels.clone().unwrap_or_default();
+    let new_slices = build_recon_slices(&draft);
+
+    if !args.skip_bridges {
+        if triage.subprofile == "web" {
+            if let Some(adapter) = registry.get("web") {
+                let res = adapter.execute("web_cdp", json!({"url": project.target.location}), &ctx)?;
+                if subsystems.is_empty() {
+                    let title = res
+                        .pointer("/summary/title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Web Application");
+                    let url = res
+                        .pointer("/summary/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&project.target.location);
+                    subsystems.push(SubsystemSummary {
+                        name: "web_surface".to_string(),
+                        summary: format!("Inspected page '{title}'"),
+                        entry_points: vec![url.to_string()],
+                    });
+                }
+            }
+        } else if triage.subprofile == "desktop:native" {
+            let user_cfg = load_user_config(&home_dir).unwrap_or_default();
+            let target_path = {
+                let loc = PathBuf::from(&project.target.location);
+                if loc.is_absolute() {
+                    loc
+                } else {
+                    store.root().join(loc)
+                }
+            };
+            let runtime_path = store.recast_dir().join("runtime").join("ghidra.json");
+            let client = GhidraClient::new(
+                &runtime_path,
+                store.recast_dir().join("cache").join("ghidra"),
+                store.vault_dir(),
+                &bridge_host.python_exe,
+                "pyghidra",
+            );
+            let daemon_ready = if client.status()?.is_some() {
+                true
+            } else if user_cfg.ghidra_install_dir.as_ref().is_some_and(|p| p.is_dir())
+                && target_path.is_file()
+            {
+                client.ensure_started(&target_path, 1800).is_ok()
+            } else {
+                false
+            };
+
+            if daemon_ready {
+                if subsystems.is_empty() {
+                    if let Ok(funcs) = client.query("list_functions", json!({"limit": 20})) {
+                        let entries = funcs
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.get("name").and_then(Value::as_str))
+                                    .map(String::from)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        subsystems.push(SubsystemSummary {
+                            name: "binary_core".to_string(),
+                            summary: format!("Discovered {} function(s) via Ghidra", entries.len()),
+                            entry_points: entries,
+                        });
+                    }
+                }
+                if dependencies.is_empty() {
+                    if let Ok(imports) = client.query("list_imports", json!({"limit": 100})) {
+                        if let Some(items) = imports.get("items").and_then(Value::as_array) {
+                            for item in items {
+                                if let Some(lib) = item.get("library").and_then(Value::as_str) {
+                                    if !lib.is_empty() && !dependencies.iter().any(|d| d == lib) {
+                                        dependencies.push(lib.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if subsystems.is_empty() {
+        subsystems.push(SubsystemSummary {
+            name: "core".to_string(),
+            summary: format!(
+                "Triaged {} target ({}, {})",
+                triage.subprofile, triage.format, triage.arch
+            ),
+            entry_points: vec![project.target.location.clone()],
+        });
+    }
+
+    let start_now = now_rfc3339();
+    let run_id = format!("recon-{}", start_now.replace(':', "-"));
+    let done_now = now_rfc3339();
+    let slice_queue: Vec<String> = new_slices.iter().map(|s| s.id.clone()).collect();
+    let report = ReconReport {
+        schema_version: SCHEMA_VERSION,
+        triage,
+        subsystems,
+        dependencies,
+        crown_jewels,
+        slice_queue,
+        completed_at: done_now.clone(),
+    };
+
+    let (state, slices) = store.mutate_atomically(|snap| {
+        if snap.state.recon_completed {
+            return Err(RecastError::InvalidTransition {
+                message: "recon has already been completed".to_string(),
+            });
+        }
+        workflow_engine::start_recon(&mut snap.state, &run_id, &start_now)?;
+        let project_cfg = snap.project.clone();
+        workflow_engine::complete_recon(
+            &project_cfg,
+            &mut snap.state,
+            &mut snap.slices,
+            new_slices,
+            &done_now,
+        )?;
+        snap.recon = Some(report.clone());
+        let mut sorted: Vec<SliceRecord> = snap.slices.values().cloned().collect();
+        sorted.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        Ok((snap.state.clone(), sorted))
+    })?;
+
+    let human = format!(
+        "Recon completed (subprofile={}, slices={}{}).",
+        report.triage.subprofile,
+        slices.len(),
+        if state.pause.is_some() {
+            ", paused at after_recon"
+        } else {
+            ""
+        }
+    );
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "recon": report,
+            "state": state,
+            "slices": slices,
+        }),
+        human,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn recon_draft_rejects_bad_schema_version_and_seeds_slices() {
+        let dir = TempDir::new().unwrap();
+        let bad = dir.path().join("bad.json");
+        fs::write(&bad, r#"{"schema_version":99}"#).unwrap();
+        assert_eq!(load_recon_draft(&bad).unwrap_err().exit_code(), 2);
+
+        let good = dir.path().join("good.json");
+        fs::write(
+            &good,
+            r#"{"schema_version":1,"slices":[{"id":"auth","group":"security","order":2,"depends_on":[]}]}"#,
+        )
+        .unwrap();
+        let draft = load_recon_draft(&good).unwrap();
+        let slices = build_recon_slices(&draft);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].id, "auth");
+        assert_eq!(slices[0].group, "security");
+        assert_eq!(slices[0].order, 2);
+
+        let default_slices = build_recon_slices(&ReconDraftInput::default());
+        assert_eq!(default_slices.len(), 1);
+        assert_eq!(default_slices[0].id, "s1");
+    }
 }

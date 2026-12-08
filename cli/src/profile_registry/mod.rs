@@ -1,0 +1,115 @@
+pub mod desktop_native;
+pub mod web;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::bridge_host::BridgeHost;
+use crate::check_runner::CommandRunner;
+use crate::error::{RecastError, Result};
+use crate::schema::project::ProjectConfig;
+use crate::schema::recon::TriageResult;
+use crate::setup_doctor::{ToolProbe, ToolStatus};
+use crate::trust_guard::{self, Confirmation, TrustAction};
+
+/// Execution context passed to `ProfileAdapter` triage and tool actions.
+pub struct ActionContext<'a> {
+    pub project: &'a ProjectConfig,
+    pub workspace_root: &'a Path,
+    pub vault_dir: &'a Path,
+    pub bridge_host: &'a BridgeHost,
+    pub runner: &'a dyn CommandRunner,
+    pub confirmation: Confirmation,
+}
+
+/// Technology-specific adapter seam behind `ProfileRegistry`.
+pub trait ProfileAdapter: Send + Sync {
+    fn subprofile(&self) -> &'static str;
+    fn probe_tools(&self, probe: &dyn ToolProbe, home_dir: &Path) -> Result<Vec<ToolStatus>>;
+    fn triage(&self, ctx: &ActionContext<'_>) -> Result<TriageResult>;
+    fn supported_actions(&self) -> &'static [&'static str];
+    fn execute(
+        &self,
+        action: &str,
+        params: Value,
+        ctx: &ActionContext<'_>,
+    ) -> Result<Value>;
+}
+
+/// Registry mapping `Subprofile` identifiers to their active `ProfileAdapter`.
+#[derive(Default)]
+pub struct ProfileRegistry {
+    adapters: BTreeMap<&'static str, Box<dyn ProfileAdapter>>,
+}
+
+impl ProfileRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build the Stage 1 registry containing `desktop:native` and `web`.
+    pub fn stage1_default() -> Self {
+        let mut reg = Self::new();
+        reg.register(Box::new(desktop_native::DesktopNativeAdapter));
+        reg.register(Box::new(web::WebAdapter));
+        reg
+    }
+
+    pub fn register(&mut self, adapter: Box<dyn ProfileAdapter>) {
+        self.adapters.insert(adapter.subprofile(), adapter);
+    }
+
+    pub fn get(&self, subprofile: &str) -> Option<&dyn ProfileAdapter> {
+        self.adapters.get(subprofile).map(|b| b.as_ref())
+    }
+
+    pub fn require(&self, subprofile: &str) -> Result<&dyn ProfileAdapter> {
+        self.get(subprofile).ok_or_else(|| RecastError::ToolError {
+            tool: "profile_registry".to_string(),
+            message: format!("unsupported profile adapter '{subprofile}'"),
+        })
+    }
+
+    pub fn subprofiles(&self) -> Vec<&'static str> {
+        self.adapters.keys().copied().collect()
+    }
+}
+
+pub(crate) fn authorize_dynamic_action(
+    ctx: &ActionContext<'_>,
+    tool: &str,
+    description: &str,
+    target_override: Option<&str>,
+) -> Result<()> {
+    let target = target_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&ctx.project.target.location);
+    let trust_action = TrustAction {
+        tool: tool.to_string(),
+        description: description.to_string(),
+        target: target.to_string(),
+    };
+    trust_guard::authorize(ctx.project.target.trust, &trust_action, ctx.confirmation)
+}
+
+pub(crate) fn extract_timeout_secs(params: &Value, default_secs: u64, buffer_secs: u64) -> u64 {
+    let raw = params
+        .get("timeout_secs")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.ceil() as u64)
+        .unwrap_or(default_secs);
+    raw.saturating_add(buffer_secs).max(1)
+}
+
+pub(crate) fn ensure_object_params(params: Value, tool: &str) -> Result<serde_json::Map<String, Value>> {
+    match params {
+        Value::Null => Ok(serde_json::Map::new()),
+        Value::Object(map) => Ok(map),
+        _ => Err(RecastError::SchemaInvalid {
+            message: format!("params for '{tool}' must be a JSON object"),
+        }),
+    }
+}
