@@ -114,5 +114,6 @@ node --test .opencode-plugin/index.test.mjs
 
 - [CONTEXT.md](CONTEXT.md): canonical domain vocabulary shared across the CLI, schemas, hooks, and skills.
 - [docs/specs/recast-stage1.md](docs/specs/recast-stage1.md): as-built Stage 1 architecture, schemas, CLI commands, and gate rules.
+- [docs/specs/recast-stage2.md](docs/specs/recast-stage2.md): as-built Stage 2 desktop adapters, triage priority, shared `ui_tree`/`tshark`/`rea` modules, and subprofile-scoped `doctor`/`setup`.
 - [docs/adr/](docs/adr/): accepted architecture decision records (`0001` single-authority Rust hooks, `0002` loopback PyGhidra daemon, `0003` file-based `ui_check_cmd` contract).
 - [docs/pilot-stage1-report.md](docs/pilot-stage1-report.md): Phase 1B pilot execution report for PuTTYgen and OWASP Juice Shop.
