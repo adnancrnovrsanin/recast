@@ -7,8 +7,8 @@ use crate::schema::recon::SubsystemSummary;
 
 use super::vault_io::{ok_response, write_vault_artifact};
 use super::{
-    ensure_object_params, extract_timeout_secs, resolve_target_path, ActionContext,
-    ReconProbeOutput,
+    ensure_object_params, extract_timeout_secs, optional_safe_string, resolve_target_path,
+    ActionContext, ReconProbeOutput,
 };
 
 pub const REA_ACTIONS: &[&str] = &["rea", "rea_analyze", "rea_providers"];
@@ -161,33 +161,14 @@ fn parse_rea_recon_output(val: &Value) -> ReconProbeOutput {
     }
 }
 
-fn optional_safe_arg(map: &Map<String, Value>, field: &str) -> Result<Option<String>> {
-    let Some(val) = map.get(field) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-        message: format!("parameter '{field}' must be a string"),
-    })?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: format!("invalid '{field}' parameter for rea_analyze"),
-        });
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
 fn execute_analyze(
     map: Map<String, Value>,
     ctx: &ActionContext<'_>,
 ) -> Result<(Value, Value, VaultArtifactRef)> {
     // Check rea binary before inspecting target path so missing tool fails cleanly without I/O.
     let _ = resolve_rea_bin(ctx)?;
-    let override_target = optional_safe_arg(&map, "target")?;
-    let provider = optional_safe_arg(&map, "provider")?;
+    let override_target = optional_safe_string(&map, "target")?;
+    let provider = optional_safe_string(&map, "provider")?;
 
     let timeout_secs = extract_timeout_secs(&Value::Object(map), 60, 10);
     let target_path = resolve_target_path(ctx, override_target.as_deref());

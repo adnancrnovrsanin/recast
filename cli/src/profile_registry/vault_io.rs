@@ -43,13 +43,54 @@ fn sanitize_vault_filename(filename: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(windows)]
+fn is_windows_reparse_redirect(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    let Some(name) = path.file_name() else {
+        return true;
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (Ok(canon_parent), Ok(canon_path)) = (fs::canonicalize(parent), fs::canonicalize(path))
+    else {
+        return true;
+    };
+    let expected = canon_parent.join(name);
+    !canon_path
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_redirect(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn is_symlink_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_windows_reparse_redirect(path, meta)
+}
+
 fn check_existing_ancestors_within(
     root: &Path,
     segments: &[String],
     raw_label: &str,
 ) -> Result<()> {
-    if fs::symlink_metadata(root).is_err() {
-        return Ok(());
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(RecastError::Io(err)),
+    };
+    if is_symlink_or_junction(root, &root_meta) {
+        return Err(RecastError::PathTraversal {
+            message: format!("destination root must not be a symlink: {}", root.display()),
+        });
     }
     let canon_root = fs::canonicalize(root).map_err(|_| RecastError::PathTraversal {
         message: format!("destination root is unreadable or dangling symlink: {}", root.display()),
@@ -60,7 +101,7 @@ fn check_existing_ancestors_within(
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_junction(&cur, &meta) {
                     return Err(RecastError::PathTraversal {
                         message: format!(
                             "path '{raw_label}' traverses existing symlink '{}'",
@@ -233,6 +274,7 @@ pub fn validate_symlink_target(dest_root: &Path, link_rel: &str, target: &str) -
             continue;
         }
         if seg == ".." {
+            check_existing_ancestors_within(dest_root, &resolved, target)?;
             if resolved.pop().is_none() {
                 return Err(RecastError::PathTraversal {
                     message: format!(

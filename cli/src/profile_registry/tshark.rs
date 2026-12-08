@@ -9,7 +9,8 @@ use crate::error::{RecastError, Result};
 
 use super::vault_io::{ok_response, write_vault_artifact};
 use super::{
-    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, resolve_target_path,
+    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, optional_pos_usize,
+    optional_safe_string, require_safe_string, resolve_target_path, validate_safe_arg,
     ActionContext,
 };
 
@@ -22,56 +23,6 @@ pub const TSHARK_ACTIONS: &[&str] = &[
 
 pub fn is_tshark_action(action: &str) -> bool {
     TSHARK_ACTIONS.contains(&action)
-}
-
-fn validate_safe_arg(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: format!("invalid '{field}' value"),
-        });
-    }
-    Ok(trimmed.to_string())
-}
-
-fn require_string_param(map: &Map<String, Value>, field: &str) -> Result<String> {
-    let raw = map
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| RecastError::SchemaInvalid {
-            message: format!("missing required string parameter '{field}'"),
-        })?;
-    validate_safe_arg(raw, field)
-}
-
-fn optional_string_param(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<String>> {
-    for key in keys {
-        if let Some(val) = map.get(*key) {
-            if val.is_null() {
-                continue;
-            }
-            let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-                message: format!("parameter '{key}' must be a string"),
-            })?;
-            return Ok(Some(validate_safe_arg(raw, key)?));
-        }
-    }
-    Ok(None)
-}
-
-fn optional_pos_u64_param(map: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
-    let Some(val) = map.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let parsed = val.as_u64().filter(|&n| n > 0).ok_or_else(|| {
-        RecastError::SchemaInvalid {
-            message: format!("parameter '{key}' must be a positive integer"),
-        }
-    })?;
-    Ok(Some(parsed))
 }
 
 fn resolve_tshark_bin(ctx: &ActionContext<'_>) -> Result<String> {
@@ -191,9 +142,9 @@ fn summarize_tshark_json(stdout: &str) -> Result<(usize, Vec<String>, Vec<String
 }
 
 fn execute_inspect(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Result<Value> {
-    let pcap_raw = require_string_param(&map, "pcap_path")?;
-    let display_filter = optional_string_param(&map, &["display_filter"])?;
-    let max_packets = optional_pos_u64_param(&map, "max_packets")?;
+    let pcap_raw = require_safe_string(&map, "pcap_path")?;
+    let display_filter = optional_safe_string(&map, "display_filter")?;
+    let max_packets = optional_pos_usize(&map, "max_packets")?;
     let fields = match map.get("fields") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) => {
@@ -291,7 +242,7 @@ fn execute_inspect(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Result<V
 }
 
 fn execute_follow_stream(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Result<Value> {
-    let pcap_raw = require_string_param(&map, "pcap_path")?;
+    let pcap_raw = require_safe_string(&map, "pcap_path")?;
     let protocol: &'static str = match map.get("protocol") {
         None | Some(Value::Null) => "tcp",
         Some(Value::String(s)) => match s.as_str() {
@@ -387,7 +338,7 @@ fn execute_capture(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Result<V
         None,
     )?;
 
-    let interface = require_string_param(&map, "interface")?;
+    let interface = require_safe_string(&map, "interface")?;
     let duration_secs = match map.get("duration_secs") {
         None | Some(Value::Null) => 15u64,
         Some(val) => {
@@ -403,8 +354,14 @@ fn execute_capture(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Result<V
             secs
         }
     };
-    let bpf_filter = optional_string_param(&map, &["bpf_filter", "capture_filter", "bpf"])?;
-    let max_packets = optional_pos_u64_param(&map, "max_packets")?;
+    let mut bpf_filter = None;
+    for key in ["bpf_filter", "capture_filter", "bpf"] {
+        if let Some(val) = optional_safe_string(&map, key)? {
+            bpf_filter = Some(val);
+            break;
+        }
+    }
+    let max_packets = optional_pos_usize(&map, "max_packets")?;
 
     let program = resolve_tshark_bin(ctx)?;
     let temp_dir = tempfile::tempdir()?;

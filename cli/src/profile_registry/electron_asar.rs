@@ -18,7 +18,8 @@ use super::vault_io::{
     write_vault_artifact,
 };
 use super::{
-    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, require_bridge_host,
+    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, optional_filter,
+    optional_pos_usize, optional_safe_string, require_bridge_host, require_safe_string,
     resolve_target_path, ActionContext, ProfileAdapter, ReconProbeOutput,
 };
 
@@ -83,6 +84,7 @@ enum ExtractPlan {
     UnpackedFile {
         rel: String,
         dest_path: PathBuf,
+        sidecar: Option<PathBuf>,
     },
 }
 
@@ -371,76 +373,6 @@ fn load_asar_archive(path: &Path) -> Result<(Vec<u8>, AsarHeaderInfo, Vec<AsarEn
     Ok((bytes, info, entries))
 }
 
-fn validate_safe_arg(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: format!("invalid '{field}' value"),
-        });
-    }
-    Ok(trimmed.to_string())
-}
-
-fn optional_safe_string(map: &Map<String, Value>, field: &str) -> Result<Option<String>> {
-    let Some(val) = map.get(field) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-        message: format!("parameter '{field}' must be a string"),
-    })?;
-    Ok(Some(validate_safe_arg(raw, field)?))
-}
-
-fn require_safe_string(map: &Map<String, Value>, field: &str) -> Result<String> {
-    optional_safe_string(map, field)?.ok_or_else(|| RecastError::SchemaInvalid {
-        message: format!("missing required string parameter '{field}'"),
-    })
-}
-
-fn optional_filter(map: &Map<String, Value>) -> Result<Option<String>> {
-    let Some(val) = map.get("filter") else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-        message: "parameter 'filter' must be a string".to_string(),
-    })?;
-    if raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: "invalid 'filter' value".to_string(),
-        });
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
-    }
-}
-
-fn optional_pos_usize(map: &Map<String, Value>, field: &str) -> Result<Option<usize>> {
-    let Some(val) = map.get(field) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let parsed = val.as_u64().filter(|&n| n > 0).ok_or_else(|| {
-        RecastError::SchemaInvalid {
-            message: format!("parameter '{field}' must be a positive integer"),
-        }
-    })?;
-    let as_usize = usize::try_from(parsed).map_err(|_| RecastError::SchemaInvalid {
-        message: format!("parameter '{field}' exceeds platform range"),
-    })?;
-    Ok(Some(as_usize))
-}
-
 fn resolve_asar_path(ctx: &ActionContext<'_>, override_path: Option<&str>) -> Result<PathBuf> {
     let candidate = resolve_target_path(ctx, override_path);
     let raw = candidate.to_string_lossy();
@@ -703,9 +635,11 @@ fn execute_asar_extract(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Res
         } else if entry.is_dir {
             plans.push(ExtractPlan::Dir { dest_path });
         } else if entry.unpacked {
+            let sidecar = unpacked_sidecar_file(&asar_path, &entry.path)?;
             plans.push(ExtractPlan::UnpackedFile {
                 rel: entry.path.clone(),
                 dest_path,
+                sidecar,
             });
         } else {
             let (start, end) = packed_bounds(info.data_offset, entry)?;
@@ -749,8 +683,12 @@ fn execute_asar_extract(map: Map<String, Value>, ctx: &ActionContext<'_>) -> Res
                 fs::write(&dest_path, &bytes[start..end])?;
                 extracted_files.push(rel);
             }
-            ExtractPlan::UnpackedFile { rel, dest_path } => {
-                if let Some(sidecar) = unpacked_sidecar_file(&asar_path, &rel)? {
+            ExtractPlan::UnpackedFile {
+                rel,
+                dest_path,
+                sidecar,
+            } => {
+                if let Some(sidecar) = sidecar {
                     if let Some(parent) = dest_path.parent() {
                         fs::create_dir_all(parent)?;
                     }

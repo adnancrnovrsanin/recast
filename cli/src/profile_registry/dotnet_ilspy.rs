@@ -16,8 +16,8 @@ use super::tshark::{execute_tshark, is_tshark_action};
 use super::ui_tree::{execute_ui_tree, is_ui_tree_action};
 use super::vault_io::{ok_response, write_vault_artifact};
 use super::{
-    ensure_object_params, extract_timeout_secs, resolve_target_path, ActionContext,
-    ProfileAdapter, ReconProbeOutput,
+    ensure_object_params, extract_timeout_secs, optional_filter, optional_pos_usize,
+    optional_safe_string, resolve_target_path, ActionContext, ProfileAdapter, ReconProbeOutput,
 };
 
 const SUPPORTED_ACTIONS: &[&str] = &[
@@ -52,70 +52,6 @@ struct ListTypesData {
     matched_count: usize,
     types: Vec<ParsedType>,
     artifact: VaultArtifactRef,
-}
-
-fn validate_safe_arg(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: format!("invalid '{field}' value"),
-        });
-    }
-    Ok(trimmed.to_string())
-}
-
-fn optional_safe_string(map: &Map<String, Value>, field: &str) -> Result<Option<String>> {
-    let Some(val) = map.get(field) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-        message: format!("parameter '{field}' must be a string"),
-    })?;
-    Ok(Some(validate_safe_arg(raw, field)?))
-}
-
-fn optional_filter(map: &Map<String, Value>) -> Result<Option<String>> {
-    let Some(val) = map.get("filter") else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
-        message: "parameter 'filter' must be a string".to_string(),
-    })?;
-    if raw.contains('\0') {
-        return Err(RecastError::SchemaInvalid {
-            message: "invalid 'filter' value".to_string(),
-        });
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
-    }
-}
-
-fn optional_pos_usize(map: &Map<String, Value>, field: &str) -> Result<Option<usize>> {
-    let Some(val) = map.get(field) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let parsed = val.as_u64().filter(|&n| n > 0).ok_or_else(|| {
-        RecastError::SchemaInvalid {
-            message: format!("parameter '{field}' must be a positive integer"),
-        }
-    })?;
-    let as_usize = usize::try_from(parsed).map_err(|_| RecastError::SchemaInvalid {
-        message: format!("parameter '{field}' exceeds platform range"),
-    })?;
-    Ok(Some(as_usize))
 }
 
 fn optional_bool(map: &Map<String, Value>, field: &str) -> Result<bool> {

@@ -684,6 +684,57 @@ fn vault_io_rejects_ancestor_symlinks_and_popped_symlink_escapes() {
 }
 
 #[test]
+fn vault_io_rejects_symlink_dest_root_but_allows_symlinked_parent_dir() {
+    let outside = TempDir::new().unwrap();
+    let holder = TempDir::new().unwrap();
+
+    // dest_root itself is a symlink/junction -> must be rejected.
+    let sym_root = holder.path().join("sym_root");
+    create_test_dir_symlink(outside.path(), &sym_root);
+    assert!(matches!(
+        resolve_safe_extract_path(&sym_root, "ok.txt").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(&sym_root, "link", "ok.txt").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+
+    // Parent directory of dest_root is a symlink (like macOS /var -> /private/var),
+    // while dest_root itself is a real directory -> must stay allowed.
+    let real_parent = holder.path().join("real_parent");
+    fs::create_dir_all(real_parent.join("nested_root")).unwrap();
+    let sym_parent = holder.path().join("sym_parent");
+    create_test_dir_symlink(&real_parent, &sym_parent);
+    let nested_via_sym_parent = sym_parent.join("nested_root");
+    assert!(resolve_safe_extract_path(&nested_via_sym_parent, "ok.txt").is_ok());
+    assert!(validate_symlink_target(&nested_via_sym_parent, "sub/link", "../sibling/ok.txt").is_ok());
+}
+
+#[test]
+fn vault_io_rejects_popped_intermediate_symlink_in_symlink_target() {
+    let outside = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join("a/real_c")).unwrap();
+    create_test_dir_symlink(outside.path(), &root.path().join("a/c"));
+    create_test_dir_symlink(Path::new(".."), &root.path().join("a/up"));
+
+    assert!(matches!(
+        validate_symlink_target(root.path(), "a/link", "c/../d").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(root.path(), "a/link", "c/e/../../d").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(matches!(
+        validate_symlink_target(root.path(), "a/link", "up/../d").unwrap_err(),
+        RecastError::PathTraversal { .. }
+    ));
+    assert!(validate_symlink_target(root.path(), "a/link", "real_c/../d").is_ok());
+}
+
+#[test]
 fn adapters_expose_shared_actions_and_web_recon_probe() {
     let dir = TempDir::new().unwrap();
     let host = BridgeHost {

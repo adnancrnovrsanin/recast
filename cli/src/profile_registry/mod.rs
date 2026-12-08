@@ -12,7 +12,7 @@ pub mod web;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::bridge_host::BridgeHost;
 use crate::check_runner::CommandRunner;
@@ -140,14 +140,87 @@ pub(crate) fn extract_timeout_secs(params: &Value, default_secs: u64, buffer_sec
     raw.saturating_add(buffer_secs).max(1)
 }
 
-pub(crate) fn ensure_object_params(params: Value, tool: &str) -> Result<serde_json::Map<String, Value>> {
+pub(crate) fn ensure_object_params(params: Value, tool: &str) -> Result<Map<String, Value>> {
     match params {
-        Value::Null => Ok(serde_json::Map::new()),
+        Value::Null => Ok(Map::new()),
         Value::Object(map) => Ok(map),
         _ => Err(RecastError::SchemaInvalid {
             message: format!("params for '{tool}' must be a JSON object"),
         }),
     }
+}
+
+pub(crate) fn validate_safe_arg(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || raw.contains('\0') {
+        return Err(RecastError::SchemaInvalid {
+            message: format!("invalid '{field}' value"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn optional_safe_string(
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>> {
+    let Some(val) = map.get(field) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
+        message: format!("parameter '{field}' must be a string"),
+    })?;
+    Ok(Some(validate_safe_arg(raw, field)?))
+}
+
+pub(crate) fn require_safe_string(map: &Map<String, Value>, field: &str) -> Result<String> {
+    optional_safe_string(map, field)?.ok_or_else(|| RecastError::SchemaInvalid {
+        message: format!("missing required string parameter '{field}'"),
+    })
+}
+
+pub(crate) fn optional_filter(map: &Map<String, Value>) -> Result<Option<String>> {
+    let Some(val) = map.get("filter") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or_else(|| RecastError::SchemaInvalid {
+        message: "parameter 'filter' must be a string".to_string(),
+    })?;
+    if raw.contains('\0') {
+        return Err(RecastError::SchemaInvalid {
+            message: "invalid 'filter' value".to_string(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+pub(crate) fn optional_pos_usize(map: &Map<String, Value>, field: &str) -> Result<Option<usize>> {
+    let Some(val) = map.get(field) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let parsed = val.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+        RecastError::SchemaInvalid {
+            message: format!("parameter '{field}' must be a positive integer"),
+        }
+    })?;
+    let as_usize = usize::try_from(parsed).map_err(|_| RecastError::SchemaInvalid {
+        message: format!("parameter '{field}' exceeds platform range"),
+    })?;
+    Ok(Some(as_usize))
 }
 
 pub(crate) fn require_bridge_host<'a>(

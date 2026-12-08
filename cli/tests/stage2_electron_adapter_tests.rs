@@ -135,6 +135,7 @@ fn encode_asar_bytes(header: &Value, payload: &[u8]) -> Vec<u8> {
 
 enum AsarTestEntry<'a> {
     File(&'a [&'a str], &'a [u8]),
+    UnpackedFile(&'a [&'a str], usize),
     Symlink(&'a [&'a str], &'a str),
 }
 
@@ -171,6 +172,16 @@ fn write_asar_archive(path: &Path, entries: &[AsarTestEntry<'_>]) {
                     json!({
                         "size": bytes.len(),
                         "offset": offset.to_string(),
+                    }),
+                );
+            }
+            AsarTestEntry::UnpackedFile(segs, size) => {
+                insert_asar_entry(
+                    &mut root_files,
+                    segs,
+                    json!({
+                        "size": size,
+                        "unpacked": true,
                     }),
                 );
             }
@@ -521,4 +532,83 @@ fn electron_adapter_locates_variants_probes_unpacked_and_validates_params() {
             .exit_code(),
         2
     );
+}
+
+fn create_test_dir_symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let resolved = if target.is_relative() {
+                link.parent().unwrap().join(target)
+            } else {
+                target.to_path_buf()
+            };
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &resolved.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "failed creating symlink or junction at {}",
+                link.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn electron_asar_extract_rejects_unpacked_sidecar_symlink_before_creating_dest_files() {
+    let dir = TempDir::new().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.bin"), b"leak").unwrap();
+
+    let asar_path = dir.path().join("unpacked_sym.asar");
+    write_asar_archive(
+        &asar_path,
+        &[
+            AsarTestEntry::File(&["aaa_ok.txt"], b"safe"),
+            AsarTestEntry::UnpackedFile(&["sub", "secret.bin"], 4),
+        ],
+    );
+    let unpacked_dir = dir.path().join("unpacked_sym.asar.unpacked");
+    fs::create_dir_all(&unpacked_dir).unwrap();
+    create_test_dir_symlink(&outside, &unpacked_dir.join("sub"));
+
+    let vault_dir = dir.path().join(".recast/vault");
+    let project = make_electron_project("unpacked_sym.asar", TrustLevel::SandboxOnly);
+    let probe = FakeProbe::empty();
+    let runner = RecordingRunner::new();
+    let ctx = ActionContext {
+        project: &project,
+        workspace_root: dir.path(),
+        vault_dir: &vault_dir,
+        bridge_host: None,
+        runner: &runner,
+        confirmation: Confirmation::None,
+        probe: &probe,
+        home_dir: None,
+    };
+
+    let dest_dir = dir.path().join("dest_unpacked_sym");
+    let err = DesktopElectronAdapter
+        .execute(
+            "asar_extract",
+            json!({"asar_path": asar_path, "dest_dir": dest_dir}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(matches!(err, RecastError::PathTraversal { .. }));
+    assert!(!dest_dir.join("aaa_ok.txt").exists());
+    assert!(!dest_dir.exists());
 }
