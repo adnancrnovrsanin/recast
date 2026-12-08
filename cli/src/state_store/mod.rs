@@ -409,6 +409,7 @@ impl StateStore {
 
     fn write_bytes_atomic(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
         let parent = dest.parent().ok_or_else(|| RecastError::ToolError {
+            tool: "state_store".to_string(),
             message: format!("destination has no parent directory: {}", dest.display()),
         })?;
         fs::create_dir_all(parent)?;

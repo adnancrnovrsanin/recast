@@ -656,6 +656,7 @@ pub fn record_check_result(
             Ok(Some(target))
         }
         other => Err(RecastError::ToolError {
+            tool: "check_runner".to_string(),
             message: format!(
                 "check execution failed with tool error exit {other}: {}",
                 outcome.summary

@@ -69,6 +69,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: tools::HookCommands,
     },
+
+    /// Inspect installed tools and versions for a Profile
+    Doctor(workspace::DoctorArgs),
+
+    /// Prepare ~/.recast/venv, Ghidra/JDK config, and gated package installs
+    Setup(workspace::SetupArgs),
+
+    /// Deterministic directory and SQLite diff utilities
+    Diff {
+        #[command(subcommand)]
+        command: tools::DiffCommands,
+    },
 }
 
 pub(crate) struct CommandOutput {
@@ -105,6 +117,9 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Evidence { command } => workspace::cmd_evidence(&store, command),
         Commands::Pause { command } => workspace::cmd_pause(&store, command),
         Commands::Study { command } => workspace::cmd_study(&store, command),
+        Commands::Doctor(args) => workspace::cmd_doctor(args),
+        Commands::Setup(args) => workspace::cmd_setup(&store, args),
+        Commands::Diff { command } => tools::cmd_diff(command),
         Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
 }

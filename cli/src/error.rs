@@ -34,8 +34,8 @@ pub enum RecastError {
     #[error("operation timed out: {message}")]
     Timeout { message: String },
 
-    #[error("tool error: {message}")]
-    ToolError { message: String },
+    #[error("tool error ({tool}): {message}")]
+    ToolError { tool: String, message: String },
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),

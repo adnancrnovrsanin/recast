@@ -5,6 +5,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::schema::ledger::{ClaimStatus, Evidence};
 use crate::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
@@ -12,6 +13,7 @@ use crate::schema::slice::SliceRecord;
 use crate::schema::state::ResumeStrategy;
 use crate::schema::study::{StudyRecord, StudyStatus};
 use crate::schema::{now_rfc3339, validate_safe_id, SCHEMA_VERSION};
+use crate::setup_doctor::{run_doctor, run_setup, OsToolProbe, SetupOptions};
 use crate::state_store::StateStore;
 use crate::workflow_engine;
 
@@ -191,6 +193,106 @@ pub struct StudyFinishArgs {
     /// Supporting Evidence ID(s) in the Ledger
     #[arg(long = "evidence")]
     pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Target profile scope: desktop, web, or all
+    #[arg(long, default_value = "all")]
+    pub profile: String,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Target profile scope: desktop, web, or all
+    #[arg(long, default_value = "all")]
+    pub profile: String,
+
+    /// Approve running system package managers (winget, brew, npm) for missing tools
+    #[arg(long = "yes-pkg-mgr")]
+    pub yes_pkg_mgr: bool,
+
+    /// Path to an existing Ghidra installation directory
+    #[arg(long = "ghidra-dir")]
+    pub ghidra_dir: Option<PathBuf>,
+
+    /// Path to an existing JDK home directory
+    #[arg(long = "jdk-home")]
+    pub jdk_home: Option<PathBuf>,
+
+    /// Plan setup actions without running installation commands
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+fn resolve_home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| RecastError::ToolError {
+            tool: "setup_doctor".to_string(),
+            message: "could not determine home directory (HOME/USERPROFILE unset)".to_string(),
+        })
+}
+
+pub(crate) fn cmd_doctor(args: DoctorArgs) -> Result<CommandOutput> {
+    let home_dir = resolve_home_dir()?;
+    let probe = OsToolProbe;
+    let report = run_doctor(&args.profile, &probe, &home_dir)?;
+    let exit_code = if report.ok { 0 } else { 1 };
+    let missing: Vec<&str> = report
+        .tools
+        .iter()
+        .filter(|t| !t.installed)
+        .map(|t| t.name.as_str())
+        .collect();
+    let human = if report.ok {
+        format!(
+            "Doctor passed for profile '{}' ({} tools checked).",
+            report.profile,
+            report.tools.len()
+        )
+    } else {
+        format!(
+            "Doctor found missing tools for profile '{}': {}",
+            report.profile,
+            missing.join(", ")
+        )
+    };
+    Ok(CommandOutput {
+        exit_code,
+        json: serde_json::to_value(&report)?,
+        human,
+    })
+}
+
+pub(crate) fn cmd_setup(store: &StateStore, args: SetupArgs) -> Result<CommandOutput> {
+    let home_dir = resolve_home_dir()?;
+    let probe = OsToolProbe;
+    let runner = OsCommandRunner;
+    let candidate_bridges = store.root().join("bridges");
+    let bridges_dir = candidate_bridges.is_dir().then_some(candidate_bridges.as_path());
+    let opts = SetupOptions {
+        profile: args.profile,
+        approve_pkg_manager: args.yes_pkg_mgr,
+        ghidra_dir: args.ghidra_dir,
+        jdk_home: args.jdk_home,
+        dry_run: args.dry_run,
+    };
+    let report = run_setup(&opts, &probe, &runner, &home_dir, bridges_dir)?;
+    let human = format!(
+        "Setup {} for profile '{}' ({} action(s), venv={}).",
+        if report.dry_run { "dry-run" } else { "completed" },
+        report.profile,
+        report.actions.len(),
+        report.venv_dir.display()
+    );
+    let mut json_val = serde_json::to_value(&report)?;
+    if let Some(obj) = json_val.as_object_mut() {
+        obj.insert("ok".to_string(), json!(true));
+    }
+    Ok(CommandOutput::ok(json_val, human))
 }
 
 #[derive(Debug, Serialize)]

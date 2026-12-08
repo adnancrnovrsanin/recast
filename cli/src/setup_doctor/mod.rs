@@ -1,0 +1,694 @@
+pub mod config;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::check_runner::{CommandRequest, CommandRunner};
+use crate::error::{RecastError, Result};
+use crate::schema::SCHEMA_VERSION;
+use config::{load_user_config, save_user_config};
+
+/// Seam for discovering installed tools and versions without hitting the OS in unit tests.
+pub trait ToolProbe: Send + Sync {
+    fn which(&self, bin: &str) -> Option<PathBuf>;
+    fn version_output(&self, bin: &str, args: &[&str]) -> Option<String>;
+    fn platform(&self) -> &str;
+}
+
+/// Production `ToolProbe` querying `PATH` and spawning `--version` checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsToolProbe;
+
+impl ToolProbe for OsToolProbe {
+    fn which(&self, bin: &str) -> Option<PathBuf> {
+        let candidate = Path::new(bin);
+        if candidate.is_absolute() || bin.contains('/') || bin.contains('\\') {
+            return candidate.is_file().then(|| candidate.to_path_buf());
+        }
+        let path_var = env::var_os("PATH")?;
+        for dir in env::split_paths(&path_var) {
+            let direct = dir.join(bin);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if cfg!(windows) && candidate.extension().is_none() {
+                for ext in ["exe", "cmd", "bat"] {
+                    let with_ext = dir.join(format!("{bin}.{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn version_output(&self, bin: &str, args: &[&str]) -> Option<String> {
+        let resolved = self.which(bin)?;
+        let out = Command::new(resolved).args(args).output().ok()?;
+        let text = if !out.stdout.is_empty() {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let first_line = text.lines().next()?.trim();
+        if first_line.is_empty() {
+            None
+        } else {
+            Some(first_line.to_string())
+        }
+    }
+
+    fn platform(&self) -> &str {
+        if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStatus {
+    pub name: String,
+    pub category: String,
+    pub required: bool,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub schema_version: u32,
+    pub profile: String,
+    pub platform: String,
+    pub ok: bool,
+    pub venv_dir: PathBuf,
+    pub venv_exists: bool,
+    pub tools: Vec<ToolStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupOptions {
+    pub profile: String,
+    pub approve_pkg_manager: bool,
+    pub ghidra_dir: Option<PathBuf>,
+    pub jdk_home: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupAction {
+    pub id: String,
+    pub description: String,
+    pub command: Vec<String>,
+    pub requires_confirmation: bool,
+    pub executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupReport {
+    pub schema_version: u32,
+    pub profile: String,
+    pub dry_run: bool,
+    pub venv_dir: PathBuf,
+    pub config_saved: bool,
+    pub actions: Vec<SetupAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileScope {
+    Desktop,
+    Web,
+    All,
+}
+
+fn parse_profile(profile: &str) -> Result<ProfileScope> {
+    match profile {
+        "desktop" | "desktop:native" => Ok(ProfileScope::Desktop),
+        "web" => Ok(ProfileScope::Web),
+        "all" => Ok(ProfileScope::All),
+        _ => Err(RecastError::SchemaInvalid {
+            message: format!("unsupported profile '{profile}'; expected desktop, web, or all"),
+        }),
+    }
+}
+
+fn venv_bin_path(venv_dir: &Path, platform: &str, name: &str) -> PathBuf {
+    if platform == "windows" {
+        venv_dir.join("Scripts").join(format!("{name}.exe"))
+    } else {
+        venv_dir.join("bin").join(name)
+    }
+}
+
+fn probe_binary(
+    probe: &dyn ToolProbe,
+    candidates: &[&str],
+    version_args: &[&str],
+) -> (Option<PathBuf>, Option<String>) {
+    for bin in candidates {
+        if let Some(path) = probe.which(bin) {
+            let version = probe.version_output(bin, version_args);
+            return (Some(path), version);
+        }
+    }
+    (None, None)
+}
+
+struct ToolSpec<'a> {
+    name: &'a str,
+    category: &'a str,
+    required: bool,
+    bins: &'a [&'a str],
+    version_args: &'a [&'a str],
+    venv_candidate: Option<PathBuf>,
+    fix: String,
+}
+
+fn check_tool(probe: &dyn ToolProbe, spec: ToolSpec<'_>) -> ToolStatus {
+    let (mut path, version) = probe_binary(probe, spec.bins, spec.version_args);
+    if path.is_none() {
+        if let Some(vc) = spec.venv_candidate {
+            if vc.is_file() {
+                path = Some(vc);
+            }
+        }
+    }
+    let installed = path.is_some();
+    ToolStatus {
+        name: spec.name.to_string(),
+        category: spec.category.to_string(),
+        required: spec.required,
+        installed,
+        path,
+        version,
+        fix: if installed { None } else { Some(spec.fix) },
+    }
+}
+
+fn platform_pkg_fix(platform: &str, win_cmd: &str, mac_cmd: &str, fallback: &str) -> String {
+    match platform {
+        "windows" => format!("Install via winget: {win_cmd}"),
+        "macos" => format!("Install via Homebrew: {mac_cmd}"),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Inspect installed tools, `~/.recast/venv`, and `~/.recast/config.json` for `profile`.
+pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Result<DoctorReport> {
+    let scope = parse_profile(profile)?;
+    let cfg = load_user_config(home_dir)?;
+    let platform = probe.platform().to_string();
+    let venv_dir = cfg
+        .venv_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
+    let venv_exists = venv_dir.is_dir();
+
+    let mut tools = Vec::new();
+    tools.push(check_tool(
+        probe,
+        ToolSpec {
+            name: "python",
+            category: "core",
+            required: true,
+            bins: &["python", "python3"],
+            version_args: &["--version"],
+            venv_candidate: None,
+            fix: platform_pkg_fix(
+                &platform,
+                "winget install Python.Python.3.13",
+                "brew install python",
+                "Install Python 3.11+ via your system package manager",
+            ),
+        },
+    ));
+
+    if matches!(scope, ProfileScope::Desktop | ProfileScope::All) {
+        tools.push(check_tool(
+            probe,
+            ToolSpec {
+                name: "diec",
+                category: "desktop",
+                required: true,
+                bins: &["diec"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    &platform,
+                    "winget install horsicq.DetectItEasy",
+                    "brew install detect-it-easy",
+                    "Install Detect It Easy CLI (diec) from https://github.com/horsicq/DIE-engine/releases",
+                ),
+            },
+        ));
+
+        let ghidra_path = cfg
+            .ghidra_install_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| probe.which("ghidraRun"));
+        let ghidra_installed = ghidra_path.is_some();
+        tools.push(ToolStatus {
+            name: "ghidra".to_string(),
+            category: "desktop".to_string(),
+            required: false,
+            installed: ghidra_installed,
+            path: ghidra_path,
+            version: None,
+            fix: if ghidra_installed {
+                None
+            } else {
+                Some("Install Ghidra and configure via: recast setup --ghidra-dir <path>".to_string())
+            },
+        });
+
+        let (jdk_path, jdk_ver) = match cfg.jdk_home.clone().filter(|p| p.is_dir()) {
+            Some(dir) => (Some(dir), None),
+            None => probe_binary(probe, &["java"], &["-version"]),
+        };
+        let jdk_installed = jdk_path.is_some();
+        tools.push(ToolStatus {
+            name: "jdk".to_string(),
+            category: "desktop".to_string(),
+            required: false,
+            installed: jdk_installed,
+            path: jdk_path,
+            version: jdk_ver,
+            fix: if jdk_installed {
+                None
+            } else {
+                Some("Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string())
+            },
+        });
+    }
+
+    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
+        tools.push(check_tool(
+            probe,
+            ToolSpec {
+                name: "node",
+                category: "web",
+                required: true,
+                bins: &["node"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    &platform,
+                    "winget install OpenJS.NodeJS.LTS",
+                    "brew install node",
+                    "Install Node.js LTS from https://nodejs.org/",
+                ),
+            },
+        ));
+        tools.push(check_tool(
+            probe,
+            ToolSpec {
+                name: "npm",
+                category: "web",
+                required: true,
+                bins: &["npm"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Included with Node.js".to_string(),
+            },
+        ));
+        tools.push(check_tool(
+            probe,
+            ToolSpec {
+                name: "playwright",
+                category: "web",
+                required: false,
+                bins: &["playwright"],
+                version_args: &["--version"],
+                venv_candidate: Some(venv_bin_path(&venv_dir, &platform, "playwright")),
+                fix: "Install Playwright via: npm install -g playwright".to_string(),
+            },
+        ));
+        tools.push(check_tool(
+            probe,
+            ToolSpec {
+                name: "mitmdump",
+                category: "web",
+                required: false,
+                bins: &["mitmdump"],
+                version_args: &["--version"],
+                venv_candidate: Some(venv_bin_path(&venv_dir, &platform, "mitmdump")),
+                fix: "Install mitmproxy in ~/.recast/venv via: recast setup --profile web".to_string(),
+            },
+        ));
+    }
+
+    let ok = tools.iter().filter(|t| t.required).all(|t| t.installed);
+    Ok(DoctorReport {
+        schema_version: SCHEMA_VERSION,
+        profile: profile.to_string(),
+        platform,
+        ok,
+        venv_dir,
+        venv_exists,
+        tools,
+    })
+}
+
+fn run_setup_command(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<()> {
+    let req = CommandRequest {
+        program: program.to_string(),
+        args: args.to_vec(),
+        cwd: cwd.to_path_buf(),
+        timeout_secs: 300,
+        stdin: None,
+    };
+    let out = runner.run(&req)?;
+    if out.exit_code != 0 {
+        return Err(RecastError::ToolError {
+            tool: program.to_string(),
+            message: format!(
+                "command '{program} {}' failed with exit {}: {}",
+                args.join(" "),
+                out.exit_code,
+                out.stderr.trim()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<String>> {
+    match (tool_name, platform) {
+        ("diec", "windows") => Some(vec![
+            "winget".into(),
+            "install".into(),
+            "--id".into(),
+            "horsicq.DetectItEasy".into(),
+            "-e".into(),
+        ]),
+        ("diec", "macos") => Some(vec!["brew".into(), "install".into(), "detect-it-easy".into()]),
+        ("node", "windows") => Some(vec![
+            "winget".into(),
+            "install".into(),
+            "--id".into(),
+            "OpenJS.NodeJS.LTS".into(),
+            "-e".into(),
+        ]),
+        ("node", "macos") => Some(vec!["brew".into(), "install".into(), "node".into()]),
+        ("playwright", _) => Some(vec![
+            "npm".into(),
+            "install".into(),
+            "-g".into(),
+            "playwright".into(),
+        ]),
+        _ => None,
+    }
+}
+
+/// Set up `~/.recast/venv`, optional `bridges` package, and `~/.recast/config.json`.
+/// System package managers (`winget`, `brew`, `npm`) are never executed unless
+/// `opts.approve_pkg_manager == true` and `!opts.dry_run`.
+pub fn run_setup(
+    opts: &SetupOptions,
+    probe: &dyn ToolProbe,
+    runner: &dyn CommandRunner,
+    home_dir: &Path,
+    repo_bridges_dir: Option<&Path>,
+) -> Result<SetupReport> {
+    parse_profile(&opts.profile)?;
+    let mut cfg = load_user_config(home_dir)?;
+
+    if let Some(ghidra_dir) = &opts.ghidra_dir {
+        if !ghidra_dir.is_dir() {
+            return Err(RecastError::NotFound {
+                message: format!("ghidra directory does not exist: {}", ghidra_dir.display()),
+            });
+        }
+        cfg.ghidra_install_dir = Some(ghidra_dir.clone());
+    }
+    if let Some(jdk_home) = &opts.jdk_home {
+        if !jdk_home.is_dir() {
+            return Err(RecastError::NotFound {
+                message: format!("jdk directory does not exist: {}", jdk_home.display()),
+            });
+        }
+        cfg.jdk_home = Some(jdk_home.clone());
+    }
+
+    let venv_dir = cfg
+        .venv_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
+    cfg.venv_dir = Some(venv_dir.clone());
+
+    let should_save_cfg =
+        !opts.dry_run || opts.ghidra_dir.is_some() || opts.jdk_home.is_some();
+    if should_save_cfg {
+        save_user_config(home_dir, &cfg)?;
+    }
+
+    let mut actions = Vec::new();
+    let platform = probe.platform();
+
+    if !venv_dir.exists() {
+        let py_prog = probe
+            .which("python")
+            .or_else(|| probe.which("python3"))
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let (program, args, executed, note) = match py_prog {
+            Some(py) => {
+                let args = vec![
+                    "-m".to_string(),
+                    "venv".to_string(),
+                    venv_dir.to_string_lossy().into_owned(),
+                ];
+                if opts.dry_run {
+                    (py, args, false, Some("dry-run: skipped execution".to_string()))
+                } else {
+                    run_setup_command(runner, &py, &args, home_dir)?;
+                    (py, args, true, None)
+                }
+            }
+            None => {
+                if !opts.dry_run {
+                    return Err(RecastError::ToolError {
+                        tool: "python".to_string(),
+                        message: "python executable not found on PATH".to_string(),
+                    });
+                }
+                (
+                    "python".to_string(),
+                    vec![
+                        "-m".to_string(),
+                        "venv".to_string(),
+                        venv_dir.to_string_lossy().into_owned(),
+                    ],
+                    false,
+                    Some("python not found on PATH".to_string()),
+                )
+            }
+        };
+
+        let mut command = vec![program];
+        command.extend(args);
+        actions.push(SetupAction {
+            id: "create_venv".to_string(),
+            description: format!("Create isolated Python venv at {}", venv_dir.display()),
+            command,
+            requires_confirmation: false,
+            executed,
+            note,
+        });
+    }
+
+    if let Some(bridges_dir) = repo_bridges_dir {
+        let venv_python = venv_bin_path(&venv_dir, platform, "python");
+        let program = venv_python.to_string_lossy().into_owned();
+        let args = vec![
+            "-m".to_string(),
+            "pip".to_string(),
+            "install".to_string(),
+            "-e".to_string(),
+            bridges_dir.to_string_lossy().into_owned(),
+        ];
+        let (executed, note) = if opts.dry_run {
+            (false, Some("dry-run: skipped execution".to_string()))
+        } else {
+            run_setup_command(runner, &program, &args, home_dir)?;
+            (true, None)
+        };
+        let mut command = vec![program];
+        command.extend(args);
+        actions.push(SetupAction {
+            id: "install_bridges".to_string(),
+            description: format!("Install Python bridges from {}", bridges_dir.display()),
+            command,
+            requires_confirmation: false,
+            executed,
+            note,
+        });
+    }
+
+    let doctor = run_doctor(&opts.profile, probe, home_dir)?;
+    for tool in doctor.tools.iter().filter(|t| !t.installed) {
+        if let Some(cmd) = pkg_manager_command_for_tool(&tool.name, platform) {
+            let (executed, note) = if opts.dry_run {
+                (
+                    false,
+                    Some("dry-run: requires --yes-pkg-mgr to execute".to_string()),
+                )
+            } else if opts.approve_pkg_manager {
+                let (prog, rest) = cmd.split_first().expect("non-empty pkg manager command");
+                run_setup_command(runner, prog, rest, home_dir)?;
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("confirmation required: pass --yes-pkg-mgr to execute".to_string()),
+                )
+            };
+            actions.push(SetupAction {
+                id: format!("install_{}", tool.name),
+                description: format!("Install missing tool '{}' via package manager", tool.name),
+                command: cmd,
+                requires_confirmation: true,
+                executed,
+                note,
+            });
+        }
+    }
+
+    Ok(SetupReport {
+        schema_version: SCHEMA_VERSION,
+        profile: opts.profile.clone(),
+        dry_run: opts.dry_run,
+        venv_dir,
+        config_saved: should_save_cfg,
+        actions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::Mutex;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::check_runner::CommandOutput;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+    impl RecordingRunner {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
+            let mut full = vec![req.program.clone()];
+            full.extend(req.args.clone());
+            self.calls.lock().unwrap().push(full);
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct MapProbe {
+        bins: HashMap<String, PathBuf>,
+        platform: &'static str,
+    }
+    impl ToolProbe for MapProbe {
+        fn which(&self, bin: &str) -> Option<PathBuf> {
+            self.bins.get(bin).cloned()
+        }
+        fn version_output(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn platform(&self) -> &str {
+            self.platform
+        }
+    }
+
+    #[test]
+    fn setup_rejects_bad_schema_and_profile_and_gates_pkg_mgr_execution() {
+        let home = TempDir::new().unwrap();
+        let probe = MapProbe {
+            bins: HashMap::from([("python".into(), PathBuf::from("python"))]),
+            platform: "macos",
+        };
+        assert_eq!(run_doctor("bogus", &probe, home.path()).unwrap_err().exit_code(), 2);
+
+        fs::create_dir_all(home.path().join(".recast")).unwrap();
+        fs::write(home.path().join(".recast/config.json"), r#"{"schema_version":99}"#).unwrap();
+        assert_eq!(load_user_config(home.path()).unwrap_err().exit_code(), 2);
+        fs::remove_file(home.path().join(".recast/config.json")).unwrap();
+
+        let bridges = home.path().join("bridges");
+        fs::create_dir_all(&bridges).unwrap();
+        let runner = RecordingRunner::new();
+        let rep = run_setup(
+            &SetupOptions {
+                profile: "web".into(),
+                approve_pkg_manager: false,
+                ghidra_dir: None,
+                jdk_home: None,
+                dry_run: false,
+            },
+            &probe,
+            &runner,
+            home.path(),
+            Some(&bridges),
+        )
+        .unwrap();
+
+        let calls = runner.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2); // venv create + pip install bridges; brew/npm were NOT executed
+        assert!(calls[1].contains(&"pip".to_string()));
+        assert!(rep.actions.iter().any(|a| a.requires_confirmation && !a.executed));
+
+        let runner2 = RecordingRunner::new();
+        let rep2 = run_setup(
+            &SetupOptions {
+                profile: "web".into(),
+                approve_pkg_manager: true,
+                ghidra_dir: None,
+                jdk_home: None,
+                dry_run: false,
+            },
+            &probe,
+            &runner2,
+            home.path(),
+            None,
+        )
+        .unwrap();
+        let calls2 = runner2.calls.lock().unwrap().clone();
+        assert!(calls2.iter().any(|c| c[0] == "brew"));
+        assert!(calls2.iter().any(|c| c[0] == "npm"));
+        assert!(rep2.actions.iter().filter(|a| a.requires_confirmation).all(|a| a.executed));
+    }
+}

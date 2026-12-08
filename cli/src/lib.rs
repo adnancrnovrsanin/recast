@@ -1,9 +1,12 @@
 pub mod check_runner;
 pub mod cli;
+pub mod diff;
 pub mod error;
 pub mod hook_dispatcher;
 pub mod schema;
+pub mod setup_doctor;
 pub mod spec_linter;
 pub mod state_store;
+pub mod triage;
 pub mod trust_guard;
 pub mod workflow_engine;

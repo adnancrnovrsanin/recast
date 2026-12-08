@@ -83,6 +83,7 @@ impl CommandRunner for OsCommandRunner {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
         if req.program.trim().is_empty() {
             return Err(RecastError::ToolError {
+                tool: "command_runner".to_string(),
                 message: "command program must not be empty".to_string(),
             });
         }
@@ -99,6 +100,7 @@ impl CommandRunner for OsCommandRunner {
             });
 
         let mut child = cmd.spawn().map_err(|err| RecastError::ToolError {
+            tool: req.program.clone(),
             message: format!("failed to spawn '{}': {err}", req.program),
         })?;
 
@@ -124,6 +126,7 @@ impl CommandRunner for OsCommandRunner {
                 if let Some(h) = stdin_handle {
                     if let Ok(Err(err)) = h.join() {
                         return Err(RecastError::ToolError {
+                            tool: req.program.clone(),
                             message: format!("failed writing stdin to '{}': {err}", req.program),
                         });
                     }
@@ -148,6 +151,7 @@ impl CommandRunner for OsCommandRunner {
             Err(err) => {
                 reap_and_drain(child, stdin_handle, stdout_handle, stderr_handle);
                 Err(RecastError::ToolError {
+                    tool: req.program.clone(),
                     message: format!("failed waiting for '{}': {err}", req.program),
                 })
             }
@@ -194,6 +198,7 @@ fn tool_error_report(check: &CheckSpec, stdout: String, stderr: String) -> Singl
 fn build_request(argv: &[String], cwd: &Path, timeout_secs: u64) -> Result<CommandRequest> {
     let Some((program, args)) = argv.split_first() else {
         return Err(RecastError::ToolError {
+            tool: "check_runner".to_string(),
             message: "check command argv must not be empty".to_string(),
         });
     };
