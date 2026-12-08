@@ -1,5 +1,6 @@
 pub mod desktop_native;
 pub mod dotnet_ilspy;
+pub mod electron_asar;
 pub mod java_cfr;
 pub mod rea;
 pub mod tshark;
