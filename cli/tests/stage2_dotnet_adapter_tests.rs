@@ -217,7 +217,7 @@ fn dotnet_adapter_builds_ilspycmd_args_stores_vault_artifacts_and_groups_recon_n
     // With ilspycmd present and sample stdout:
     let probe = FakeProbe::with_bins(&[("ilspycmd", "/usr/local/bin/ilspycmd")]);
     let runner = RecordingIlspyRunner::new(
-        "Class Acme.Billing.InvoiceEngine\nClass Acme.Billing.TaxRule\nInterface Contoso.Storage.IRepo\n",
+        "Class <Module>\nClass Acme.Billing.InvoiceEngine\nClass Acme.Billing.TaxRule\nInterface Contoso.Storage.IRepo\n",
     );
     let ctx = ActionContext {
         project: &project,
@@ -242,7 +242,7 @@ fn dotnet_adapter_builds_ilspycmd_args_stores_vault_artifacts_and_groups_recon_n
     assert!(list_vault_path.starts_with(".recast/vault/dotnet/"));
     assert!(dir.path().join(list_vault_path).is_file());
     let calls = runner.calls();
-    assert_eq!(&calls[0].args[0..2], &["-l", "c,i,s,d,e"]);
+    assert_eq!(&calls[0].args[0..2], &["-l", "cisde"]);
 
     let decomp_type = DesktopDotnetAdapter
         .execute(

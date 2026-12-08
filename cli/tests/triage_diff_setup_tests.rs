@@ -916,6 +916,21 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     };
     let nat_win_dry = run_setup(&opts_native_dry, &probe_win, &OkRunner, fresh_home.path(), None).unwrap();
     assert!(nat_win_dry.actions.iter().any(|a| {
+        a.id == "install_diec"
+            && a.requires_confirmation
+            && !a.executed
+            && a.command
+                == vec![
+                    "winget",
+                    "install",
+                    "--id",
+                    "horsicq.DIE-engine",
+                    "-e",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements"
+                ]
+    }));
+    assert!(nat_win_dry.actions.iter().any(|a| {
         a.id == "install_tshark"
             && a.requires_confirmation
             && !a.executed
@@ -925,7 +940,9 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
                     "install",
                     "--id",
                     "WiresharkFoundation.Wireshark",
-                    "-e"
+                    "-e",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements"
                 ]
     }));
     assert!(nat_win_dry.actions.iter().any(|a| {
@@ -933,5 +950,44 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
             && a.requires_confirmation
             && !a.executed
             && a.command == vec!["cmd", "/C", "npm", "install", "-g", "rea-agents"]
+    }));
+
+    // Standard Wireshark install path fallback when `tshark` is not on PATH.
+    let win_wireshark = r"C:\Program Files\Wireshark\tshark.exe";
+    let probe_win_tshark_fallback = EnvPlatformProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            (
+                win_wireshark.into(),
+                (PathBuf::from(win_wireshark), "TShark 4.6.10".into()),
+            ),
+        ]),
+        env: HashMap::new(),
+        platform: "windows",
+    };
+    let doc_win = run_doctor("desktop:native", &probe_win_tshark_fallback, fresh_home.path()).unwrap();
+    assert!(doc_win.tools.iter().any(|t| {
+        t.name == "tshark"
+            && t.installed
+            && t.path.as_deref() == Some(std::path::Path::new(win_wireshark))
+    }));
+
+    let mac_wireshark = "/Applications/Wireshark.app/Contents/MacOS/tshark";
+    let probe_mac_tshark_fallback = EnvPlatformProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            (
+                mac_wireshark.into(),
+                (PathBuf::from(mac_wireshark), "TShark 4.6.10".into()),
+            ),
+        ]),
+        env: HashMap::new(),
+        platform: "macos",
+    };
+    let doc_mac = run_doctor("desktop:native", &probe_mac_tshark_fallback, fresh_home.path()).unwrap();
+    assert!(doc_mac.tools.iter().any(|t| {
+        t.name == "tshark"
+            && t.installed
+            && t.path.as_deref() == Some(std::path::Path::new(mac_wireshark))
     }));
 }

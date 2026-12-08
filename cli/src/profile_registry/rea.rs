@@ -40,9 +40,15 @@ fn run_rea_json(
     };
     let out = ctx.runner.run(&req)?;
     if out.exit_code != 0 {
+        let raw_detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim()
+        } else {
+            out.stdout.trim()
+        };
+        let detail: String = raw_detail.chars().take(500).collect();
         return Err(RecastError::ToolError {
             tool: "rea".to_string(),
-            message: format!("rea exited with {}: {}", out.exit_code, out.stderr.trim()),
+            message: format!("rea exited with {}: {}", out.exit_code, detail),
         });
     }
     let parsed: Value =

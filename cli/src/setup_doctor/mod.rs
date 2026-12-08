@@ -423,7 +423,7 @@ fn check_catalog_tool(
                 venv_candidate: None,
                 fix: platform_pkg_fix(
                     platform,
-                    "winget install horsicq.DetectItEasy",
+                    "winget install horsicq.DIE-engine",
                     "brew install detect-it-easy",
                     "Install Detect It Easy CLI (diec) from https://github.com/horsicq/DIE-engine/releases",
                 ),
@@ -601,23 +601,19 @@ fn check_catalog_tool(
                 fix: "Install pycdc (https://github.com/zrax/pycdc) or rely on Python dis/xdis fallback".to_string(),
             },
         ),
-        ToolId::Tshark => check_tool(
-            probe,
-            ToolSpec {
-                name: "tshark",
-                category: "network",
-                required,
-                bins: &["tshark"],
-                version_args: &["--version"],
-                venv_candidate: None,
-                fix: platform_pkg_fix(
-                    platform,
-                    "winget install WiresharkFoundation.Wireshark",
-                    "brew install wireshark",
-                    "Install tshark (Wireshark CLI) via your system package manager",
-                ),
-            },
-        ),
+        ToolId::Tshark => {
+            let tshark_path = resolve_tshark_bin(probe);
+            let tshark_ver = tshark_path
+                .as_ref()
+                .and_then(|p| probe.version_output(&p.to_string_lossy(), &["--version"]));
+            let fix = platform_pkg_fix(
+                platform,
+                "winget install WiresharkFoundation.Wireshark",
+                "brew install wireshark",
+                "Install tshark (Wireshark CLI) via your system package manager",
+            );
+            status_from_path("tshark", "network", required, tshark_path, tshark_ver, fix)
+        }
     }
 }
 
@@ -679,14 +675,37 @@ fn run_setup_command(
     Ok(())
 }
 
+/// Resolve `tshark` on `PATH` or standard Wireshark installation paths via `ToolProbe`.
+pub fn resolve_tshark_bin(probe: &dyn ToolProbe) -> Option<PathBuf> {
+    if let Some(found) = probe.which("tshark") {
+        return Some(found);
+    }
+    let fallbacks: &[&str] = match probe.platform() {
+        "windows" => &[
+            r"C:\Program Files\Wireshark\tshark.exe",
+            r"C:\Program Files (x86)\Wireshark\tshark.exe",
+        ],
+        "macos" => &["/Applications/Wireshark.app/Contents/MacOS/tshark"],
+        _ => &[],
+    };
+    for candidate in fallbacks {
+        if let Some(found) = probe.which(candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<String>> {
     match (tool_name, platform) {
         ("diec", "windows") => Some(vec![
             "winget".into(),
             "install".into(),
             "--id".into(),
-            "horsicq.DetectItEasy".into(),
+            "horsicq.DIE-engine".into(),
             "-e".into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
         ]),
         ("diec", "macos") => Some(vec!["brew".into(), "install".into(), "detect-it-easy".into()]),
         ("node", "windows") => Some(vec![
@@ -695,6 +714,8 @@ fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<S
             "--id".into(),
             "OpenJS.NodeJS.LTS".into(),
             "-e".into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
         ]),
         ("node", "macos") => Some(vec!["brew".into(), "install".into(), "node".into()]),
         ("ilspycmd", _) => Some(vec![
@@ -716,6 +737,8 @@ fn pkg_manager_command_for_tool(tool_name: &str, platform: &str) -> Option<Vec<S
             "--id".into(),
             "WiresharkFoundation.Wireshark".into(),
             "-e".into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
         ]),
         ("tshark", "macos") => Some(vec!["brew".into(), "install".into(), "wireshark".into()]),
         ("cfr", "macos") => Some(vec!["brew".into(), "install".into(), "cfr-decompiler".into()]),

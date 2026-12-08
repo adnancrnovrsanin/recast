@@ -69,7 +69,7 @@ Pure-Rust inspection evaluates in strict priority order:
 - **`desktop:dotnet` (`cli/src/profile_registry/dotnet_ilspy.rs`)**:
   - Actions: `ilspy_list_types`, `ilspy_decompile`, `ilspy_il` (static, allowed under `sandbox-only`), plus shared `ui_tree*` and `tshark*`.
   - Accepts optional `assembly` (defaults to `project.target.location`), case-insensitive substring `filter` and `limit` for listing, `type_name` or `project: true` (or whole-assembly default) for C# decompilation, and optional `type_name` for CIL output.
-  - Invokes `ilspycmd` through `CommandRunner` using explicit argument vectors (`-l c,i,s,d,e`, `-t`, `-p -o`, `-il`) into `.recast/vault/dotnet/`.
+  - Invokes `ilspycmd` through `CommandRunner` using explicit argument vectors (`-l cisde`, `-t`, `-p -o`, `-il`) into `.recast/vault/dotnet/`.
   - `recon_probe` runs `ilspy_list_types` capped at 50 entries when `ilspycmd` is on `PATH` and groups entries by top-level namespace (or `"global"`) into `subsystems`.
 - **`desktop:java` (`cli/src/profile_registry/java_cfr.rs`)**:
   - Actions: `jar_list`, `jar_manifest`, `jar_extract`, `cfr_decompile` (static, allowed under `sandbox-only`), plus shared `ui_tree*` and `tshark*`.

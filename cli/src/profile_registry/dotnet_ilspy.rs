@@ -167,7 +167,7 @@ fn run_list_types(
 
     let args = vec![
         "-l".to_string(),
-        "c,i,s,d,e".to_string(),
+        "cisde".to_string(),
         assembly_str.clone(),
     ];
     let out = run_ilspycmd(ctx, program, args, timeout_secs)?;
@@ -482,6 +482,9 @@ impl ProfileAdapter for DesktopDotnetAdapter {
 
         let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for parsed in data.types {
+            if parsed.name == "<Module>" {
+                continue;
+            }
             let ns = top_level_namespace(&parsed.name);
             grouped.entry(ns).or_default().push(parsed.name);
         }

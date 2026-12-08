@@ -26,14 +26,13 @@ pub fn is_tshark_action(action: &str) -> bool {
 }
 
 fn resolve_tshark_bin(ctx: &ActionContext<'_>) -> Result<String> {
-    let bin = ctx
-        .probe
-        .which("tshark")
-        .ok_or_else(|| RecastError::ToolError {
+    let bin = crate::setup_doctor::resolve_tshark_bin(ctx.probe).ok_or_else(|| {
+        RecastError::ToolError {
             tool: "tshark".to_string(),
             message: "tshark not found on PATH; install Wireshark CLI or run 'recast setup'"
                 .to_string(),
-        })?;
+        }
+    })?;
     Ok(bin.to_string_lossy().into_owned())
 }
 

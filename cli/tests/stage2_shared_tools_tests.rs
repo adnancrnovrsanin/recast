@@ -786,3 +786,87 @@ fn adapters_expose_shared_actions_and_web_recon_probe() {
     assert!(tools.iter().any(|t| t.name == "diec" && t.required));
     assert!(tools.iter().any(|t| t.name == "rea" && !t.required));
 }
+
+#[test]
+fn tshark_resolves_standard_wireshark_fallback_and_rea_surfaces_stdout_errors() {
+    struct WinFallbackProbe;
+    impl ToolProbe for WinFallbackProbe {
+        fn which(&self, bin: &str) -> Option<PathBuf> {
+            match bin {
+                r"C:\Program Files\Wireshark\tshark.exe" => Some(PathBuf::from(bin)),
+                "rea" => Some(PathBuf::from(r"C:\nvm4w\nodejs\rea.cmd")),
+                _ => None,
+            }
+        }
+        fn version_output(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn platform(&self) -> &str {
+            "windows"
+        }
+    }
+
+    struct StdoutFailReaRunner;
+    impl CommandRunner for StdoutFailReaRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
+            if req.program.ends_with("tshark.exe") {
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "[]".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CommandOutput {
+                exit_code: 1,
+                stdout: r#"{"error":"Analysis failed","code":"provider_unavailable"}"#.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pcap = dir.path().join("sample.pcap");
+    fs::write(&pcap, [0xd4u8, 0xc3, 0xb2, 0xa1, 0, 0, 0, 0]).unwrap();
+    let bin_file = dir.path().join("app.exe");
+    fs::write(&bin_file, b"MZ").unwrap();
+
+    let project = make_project(
+        "desktop",
+        "desktop:native",
+        "binary",
+        "app.exe",
+        TrustLevel::SandboxOnly,
+    );
+    let probe = WinFallbackProbe;
+    let runner = StdoutFailReaRunner;
+    let ctx = ActionContext {
+        project: &project,
+        workspace_root: dir.path(),
+        vault_dir: &dir.path().join(".recast/vault"),
+        bridge_host: None,
+        runner: &runner,
+        confirmation: Confirmation::None,
+        probe: &probe,
+        home_dir: None,
+    };
+
+    let inspected = DesktopNativeAdapter
+        .execute("tshark_inspect", json!({"pcap_path": "sample.pcap"}), &ctx)
+        .unwrap();
+    assert_eq!(inspected["ok"], true);
+    assert_eq!(inspected["summary"]["packet_count"], 0);
+
+    let rea_err = DesktopNativeAdapter
+        .execute("rea_analyze", json!({}), &ctx)
+        .unwrap_err();
+    match rea_err {
+        RecastError::ToolError { tool, message } => {
+            assert_eq!(tool, "rea");
+            assert!(
+                message.contains("provider_unavailable"),
+                "expected stdout diagnostic in error message, got: {message}"
+            );
+        }
+        other => panic!("expected ToolError, got {other:?}"),
+    }
+}
