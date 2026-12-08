@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "pilot": "puttygen",
+  "target_name": "PuTTYgen",
+  "profile": "desktop",
+  "subprofile": "desktop:native",
+  "project_mode": "migration",
+  "isolation_mode": "clean-room",
+  "trust_level": "trusted",
+  "pinned_version": "0.83",
+  "artifact": {
+    "variant": "w64/puttygen.exe",
+    "filename": "puttygen.exe",
+    "url": "https://the.earth.li/~sgtatham/putty/0.83/w64/puttygen.exe",
+    "sha256": "b7d3b317e623948a735e01a495be16df20badeab62d7bf3cf1ba61367a92da86",
+    "checksums_url": "https://the.earth.li/~sgtatham/putty/0.83/sha256sums"
+  },
+  "alternate_artifacts": {
+    "w32/puttygen.exe": {
+      "url": "https://the.earth.li/~sgtatham/putty/0.83/w32/puttygen.exe",
+      "sha256": "442cf45e7bfd75f994044308e26c42ddc8be782b1b9ae60bbc533cced9f9a6c5"
+    }
+  },
+  "required_slices": [
+    {
+      "id": "recon",
+      "group": "triage",
+      "title": "Recon binary triage and subsystem map",
+      "description": "Triage PE32+ binary, map Win32 GUI, cryptographic primitives, PPK serialization, and seed Slice Queue."
+    },
+    {
+      "id": "ppk-format",
+      "group": "crown-jewel",
+      "title": "PPK v2 and v3 Crown Jewel serialization",
+      "description": "PPK v2/v3 header layout, HMAC-SHA-256 MAC, and golden input-output vectors."
+    },
+    {
+      "id": "keygen-rsa",
+      "group": "crypto",
+      "title": "RSA keypair generation",
+      "description": "RSA keygen, modulus bit lengths, public exponent, and MPInt encoding."
+    },
+    {
+      "id": "keygen-ed25519",
+      "group": "crypto",
+      "title": "Ed25519 keypair generation",
+      "description": "Ed25519 keygen and SSH wire format encoding."
+    },
+    {
+      "id": "keygen-ecdsa",
+      "group": "crypto",
+      "title": "ECDSA keypair generation",
+      "description": "ECDSA nistp256, nistp384, and nistp521 keygen and ASN.1/SSH encoding."
+    },
+    {
+      "id": "fingerprints",
+      "group": "crypto",
+      "title": "Key fingerprint formatting",
+      "description": "SSH-2 SHA-256 and MD5 fingerprint generation and display formatting."
+    },
+    {
+      "id": "passphrase-crypto",
+      "group": "crypto",
+      "title": "Passphrase protection and KDF",
+      "description": "AES-256-CBC passphrase encryption/decryption and Argon2id key derivation for PPK v3."
+    },
+    {
+      "id": "openssh-interop",
+      "group": "interop",
+      "title": "OpenSSH and ssh.com import and export",
+      "description": "OpenSSH PEM, OpenSSH new-format, and ssh.com key conversion parity."
+    },
+    {
+      "id": "gui-workbench",
+      "group": "ui",
+      "title": "GUI controls and visual parity",
+      "description": "Win32 dialog layout, ui_tree control inspection, and screenshot comparison."
+    }
+  ],
+  "fault_injections": [
+    {
+      "id": "claim-refute-cascade",
+      "command": "recast claim refute",
+      "resume_strategy": "reopened-first",
+      "expected": "Reopens dependent verified Slices with locked regression checks and raises claim_refuted Escalation pause."
+    }
+  ]
+}

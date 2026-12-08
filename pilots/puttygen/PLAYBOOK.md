@@ -1,0 +1,114 @@
+# PuTTYgen clean-room migration playbook
+
+This playbook runs a `clean-room` migration of pinned PuTTYgen `0.83` under `desktop:native` and `trusted` execution policy. Keep the fetched binary and your migration workspace outside the `recast` git repository.
+
+## 1. Fetch the pinned Target outside the repository
+
+Download the official `0.83` Windows 64-bit `puttygen.exe` binary into an external directory and verify its SHA-256 checksum against `pilots/puttygen/acceptance_checklist.json`.
+
+```powershell
+python pilots/puttygen/fetch_target.py --dest C:\work\targets\puttygen-0.83
+```
+
+Expected SHA-256 for `w64/puttygen.exe`: `b7d3b317e623948a735e01a495be16df20badeab62d7bf3cf1ba61367a92da86`. Passing any destination inside the `recast` repository exits with code `2`.
+
+## 2. Verify toolchain and initialize the workspace
+
+Check desktop tooling first, then initialize a clean external workspace.
+
+```powershell
+recast doctor --profile desktop --json
+recast setup --profile desktop
+mkdir C:\work\migrations\puttygen-recast
+cd C:\work\migrations\puttygen-recast
+recast init `
+  --target C:\work\targets\puttygen-0.83\puttygen.exe `
+  --kind binary `
+  --mode migration `
+  --isolation clean-room `
+  --trust trusted `
+  --profile desktop `
+  --subprofile desktop:native
+```
+
+## 3. Run Recon and clear the opening Milestone
+
+Start `Recon` with the PyGhidra bridge and triage probe, review `.recast/recon.md`, and seed the `Slice Queue` from `pilots/puttygen/acceptance_checklist.json`.
+
+```powershell
+recast recon
+recast pause status --json
+```
+
+Inspect `.recast/recon.md` to confirm `subprofile` is `desktop:native`, dependencies and entry points are mapped, and `ppk-format` is marked as the `Crown Jewel`. When ready to proceed, clear the `after_recon` `Milestone` pause.
+
+```powershell
+recast pause resume
+```
+
+## 4. Execute required Slices
+
+Work through the `Slice Queue` in order:
+
+1. `ppk-format`: PPK v2 and v3 header structure, HMAC-SHA-256 MAC calculation, and golden input-output vectors.
+2. `keygen-rsa`: RSA keypair generation, bit-length selection, and MPInt encoding.
+3. `keygen-ed25519`: Ed25519 keypair generation and SSH wire encoding.
+4. `keygen-ecdsa`: ECDSA nistp256, nistp384, and nistp521 keypair generation.
+5. `fingerprints`: SSH-2 SHA-256 and MD5 fingerprint formatting.
+6. `passphrase-crypto`: AES-256-CBC passphrase encryption and Argon2id KDF for PPK v3.
+7. `openssh-interop`: OpenSSH PEM, OpenSSH new-format, and ssh.com import and export.
+8. `gui-workbench`: Win32 dialog controls and layout screenshots.
+
+For each `Slice`, run the five-phase loop. Keep `.recast/vault/` off limits to Builder in `clean-room` `Isolation Mode` so Builder reads only `.recast/slices/<id>/spec.md` and golden fixtures.
+
+### Example Slice flow for the PPK Crown Jewel
+
+```powershell
+recast slice start ppk-format
+recast ghidra start
+recast ghidra query list_functions --params '{"limit":100}'
+recast tool desktop:native frida_runner --params '{"target":"C:\\work\\targets\\puttygen-0.83\\puttygen.exe"}'
+recast evidence add --id ev-ppk-vectors --kind fixture --file .\ppk_golden.json --summary "PPK v2 and v3 golden vectors from PuTTYgen 0.83"
+recast claim add --id c-ppk-mac --slice ppk-format --statement "PPK v3 computes HMAC-SHA-256 over cipher, kdf, comment, public blob, and encrypted private blob" --status unknown
+recast claim prove c-ppk-mac --evidence ev-ppk-vectors
+recast slice decide ppk-format --behavior "PPK v2 and v3 serialization and MAC parity" --kind parity --claim c-ppk-mac
+recast slice build ppk-format
+recast slice check ppk-format
+recast slice verify ppk-format
+```
+
+For `gui-workbench`, capture UI tree controls and screenshots during Study and Check:
+
+```powershell
+recast tool desktop:native ui_tree_snapshot --params '{"title":"PuTTY Key Generator"}'
+recast tool desktop:native ui_tree_screenshot --params '{"title":"PuTTY Key Generator","out":"puttygen_ui.png"}'
+```
+
+## 5. Fault injection: live Claim refutation cascade
+
+Test refutation recovery after `ppk-format` and at least one dependent `Slice` such as `passphrase-crypto` reach `verified`.
+
+1. Record a counterexample `Evidence` item showing an edge case missed by the earlier `Claim`.
+
+```powershell
+recast evidence add --id ev-ppk-counter --kind trace --file .\ppk_v3_argon2_edge.txt --summary "Counterexample showing Argon2id salt length edge case in PPK v3"
+```
+
+2. Refute the `proven` `Claim` from a later `Slice`.
+
+```powershell
+recast claim refute c-ppk-mac --by-slice openssh-interop --evidence ev-ppk-counter --reason "PPK v3 Argon2id memory parameter differs for custom passphrases"
+```
+
+Use the actual `Slice` ID in your queue, for example `openssh-interop`. Recast reopens dependent `verified` `Slices`, locks their existing regression checks with `checks_locked: true`, and raises a `claim_refuted` `Escalation` pause.
+
+3. Confirm the pause and reopened `Slices`, then resume with `reopened-first` strategy.
+
+```powershell
+recast pause status --json
+recast status --json
+recast pause resume --strategy reopened-first
+recast slice reopen ppk-format --to study
+```
+
+4. Re-study the `Claim`, update `.recast/slices/ppk-format/spec.md`, rebuild, pass the locked regression checks plus the new counterexample check, and re-verify.

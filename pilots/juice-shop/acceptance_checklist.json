@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "pilot": "juice-shop",
+  "target_name": "OWASP Juice Shop",
+  "profile": "web",
+  "subprofile": "web",
+  "project_mode": "migration",
+  "isolation_mode": "legacy-port",
+  "trust_level": "trusted",
+  "pinned_tag": "v17.1.1",
+  "repository": "https://github.com/juice-shop/juice-shop.git",
+  "required_slices": [
+    {
+      "id": "recon",
+      "group": "triage",
+      "title": "Recon web surface and SQLite schema",
+      "description": "Triage running web Target, map HTTP/REST routes, SQLite schema, and basket/coupon/pricing Crown Jewel."
+    },
+    {
+      "id": "catalog-search",
+      "group": "storefront",
+      "title": "Product catalog and search",
+      "description": "Product listing, pagination, and search query behavior."
+    },
+    {
+      "id": "auth-profile",
+      "group": "identity",
+      "title": "Authentication and user profile",
+      "description": "User registration, login, token session, password change, and profile updates."
+    },
+    {
+      "id": "basket-pricing",
+      "group": "crown-jewel",
+      "title": "Basket, coupon, and pricing Crown Jewel",
+      "description": "Basket item quantity, coupon discount calculation, pricing totals, and SQLite state diff parity."
+    },
+    {
+      "id": "reviews",
+      "group": "storefront",
+      "title": "Product reviews",
+      "description": "Listing, submitting, and updating product reviews."
+    },
+    {
+      "id": "addresses",
+      "group": "checkout",
+      "title": "Delivery addresses",
+      "description": "Saved address creation, listing, editing, and deletion."
+    },
+    {
+      "id": "checkout",
+      "group": "checkout",
+      "title": "Checkout and payment flow",
+      "description": "Delivery speed selection, payment card handling, and order submission."
+    },
+    {
+      "id": "order-history",
+      "group": "checkout",
+      "title": "Order history and tracking",
+      "description": "Order confirmation, customer order history, and tracking view."
+    },
+    {
+      "id": "admin-views",
+      "group": "admin",
+      "title": "Admin management views",
+      "description": "Administration product, feedback, and user overview views."
+    }
+  ],
+  "decision_rules": {
+    "parity": "Core storefront, basket/coupon/pricing Crown Jewel, checkout, order history, and SQLite state transitions.",
+    "improve": "Replace intentional security vulnerabilities (SQL injection, weak JWT handling, permissive CORS, unsanitized reviews) with safe parameterized queries and input validation.",
+    "drop": "Remove CTF scoreboard, hacking-instructor tutorials, and challenge notification triggers."
+  },
+  "fault_injections": [
+    {
+      "id": "check-failure-escalation",
+      "trigger": "> 3 consecutive Parity Check mismatches",
+      "expected": "Raises check_failures_exceeded Escalation pause after the fourth consecutive exit 1 check run."
+    }
+  ]
+}
