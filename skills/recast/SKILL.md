@@ -13,15 +13,17 @@ Drive an iterative software replacement starting from an existing `Target` throu
 Run `recast status --json` first to inspect workspace mode, `Recon` progress, `Slice Queue`, and active `Milestone` or `Escalation` pauses.
 
 - **OpenCode note:** OpenCode has no Stop hook. Before advancing any phase or ending a turn, run `recast status --json` explicitly to verify `active_run`, `Slice` status, and any active pause.
-- If `.recast/` does not exist, confirm `Target`, `Profile` (`desktop` or `web`), `Isolation Mode` (`clean-room` or `legacy-port`), and `Trust Level` (`prompt`, `trusted`, or `sandbox-only`) with the user, then run `recast init --target <path-or-url> --kind <kind> --mode migration --isolation <isolation> --trust <trust> --profile <profile>`.
+- If `.recast/` does not exist, confirm `Target`, `Profile` (`generic`, `desktop`, or `web`), optional `Subprofile` (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, or `web`), `Isolation Mode` (`clean-room` or `legacy-port`), and `Trust Level` (`prompt`, `trusted`, or `sandbox-only`) with the user, then run `recast init --target <path-or-url> --kind <kind> --mode migration --isolation <isolation> --trust <trust> --profile <profile>`. Pass `--subprofile <subprofile>` only when pinning a specific `Subprofile`.
 
 Done when `recast status --json` exits `0` and reports the initialized `migration` workspace.
 
 ## 2. Check tools and run Recon
 
-Run `recast doctor --profile <profile> --json`. If required tools are missing, run `recast setup --profile <profile>` (confirming any system package manager or Ghidra path prompt with the user).
+Run `recast doctor --profile <scope> --json`, where `<scope>` is a `Subprofile` (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, `web`) or an aggregate scope (`desktop` or `all`). If required tools are missing, run `recast setup --profile <scope>`. Pass `--ghidra-dir <path>`, `--jdk-home <path>`, or `--cfr-jar <path>` for manually installed tools, and confirm `--yes-pkg-mgr` with the user before allowing `winget`, `brew`, or `npm`.
 
-Run `recast recon` to triage the `Target`, warm `Profile` bridges, map subsystems and `Crown Jewel` logic, seed the `Slice Queue`, and write `.recast/recon.md`. `Recon` raises the `after_recon` `Milestone` pause automatically. Present `.recast/recon.md` to the user and stop until the user authorizes `recast pause resume`.
+Run `recast recon` to triage PE/CLR, ELF, Mach-O, `.jar`/`.class`, `.asar`, PyInstaller, macOS `.app`, and web `Targets`. `Recon` automatically binds generic `project.profile` and `project.subprofile` to the detected `Subprofile`, keeps any explicit `--subprofile` override intact, warms `Subprofile` probes, maps subsystems and `Crown Jewel` logic, seeds the `Slice Queue`, and writes `.recast/recon.md`. On `desktop:native` `Targets` where Ghidra is neither configured nor running, `Recon` falls back to `rea` on `PATH` without `npx` auto-download if available.
+
+`Recon` raises the `after_recon` `Milestone` pause automatically. If `Recon` newly bound a `Subprofile` from `generic` or `desktop`, run `recast doctor --profile <subprofile> --json` to confirm that runtime's tools. Present `.recast/recon.md` to the user and stop until the user authorizes `recast pause resume`.
 
 Done when `Recon` is complete and `after_recon` is cleared by the user.
 

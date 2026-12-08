@@ -106,4 +106,13 @@ fn validates_all_four_host_manifests_hooks_and_skills() {
         builder.contains(".recast/vault/"),
         "builder brief must state the Vault ban path"
     );
+
+    let analyst = fs::read_to_string(root().join("skills/recast/references/analyst-brief.md")).unwrap();
+    for term in ["desktop:dotnet", "desktop:java", "desktop:electron", "desktop:pyinstaller", "tshark", "ui_tree", "rea"] {
+        assert!(analyst.contains(term), "analyst brief missing {term}");
+    }
+    assert!(recast_md.contains("--cfr-jar"), "recast skill missing --cfr-jar setup guidance");
+    for term in ["desktop:dotnet", "desktop:java", "desktop:electron", "desktop:pyinstaller", "tshark"] {
+        assert!(study_md.contains(term), "recast-study skill missing {term}");
+    }
 }

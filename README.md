@@ -1,6 +1,6 @@
 # Recast
 
-Recast drives evidence-led software replacement and targeted analysis starting from an existing `Target` rather than clean source code. One Rust binary owns workspace state, workflow transitions, `Claim` gates, `Parity Check` execution, and host hook dispatch. Python bridges in `bridges/` handle Ghidra, Frida, UI tree inspection, Playwright CDP, and mitmproxy captures.
+Recast drives evidence-led software replacement and targeted analysis starting from an existing `Target` rather than clean source code. One Rust binary owns workspace state, workflow transitions, triage, archive inspection (`.jar`/`.class`, `.asar`), `Claim` gates, `Parity Check` execution, and host hook dispatch. Python bridges in `bridges/` and external CLI tools handle Ghidra, Frida, `rea`, `ilspycmd`, `cfr`, `pycdc`, UI tree inspection, Playwright CDP, mitmproxy, and `tshark` packet inspection.
 
 ## License
 
@@ -22,20 +22,45 @@ recast --version
 
 ## Check tools and set up bridges
 
-Run `recast doctor` for your `Profile` to check required external tools, then run `recast setup` to create `~/.recast/venv` and install `recast-bridges`.
+Run `recast doctor` for your `Profile` or `Subprofile` to check required external tools, then run `recast setup` to create `~/.recast/venv`, install `recast-bridges`, and save local tool paths in `~/.recast/config.json`.
 
 ```powershell
-recast doctor --profile desktop --json
+recast doctor --profile desktop:native --json
+recast doctor --profile desktop:dotnet --json
+recast doctor --profile desktop:java --json
+recast doctor --profile desktop:electron --json
+recast doctor --profile desktop:pyinstaller --json
 recast doctor --profile web --json
 recast setup --profile all --dry-run
+recast setup --profile desktop:java --cfr-jar C:\tools\cfr-0.152.jar
 recast setup --profile all
 ```
 
-Pass `--ghidra-dir <path>` and `--jdk-home <path>` to `recast setup` if Ghidra is installed outside standard paths. Pass `--yes-pkg-mgr` only when you want `recast setup` to invoke `winget`, `brew`, or `npm`.
+Pass `--ghidra-dir <path>`, `--jdk-home <path>`, and `--cfr-jar <path>` to `recast setup` when Ghidra, JDK, or `cfr.jar` live outside standard paths. Pass `--yes-pkg-mgr` only when you want `recast setup` to invoke `winget`, `brew`, or `npm`. For `desktop:native`, `Recon` queries PyGhidra when available and falls back to `rea` on `PATH` without `npx` auto-download when Ghidra is absent.
+
+## Subprofiles and shared tools
+
+Recast `Recon` triages PE/CLR, ELF, Mach-O, `.jar`/`.class`, `.asar`, PyInstaller bundles, macOS `.app` bundles, and web URLs, auto-binding generic `project.subprofile` settings while keeping explicit `--subprofile` flags intact.
+
+| `Subprofile` | Runtime actions | Notes |
+|--------------|-----------------|-------|
+| `desktop:native` | `frida_runner`, `rea_analyze`, `rea_providers` | Plus `recast ghidra`; `rea` runs via `PATH` only |
+| `desktop:dotnet` | `ilspy_list_types`, `ilspy_decompile`, `ilspy_il` | Backed by `ilspycmd` |
+| `desktop:java` | `jar_list`, `jar_manifest`, `jar_extract`, `cfr_decompile` | Pure-Rust JAR inspection plus `cfr` or `--cfr-jar` |
+| `desktop:electron` | `asar_list`, `asar_read`, `asar_extract`, `electron_cdp` | Pure-Rust ASAR inspection plus Electron CDP |
+| `desktop:pyinstaller` | `pyinstaller_list`, `pyinstaller_extract`, `pyinstaller_inspect_pyc` | Python CArchive/PYZ bridge with `pycdc` or `dis` fallback |
+| `web` | `web_cdp`, `web_proxy_parse_har`, `web_proxy_record` | Playwright CDP and mitmproxy HAR captures |
+
+Shared actions across `Subprofiles`:
+
+- `ui_tree` (`ui_tree_snapshot`, `ui_tree_screenshot`, `ui_tree_interact`) across all five `desktop:*` `Subprofiles`.
+- `tshark` (`tshark_inspect`, `tshark_follow_stream`, `tshark_capture`) across all five `desktop:*` `Subprofiles` and `web`.
+
+Pure-text sample fixtures for local checks live under [fixtures/stage2_samples/](fixtures/stage2_samples/) with zero committed binaries.
 
 ## Install in your AI host
 
-Recast ships Stage 1 manifests, hooks, and skills for four hosts. All four load [skills/recast/SKILL.md](skills/recast/SKILL.md) and [skills/recast-study/SKILL.md](skills/recast-study/SKILL.md), and route lifecycle hooks through the `recast` binary.
+Recast ships Stage 1 and Stage 2 manifests, hooks, and skills for four hosts. All four load [skills/recast/SKILL.md](skills/recast/SKILL.md) and [skills/recast-study/SKILL.md](skills/recast-study/SKILL.md), and route lifecycle hooks through the `recast` binary.
 
 ### Claude Code
 
@@ -76,10 +101,11 @@ python pilots/juice-shop/fetch_target.py --dest C:\work\targets\juice-shop-v17.1
 
 ## Run the test suite
 
-Run the Rust CLI tests, Python bridge tests, and OpenCode shim tests from the repository root.
+Run the Rust CLI tests, Clippy lints, Python bridge tests, and OpenCode shim tests from the repository root. On Windows toolchains lacking `libgcc_eh.a`, set `$env:RUSTFLAGS = "-C link-self-contained=yes"` first.
 
 ```powershell
 cargo test --manifest-path cli/Cargo.toml
+cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
 $env:PYTHONPATH = "bridges"; python -m pytest -p no:cacheprovider bridges/tests -v
 node --test .opencode-plugin/index.test.mjs
 ```

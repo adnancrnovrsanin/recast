@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Recast Electron Sample</title>
+</head>
+<body>
+  <main>
+    <h1>Recast Electron Sample</h1>
+    <p id="status">Ready</p>
+  </main>
+  <script>
+    window.addEventListener("DOMContentLoaded", async () => {
+      if (window.sampleApi) {
+        const result = await window.sampleApi.compute(21);
+        document.getElementById("status").textContent = "Result: " + result;
+      }
+    });
+  </script>
+</body>
+</html>

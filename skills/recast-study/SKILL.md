@@ -12,7 +12,7 @@ Run a single targeted investigation of an existing `Target` inside an ordinary p
 
 Run `recast status --json`.
 
-- If `.recast/` does not exist, run `recast init --target <path-or-url> --kind <kind> --mode study --isolation clean-room --trust <prompt|trusted|sandbox-only> --profile <desktop|web>`.
+- If `.recast/` does not exist, run `recast init --target <path-or-url> --kind <kind> --mode study --isolation clean-room --trust <prompt|trusted|sandbox-only> --profile <desktop|web> [--subprofile <subprofile>]`.
 - Keep `project_mode` as `study` and never populate `RuntimeState.active_run` or invoke `recast recon` or `recast slice` commands here.
 
 ## 2. Start an isolated study record
@@ -21,7 +21,18 @@ Run `recast study start --target "<module-binary-or-endpoint>" --json` to create
 
 ## 3. Investigate and ingest Evidence
 
-Inspect the `Target` using `Profile` adapters (`recast ghidra`, `recast tool`) within the configured `Trust Level`. Store raw captures in `.recast/vault/` with `recast evidence add --kind <kind> --file <path> --summary "<summary>"`, and write any detailed study notes under `.recast/studies/<study-id>.md`.
+Inspect the `Target` using `recast ghidra` (for native binaries) and `recast tool <subprofile> <action> --params '<json>' --json` within the configured `Trust Level`:
+
+- `desktop:native`: `frida_runner`, `rea_analyze`, `rea_providers` (plus `recast ghidra`).
+- `desktop:dotnet`: `ilspy_list_types`, `ilspy_decompile`, `ilspy_il`.
+- `desktop:java`: `jar_list`, `jar_manifest`, `jar_extract`, `cfr_decompile`.
+- `desktop:electron`: `asar_list`, `asar_read`, `asar_extract`, `electron_cdp`.
+- `desktop:pyinstaller`: `pyinstaller_list`, `pyinstaller_extract`, `pyinstaller_inspect_pyc`.
+- `web`: `web_cdp`, `web_proxy_parse_har`, `web_proxy_record`.
+- Shared across all five `desktop:*` `Subprofiles`: `ui_tree` (`ui_tree_snapshot`, `ui_tree_screenshot`, `ui_tree_interact`).
+- Shared across all `desktop:*` and `web` `Subprofiles`: `tshark` (`tshark_inspect`, `tshark_follow_stream`, `tshark_capture`).
+
+Store raw captures in `.recast/vault/` with `recast evidence add --kind <kind> --file <path> --summary "<summary>"`, and write any detailed study notes under `.recast/studies/<study-id>.md`.
 
 ## 4. Finish the study and verify dormancy
 

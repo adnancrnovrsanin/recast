@@ -402,3 +402,14 @@ def test_pyinstaller_edge_cases_corrupt_marshal_drive_prefix_and_onedir_extract(
     assert od_ext["summary"]["layout"] == "onedir"
     assert (od_out / "base_library.zip").is_file()
     assert (od_out / "PYZ-00.pyz_extracted" / "onedir_mod.pyc").read_bytes()[:4] == importlib.util.MAGIC_NUMBER
+
+
+@pytest.mark.skipif(shutil.which("pycdc") is None, reason="pycdc not installed")
+def test_pyinstaller_local_smoke_pycdc_decompile(tmp_path: Path):
+    exe = _build_pyinstaller_v21_fixture(tmp_path / "frozen_smoke.exe")
+    vault = tmp_path / ".recast/vault"
+    out_dir = tmp_path / "extracted_smoke"
+    handle_action("pyinstaller_extract", {"target": str(exe), "dest_dir": str(out_dir)}, vault)
+    res = handle_action("pyinstaller_inspect_pyc", {"pyc_path": str(out_dir / "app.pyc"), "decompile": True}, vault)
+    assert res["summary"]["decompiler"] == "pycdc"
+

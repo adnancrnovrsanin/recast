@@ -1,0 +1,7 @@
+{
+  "name": "recast-electron-sample",
+  "version": "0.1.0",
+  "description": "Pure-text Stage 2 Electron sample fixture for Recast",
+  "main": "main.js",
+  "private": true
+}
