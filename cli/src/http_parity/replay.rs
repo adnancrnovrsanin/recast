@@ -376,6 +376,23 @@ pub fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Resu
     resolve_references(file, secrets).map(|_| ())
 }
 
+/// Every `${secret:NAME}` that `secrets` cannot resolve, as (Exchange ID, NAME) in fixture order.
+pub fn unresolved_secrets(file: &ExchangeFile, secrets: &dyn SecretSource) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for ex in &file.exchanges {
+        for text in request_strings(ex) {
+            for m in placeholder().captures_iter(text) {
+                let Some(name) = m[1].strip_prefix("secret:") else { continue };
+                let pair = (ex.id.clone(), name.to_string());
+                if secrets.get(name).is_none() && !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);

@@ -1,4 +1,4 @@
-//! `recast http` subcommands: `replay`, `import-har`.
+//! `recast http` subcommands: `replay`, `import-har`, `probe`, `check-add`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -10,15 +10,21 @@ use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::http_parity::import::{import_har_file, import_human, import_summary};
 use crate::http_parity::model::{load_exchange_file, ExchangeFile, Matcher};
-use crate::http_parity::replay::{check_references, format_transcript, replay, transcript_lines, ExchangeResult, ReplayOptions};
+use crate::http_parity::probe::{volatile_across, VolatileField};
+use crate::http_parity::replay::{
+    check_references, format_transcript, replay, transcript_lines, unresolved_secrets, ExchangeResult, ReplayOptions,
+};
 use crate::http_parity::secrets::WorkspaceSecrets;
 use crate::schema::project::TrustLevel;
-use crate::schema::stack::StackSide;
+use crate::schema::slice::{CheckKind, CheckSpec};
+use crate::schema::stack::{ResetStrategy, StackSide};
+use crate::schema::validate_safe_id;
 use crate::stacks::health::UreqHealthProbe;
 use crate::stacks::process::OsProcessLauncher;
 use crate::stacks::{stack_reset, unhealthy_log_path, StackEnv};
 use crate::state_store::StateStore;
 use crate::trust_guard::{self, confirmation_from_process, TrustAction};
+use crate::workflow_engine;
 
 use super::stacks::{side_of, SideArg};
 use super::CommandOutput;
@@ -29,6 +35,65 @@ pub enum HttpCommands {
     Replay(ReplayArgs),
     /// Import a recorded HAR into redacted, correlated Exchanges and an import report
     ImportHar(ImportHarArgs),
+    /// Replay twice against a reset Target Stack and list the response locations that differed
+    Probe(ProbeArgs),
+    /// Add a Parity Check that replays Exchanges against the Candidate and the Target baseline
+    CheckAdd(HttpCheckAddArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Exchange fixture file
+    #[arg(long, value_name = "FILE")]
+    pub exchanges: PathBuf,
+
+    /// Stack to probe (only `target`)
+    #[arg(long, value_enum)]
+    pub side: SideArg,
+
+    /// Number of runs; every run is compared with the first (at least 2)
+    #[arg(long, default_value_t = 2)]
+    pub runs: u32,
+
+    /// Confirm dynamic Target execution under the `prompt` Trust Level
+    #[arg(long)]
+    pub confirm_target_exec: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum HttpCheckKind {
+    Parity,
+    Regression,
+}
+
+#[derive(Debug, Args)]
+pub struct HttpCheckAddArgs {
+    /// Slice ID
+    pub slice: String,
+
+    /// Exchange fixture file (copied into the check directory)
+    #[arg(long, value_name = "FILE")]
+    pub exchanges: PathBuf,
+
+    /// Check ID (defaults to the first unused `chk-http-N`)
+    #[arg(long)]
+    pub id: Option<String>,
+
+    #[arg(long, value_enum, default_value = "parity")]
+    pub kind: HttpCheckKind,
+
+    /// Refuse weak Exchanges
+    #[arg(long)]
+    pub strict: bool,
+
+    /// Do not record `baseline.golden` from the Target
+    #[arg(long)]
+    pub no_golden: bool,
+
+    /// Confirm dynamic Target execution under the `prompt` Trust Level
+    #[arg(long)]
+    pub confirm_target_exec: bool,
 }
 
 #[derive(Debug, Args)]
@@ -93,7 +158,161 @@ pub(crate) fn cmd_http(store: &StateStore, command: HttpCommands) -> Result<Comm
     match command {
         HttpCommands::Replay(args) => cmd_replay(store, args),
         HttpCommands::ImportHar(args) => cmd_import_har(args),
+        HttpCommands::Probe(args) => cmd_probe(store, args),
+        HttpCommands::CheckAdd(args) => cmd_check_add(store, args),
     }
+}
+
+fn with_env<T>(store: &StateStore, confirm: bool, f: impl FnOnce(&StackEnv) -> Result<T>) -> Result<T> {
+    let project = store.load_project()?;
+    let env = StackEnv {
+        store,
+        project: &project,
+        runner: &OsCommandRunner,
+        launcher: &OsProcessLauncher,
+        health: &UreqHealthProbe,
+        confirmation: confirmation_from_process(confirm),
+    };
+    f(&env)
+}
+
+/// Resets the Target Stack, then replays every Exchange against it. A transport failure is exit 2.
+fn replay_on_target(env: &StackEnv, file: &ExchangeFile) -> Result<Vec<ExchangeResult>> {
+    let config = crate::stacks::resolve(env, StackSide::Target, "http replay", true)?;
+    stack_reset(env, StackSide::Target)?;
+    let opts = ReplayOptions { origins: config.origins.clone(), read_only: false, request_timeout_secs: 30 };
+    let results = replay(file, &opts, &WorkspaceSecrets::new(env.store.root()))?;
+    match results.iter().find_map(|r| r.transport_error.clone()) {
+        Some(message) => Err(RecastError::HttpTransport { message }),
+        None => Ok(results),
+    }
+}
+
+fn cmd_probe(store: &StateStore, args: ProbeArgs) -> Result<CommandOutput> {
+    if args.runs < 2 {
+        return Err(RecastError::SchemaInvalid { message: "--runs must be at least 2".to_string() });
+    }
+    if side_of(args.side) != StackSide::Target {
+        return Err(RecastError::SchemaInvalid { message: "http probe runs against the Target Stack: pass --side target".to_string() });
+    }
+    let file = load_exchange_file(&args.exchanges)?;
+    check_references(&file, &WorkspaceSecrets::new(store.root()))?;
+    let runs = with_env(store, args.confirm_target_exec, |env| {
+        (0..args.runs).map(|_| replay_on_target(env, &file)).collect::<Result<Vec<_>>>()
+    })?;
+    let slices: Vec<&[ExchangeResult]> = runs.iter().map(Vec::as_slice).collect();
+    let volatile = volatile_across(&slices);
+    let human = if volatile.is_empty() {
+        format!("No differences across {} runs.", args.runs)
+    } else {
+        volatile.iter().map(|f: &VolatileField| format!("{}: {}", f.exchange, f.location)).collect::<Vec<_>>().join("\n")
+    };
+    Ok(CommandOutput::ok(json!({"ok": true, "runs": args.runs, "volatile": volatile}), human))
+}
+
+/// Seconds a check may run: two reset-and-wait cycles, 2 s per Exchange, and a minute of slack.
+fn check_timeout_secs(env: &StackEnv, exchange_count: usize) -> Result<u64> {
+    let config = env.project.stacks.get(StackSide::Target).ok_or_else(|| RecastError::GateBlocked {
+        message: "no target Stack configured; run recast stack set target".to_string(),
+    })?;
+    let reset_budget = match config.reset {
+        ResetStrategy::Restore => 30,
+        ResetStrategy::Recreate => config.wait_timeout_secs,
+    };
+    Ok(2 * (reset_budget + config.wait_timeout_secs) + 2 * exchange_count as u64 + 60)
+}
+
+fn cmd_check_add(store: &StateStore, args: HttpCheckAddArgs) -> Result<CommandOutput> {
+    validate_safe_id(&args.slice)?;
+    if let Some(id) = &args.id {
+        validate_safe_id(id)?;
+    }
+    let file = load_exchange_file(&args.exchanges)?;
+    let secrets = WorkspaceSecrets::new(store.root());
+    let missing = unresolved_secrets(&file, &secrets);
+    if !missing.is_empty() {
+        let list: Vec<String> = missing.iter().map(|(ex, name)| format!("`{name}` (Exchange `{ex}`)")).collect();
+        return Err(RecastError::GateBlocked {
+            message: format!(
+                "no secret available for {}; set RECAST_SECRET_<NAME> or add it to .recast/secrets.local.env",
+                list.join(", ")
+            ),
+        });
+    }
+    let weak: Vec<&str> = file.exchanges.iter().filter(|ex| ex.weak).map(|ex| ex.id.as_str()).collect();
+    if args.strict && !weak.is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: format!("--strict refuses weak Exchanges: {}; add text_contains assertions first", weak.join(", ")),
+        });
+    }
+    check_references(&file, &secrets)?;
+
+    let existing = store.load_slice(&args.slice)?;
+    let id = args.id.clone().unwrap_or_else(|| {
+        (1..).map(|n| format!("chk-http-{n}")).find(|c| !existing.checks.iter().any(|e| &e.id == c)).unwrap_or_default()
+    });
+    validate_safe_id(&id)?;
+    if existing.checks_locked && existing.checks.iter().any(|c| c.id == id) {
+        return Err(RecastError::GateBlocked {
+            message: format!("cannot overwrite locked check '{id}' on slice '{}'", args.slice),
+        });
+    }
+
+    let dir = store.slice_dir(&args.slice)?.join("checks").join(&id);
+    let relative_dir = format!(".recast/slices/{}/checks/{id}", args.slice);
+    let copied = format!("{relative_dir}/exchanges.json");
+    let report = format!(".recast/slices/{}/runs/{id}-http-diff.json", args.slice);
+    let strings = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let command = strings(&[
+        "recast", "http", "replay", "--exchanges", &copied, "--side", "candidate", "--reset", "--report", &report,
+    ]);
+    let baseline_command =
+        strings(&["recast", "http", "replay", "--exchanges", &copied, "--side", "target", "--reset", "--emit-transcript"]);
+
+    // Trust-gated: resets and replays against the managed Target Stack before anything is stored.
+    let (timeout_secs, golden) = with_env(store, args.confirm_target_exec, |env| {
+        let timeout = check_timeout_secs(env, file.exchanges.len())?;
+        let golden = if args.no_golden {
+            None
+        } else {
+            let results = replay_on_target(env, &file)?;
+            Some(format_transcript(&transcript_lines(&file, &results)))
+        };
+        Ok((timeout, golden))
+    })?;
+
+    let spec = CheckSpec {
+        id: id.clone(),
+        kind: match args.kind {
+            HttpCheckKind::Parity => CheckKind::Parity,
+            HttpCheckKind::Regression => CheckKind::Regression,
+        },
+        command,
+        baseline_command: Some(baseline_command),
+        fixtures_dir: relative_dir,
+        timeout_secs,
+        ui: None,
+    };
+    // The lock and duplicate-id checks run first; the files are written only once the check is accepted.
+    store.mutate_atomically(|snap| {
+        workflow_engine::add_slice_check(&mut snap.slices, &args.slice, spec.clone())?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(&args.exchanges, dir.join("exchanges.json"))?;
+        if let Some(seed) = args.exchanges.parent().map(|p| p.join("seed.json")).filter(|p| p.is_file()) {
+            std::fs::copy(seed, dir.join("seed.json"))?;
+        }
+        if let Some(text) = &golden {
+            std::fs::write(dir.join("baseline.golden"), text)?;
+        }
+        Ok(())
+    })?;
+
+    let mut lines = vec![format!("Recorded HTTP check '{id}' on slice '{}' ({} Exchanges).", args.slice, file.exchanges.len())];
+    lines.extend(weak.iter().map(|w| format!("warning: Exchange {w} is weak (add text_contains assertions)")));
+    Ok(CommandOutput::ok(
+        json!({"ok": true, "slice": args.slice, "check": spec, "golden": golden.is_some(), "weak_exchanges": weak}),
+        lines.join("\n"),
+    ))
 }
 
 fn cmd_import_har(args: ImportHarArgs) -> Result<CommandOutput> {
