@@ -138,11 +138,11 @@ pub fn type_family_with_enums(sql_type: &str, enum_names: &[String]) -> TypeFami
         "date" => TypeFamily::Date,
         "uuid" | "uniqueidentifier" => TypeFamily::Uuid,
         "json" | "jsonb" => TypeFamily::Json,
-        "bytea" | "blob" | "binary" | "varbinary" => TypeFamily::Bytes,
+        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" => TypeFamily::Bytes,
         "text" | "citext" | "string" | "nvarchar" | "clob" | "varchar" => TypeFamily::Text,
         w if w.starts_with("int")
             || w.starts_with("serial")
-            || matches!(w, "bigint" | "smallint" | "tinyint" | "bigserial" | "smallserial") =>
+            || matches!(w, "bigint" | "smallint" | "tinyint" | "mediumint" | "bigserial" | "smallserial") =>
         {
             TypeFamily::Integer
         }

@@ -33,6 +33,10 @@ fn type_families_and_default_kinds() {
     assert_eq!(type_family("bit(1)"), TypeFamily::Boolean);
     assert_eq!(type_family("enum('a','b')"), TypeFamily::Enum);
     assert_eq!(type_family("geometry"), TypeFamily::Text);
+    assert_eq!(type_family("mediumint(8) unsigned"), TypeFamily::Integer);
+    for blob in ["tinyblob", "mediumblob", "longblob"] {
+        assert_eq!(type_family(blob), TypeFamily::Bytes, "{blob}");
+    }
     assert_eq!(default_kind("nextval('orders_id_seq'::regclass)"), DefaultKind::Sequence);
     assert_eq!(default_kind("now()"), DefaultKind::Now);
     assert_eq!(default_kind("CURRENT_TIMESTAMP"), DefaultKind::Now);
@@ -124,6 +128,90 @@ fn migrations_apply_in_numeric_version_order() {
     let m = parse_sql_migrations(tmp.path()).unwrap();
     let names: Vec<&str> = m.entities[0].fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["id", "b", "c"]);
+}
+
+fn assert_schema_invalid<T: std::fmt::Debug>(r: recast::error::Result<T>, what: &str) {
+    let e = r.unwrap_err();
+    assert!(matches!(e, recast::error::RecastError::SchemaInvalid { .. }), "{what}: {e}");
+}
+
+#[test]
+fn malformed_input_is_schema_invalid_not_a_panic() {
+    assert_schema_invalid(parse_sql_ddl("CREATE TABLE t (a int); ALTER TABLE t ADD INDEX i (a"), "unclosed ADD INDEX");
+    assert_schema_invalid(parse_sql_ddl("CREATE TABLE t (a int, INDEX i (a);"), "unclosed INDEX item");
+    let model = "model A {\n id Int @id\n b B @relation(fields: ] [, references: [id])\n}\nmodel B {\n id Int @id\n}\n";
+    assert_schema_invalid(parse_prisma(model), "reversed relation brackets");
+    assert_schema_invalid(parse_prisma("model A {\n id Int @id\n @@unique(]x[)\n}\n"), "reversed @@unique brackets");
+    assert_schema_invalid(parse_prisma("model A {\n id Int @id\n @@index\n}\n"), "@@index without arguments");
+}
+
+fn migrations(files: &[(&str, &str)]) -> recast::error::Result<recast::datastore::model::SchemaModel> {
+    let tmp = TempDir::new().unwrap();
+    for (name, text) in files {
+        fs::write(tmp.path().join(name), text).unwrap();
+    }
+    parse_sql_migrations(tmp.path())
+}
+
+#[test]
+fn migrations_apply_drops_renames_and_retypes() {
+    let m = migrations(&[
+        ("V1__init.sql", "CREATE TABLE users (id int PRIMARY KEY, name text, legacy text, age int); CREATE TABLE posts (id int PRIMARY KEY, user_id int REFERENCES users(id), CONSTRAINT posts_title_uq UNIQUE (id)); CREATE TABLE tmp (id int); CREATE INDEX idx_age ON users (age);"),
+        (
+            "V3__change.sql",
+            "ALTER TABLE users DROP COLUMN legacy, ALTER COLUMN age TYPE bigint, ALTER COLUMN name SET NOT NULL, ALTER COLUMN name SET DEFAULT 'x', RENAME COLUMN age TO years;\n\
+             ALTER TABLE posts DROP CONSTRAINT posts_title_uq;\n\
+             ALTER TABLE users RENAME TO members;\n\
+             DROP TABLE tmp;",
+        ),
+        ("V2__more.sql", "ALTER TABLE users ADD COLUMN extra text;"),
+    ])
+    .unwrap();
+    assert_eq!(m.entities.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["members", "posts"]);
+    let members = &m.entities[0];
+    let names: Vec<&str> = members.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["id", "name", "years", "extra"]);
+    let name = members.fields.iter().find(|f| f.name == "name").unwrap();
+    assert!(!name.nullable);
+    assert_eq!(name.default, Some(DefaultKind::Literal));
+    assert_eq!(members.fields.iter().find(|f| f.name == "years").unwrap().type_family, TypeFamily::Integer);
+    assert_eq!(members.indexes[0].fields, vec!["years".to_string()]);
+    let posts = &m.entities[1];
+    assert_eq!(posts.references[0].to_entity, "members");
+    assert!(posts.unique.is_empty());
+}
+
+#[test]
+fn migrations_reject_schema_changes_they_cannot_apply() {
+    let base = ("V1__init.sql", "CREATE TABLE a (id int);");
+    for (sql, what) in [
+        ("ALTER TABLE a FROBNICATE id;", "unknown ALTER clause"),
+        ("DROP SCHEMA s;", "DROP SCHEMA"),
+        ("ALTER TABLE a DROP COLUMN missing;", "unknown column"),
+        ("ALTER TABLE a DROP CONSTRAINT nope;", "unknown constraint"),
+        ("DROP TABLE nope;", "unknown table"),
+    ] {
+        let e = migrations(&[base, ("V2__x.sql", sql)]).unwrap_err();
+        assert!(matches!(e, recast::error::RecastError::SchemaInvalid { .. }), "{what}: {e}");
+        assert!(e.to_string().contains("V2__x.sql"), "{what}: {e}");
+    }
+    // Objects that never touch the model are not schema changes.
+    assert!(migrations(&[base, ("V2__x.sql", "DROP SEQUENCE s; DROP TABLE IF EXISTS gone;")]).is_ok());
+}
+
+#[test]
+fn repeatable_migrations_apply_after_versions_and_unprefixed_files_are_ignored() {
+    let m = migrations(&[
+        ("R__view.sql", "ALTER TABLE a ADD COLUMN r int; CREATE VIEW v AS SELECT id FROM a;"),
+        ("V2__x.sql", "ALTER TABLE a ADD COLUMN b int;"),
+        ("V1__init.sql", "CREATE TABLE a (id int);"),
+        ("notes.sql", "CREATE TABLE ignored (id int);"),
+    ])
+    .unwrap();
+    assert_eq!(m.entities.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a", "v"]);
+    // The repeatable file's ALTER only works because it ran after V1 and V2.
+    let columns: Vec<&str> = m.entities[0].fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(columns, ["id", "b", "r"]);
 }
 
 #[test]

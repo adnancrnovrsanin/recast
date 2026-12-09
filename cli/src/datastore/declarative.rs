@@ -92,11 +92,22 @@ fn has_attr(attrs: &str, name: &str) -> bool {
 }
 
 /// Names in `key: [a, b]` of an attribute argument string.
-fn named_list(args: &str, key: &str) -> Vec<String> {
-    let Some(pos) = args.find(&format!("{key}:")) else { return vec![] };
-    let rest = &args[pos + key.len() + 1..];
-    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else { return vec![] };
-    list_items(&rest[open + 1..close])
+fn named_list(args: &str, key: &str) -> Result<Vec<String>> {
+    let Some(pos) = args.find(&format!("{key}:")) else { return Ok(vec![]) };
+    bracket_list(&args[pos + key.len() + 1..])
+}
+
+/// The items of the first `[...]` list in `text`; `SchemaInvalid` when it is missing or unclosed.
+fn bracket_list(text: &str) -> Result<Vec<String>> {
+    let open = text.find('[').ok_or_else(|| invalid(format!("expected a [list] in '{text}'")))?;
+    let close = text[open + 1..]
+        .find(']')
+        .ok_or_else(|| invalid(format!("unclosed [list] in '{text}'")))?;
+    let inner = &text[open + 1..open + 1 + close];
+    if text[..open].contains(']') || inner.contains('[') {
+        return Err(invalid(format!("malformed [list] in '{text}'")));
+    }
+    Ok(list_items(inner))
 }
 
 fn list_items(inner: &str) -> Vec<String> {
@@ -162,7 +173,7 @@ pub fn parse_prisma(text: &str) -> Result<SchemaModel> {
         let mut entity = Entity::new(name, if kind == "view" { "view" } else { "table" });
         for line in lines {
             if line.starts_with("@@") {
-                prisma_block_attribute(&mut entity, line);
+                prisma_block_attribute(&mut entity, line)?;
                 continue;
             }
             prisma_field(&mut entity, line, &models, &enums)?;
@@ -175,25 +186,25 @@ pub fn parse_prisma(text: &str) -> Result<SchemaModel> {
     Ok(SchemaModel::new("declarative", entities))
 }
 
-fn prisma_block_attribute(entity: &mut Entity, line: &str) {
+fn prisma_block_attribute(entity: &mut Entity, line: &str) -> Result<()> {
     let columns = |name: &str| {
-        let args = attr_args(line, name).unwrap_or_default();
-        let (Some(open), Some(close)) = (args.find('['), args.find(']')) else { return vec![] };
-        list_items(&args[open + 1..close])
+        let args = attr_args(line, name).ok_or_else(|| invalid(format!("malformed Prisma attribute '{line}'")))?;
+        bracket_list(&args)
     };
     if line.starts_with("@@id") {
-        entity.primary_key = columns("@id");
+        entity.primary_key = columns("@id")?;
         let key = entity.primary_key.clone();
         mark_not_null(entity, &key);
     } else if line.starts_with("@@unique") {
-        entity.unique.push(columns("@unique"));
+        entity.unique.push(columns("@unique")?);
     } else if line.starts_with("@@index") {
-        let fields = columns("@index");
+        let fields = columns("@index")?;
         let name = attr_args(line, "@index")
             .and_then(|a| re!(r#"name:\s*"([^"]+)""#).captures(&a).map(|c| c[1].to_string()))
             .unwrap_or_else(|| generated_index_name(&entity.name, &fields));
         entity.indexes.push(Index { name, fields, unique: false });
     }
+    Ok(())
 }
 
 fn prisma_field(entity: &mut Entity, line: &str, models: &[&str], enums: &[(String, Vec<String>)]) -> Result<()> {
@@ -207,12 +218,12 @@ fn prisma_field(entity: &mut Entity, line: &str, models: &[&str], enums: &[(Stri
 
     if models.contains(&base) {
         if let (false, Some(args)) = (is_list, attr_args(attrs, "relation")) {
-            let fields = named_list(&args, "fields");
+            let fields = named_list(&args, "fields")?;
             if !fields.is_empty() {
                 entity.references.push(Reference {
                     fields,
                     to_entity: base.to_string(),
-                    to_fields: named_list(&args, "references"),
+                    to_fields: named_list(&args, "references")?,
                 });
             }
         }
@@ -558,8 +569,24 @@ fn quoted_values(text: &str) -> Vec<String> {
     re!(r"'((?:[^']|'')*)'").captures_iter(text).map(|c| c[1].replace("''", "'")).collect()
 }
 
+/// The family of a SQL type and, for enums, its values (inline `enum(...)` or a `CREATE TYPE`).
+fn family_and_values(type_text: &str, enums: &[(String, Vec<String>)]) -> (TypeFamily, Vec<String>) {
+    let enum_names: Vec<String> = enums.iter().map(|(n, _)| n.clone()).collect();
+    let type_family = type_family_with_enums(type_text, &enum_names);
+    let values = if type_family != TypeFamily::Enum {
+        vec![]
+    } else if let Some((_, values)) = enums.iter().find(|(n, _)| n.eq_ignore_ascii_case(type_text.trim_matches('"'))) {
+        values.clone()
+    } else {
+        quoted_values(type_text)
+    };
+    (type_family, values)
+}
+
 fn parse_column(def: &str, enums: &[(String, Vec<String>)]) -> Result<Column> {
-    let toks = tokens(def);
+    // MySQL column position suffix (`FIRST`, `AFTER x`) is not part of the definition.
+    let def = re!(concat!(r"(?is)\s+(?:first|after\s+", ident!(), r")\s*$")).replace(def, "");
+    let toks = tokens(&def);
     let Some(name_token) = toks.first() else { return Err(invalid("empty column definition")) };
     let rest = &toks[1..];
     let type_end = rest.iter().position(|t| COLUMN_KEYWORDS.contains(&word(t).as_str())).unwrap_or(rest.len());
@@ -615,15 +642,7 @@ fn parse_column(def: &str, enums: &[(String, Vec<String>)]) -> Result<Column> {
         sequence = true;
         nullable = false;
     }
-    let enum_names: Vec<String> = enums.iter().map(|(n, _)| n.clone()).collect();
-    let type_family = type_family_with_enums(&type_text, &enum_names);
-    let enum_values = if type_family != TypeFamily::Enum {
-        vec![]
-    } else if let Some((_, values)) = enums.iter().find(|(n, _)| n.eq_ignore_ascii_case(type_text.trim_matches('"'))) {
-        values.clone()
-    } else {
-        quoted_values(&type_text)
-    };
+    let (type_family, enum_values) = family_and_values(&type_text, enums);
     let default = if sequence { Some(DefaultKind::Sequence) } else { default_expr.as_deref().map(default_kind) };
     Ok(Column {
         field: Field {
@@ -639,10 +658,40 @@ fn parse_column(def: &str, enums: &[(String, Vec<String>)]) -> Result<Column> {
     })
 }
 
+/// A table constraint that was named (explicitly, or by the engine's default naming) so a later
+/// `DROP CONSTRAINT` can remove it.
+enum Named {
+    PrimaryKey,
+    Reference(Reference),
+    Unique(Vec<String>),
+    Other,
+}
+
 #[derive(Default)]
 struct SqlSchema {
     entities: Vec<Entity>,
     enums: Vec<(String, Vec<String>)>,
+    /// `(table, constraint name, constraint)`.
+    named: Vec<(String, String, Named)>,
+}
+
+fn unsupported(stmt: &str) -> RecastError {
+    invalid(format!("unsupported schema change '{}'", preview(stmt)))
+}
+
+fn swap_column(columns: &mut [String], from: &str, to: &str) {
+    for c in columns.iter_mut().filter(|c| *c == from) {
+        *c = to.to_string();
+    }
+}
+
+fn rename_in_reference(r: &mut Reference, owns_fields: bool, table: &str, from: &str, to: &str) {
+    if owns_fields {
+        swap_column(&mut r.fields, from, to);
+    }
+    if r.to_entity == table {
+        swap_column(&mut r.to_fields, from, to);
+    }
 }
 
 impl SqlSchema {
@@ -651,7 +700,34 @@ impl SqlSchema {
             return self.create_table(stmt);
         }
         if let Some(c) = re!(concat!(r"(?is)^alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(", qualified!(), r")\s+(.*)$")).captures(stmt) {
-            return self.alter_table(&last_segment(&c[1]), &c[2]);
+            return self.alter_table(&last_segment(&c[1]), &c[2], stmt);
+        }
+        if let Some(c) = re!(r"(?is)^drop\s+(table|view|materialized\s+view|index|type)\s+(?:concurrently\s+)?(if\s+exists\s+)?(.*)$").captures(stmt) {
+            return self.drop_objects(&c[1].to_ascii_lowercase(), c.get(2).is_some(), &c[3], stmt);
+        }
+        if re!(r"(?is)^drop\s+(?:sequence|trigger|function|procedure|extension|policy|rule|domain|role|user|aggregate|operator|cast|collation)\b").is_match(stmt) {
+            return Ok(());
+        }
+        if re!(r"(?is)^drop\b").is_match(stmt) {
+            return Err(unsupported(stmt));
+        }
+        if let Some(c) = re!(r"(?is)^rename\s+table\s+(.*)$").captures(stmt) {
+            for pair in split_top(&c[1], ',') {
+                let m = re!(concat!(r"(?is)^\s*(", qualified!(), r")\s+to\s+(", qualified!(), r")\s*$"))
+                    .captures(&pair)
+                    .ok_or_else(|| unsupported(stmt))?;
+                self.rename_table(&last_segment(&m[1]), &last_segment(&m[2]))?;
+            }
+            return Ok(());
+        }
+        if let Some(c) = re!(concat!(r"(?is)^alter\s+index\s+(?:if\s+exists\s+)?(", qualified!(), r")\s+rename\s+to\s+(", ident!(), r")\s*$")).captures(stmt) {
+            let (from, to) = (last_segment(&c[1]), unquote(&c[2]));
+            let index = self.entities.iter_mut().flat_map(|e| e.indexes.iter_mut()).find(|i| i.name == from);
+            index.ok_or_else(|| invalid(format!("ALTER INDEX references unknown index '{from}'")))?.name = to;
+            return Ok(());
+        }
+        if re!(r"(?is)^rename\b").is_match(stmt) {
+            return Err(unsupported(stmt));
         }
         if let Some(c) = re!(concat!(
             r"(?is)^create\s+(unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(",
@@ -687,14 +763,22 @@ impl SqlSchema {
         }
     }
 
+    fn position(&self, table: &str, stmt: &str) -> Result<usize> {
+        self.entities
+            .iter()
+            .position(|e| e.name == table)
+            .ok_or_else(|| invalid(format!("'{}' references unknown table '{table}'", preview(stmt))))
+    }
+
     fn create_table(&mut self, stmt: &str) -> Result<()> {
         let head = re!(concat!(r"(?is)^create\s+.*?table\s+(?:if\s+not\s+exists\s+)?(", qualified!(), r")\s*\("))
             .captures(stmt)
             .ok_or_else(|| invalid(format!("cannot parse CREATE TABLE statement '{}'", preview(stmt))))?;
-        let open = head.get(0).expect("whole match").end() - 1;
+        let open = head.get(0).map_or(0, |m| m.end()).saturating_sub(1);
         let close = matching_paren(stmt, open)
             .ok_or_else(|| invalid(format!("unbalanced parentheses in CREATE TABLE '{}'", &head[1])))?;
         let mut entity = Entity::new(last_segment(&head[1]), "table");
+        self.named.retain(|(t, ..)| *t != entity.name);
         for item in split_top(&stmt[open + 1..close], ',') {
             let item = item.trim();
             if !item.is_empty() {
@@ -705,26 +789,306 @@ impl SqlSchema {
         Ok(())
     }
 
-    fn alter_table(&mut self, table: &str, clauses: &str) -> Result<()> {
-        let mut entity = self
-            .entities
-            .iter()
-            .find(|e| e.name == table)
-            .cloned()
-            .ok_or_else(|| invalid(format!("ALTER TABLE references unknown table '{table}'")))?;
+    fn alter_table(&mut self, table: &str, clauses: &str, stmt: &str) -> Result<()> {
+        let mut table = table.to_string();
+        self.position(&table, stmt)?;
         for clause in split_top(clauses, ',') {
-            if let Some(c) = re!(r"(?is)^\s*add\s+(column\s+)?(?:if\s+not\s+exists\s+)?(.*)$").captures(&clause) {
-                self.table_item(&mut entity, c[2].trim(), c.get(1).is_some())?;
+            let clause = clause.trim();
+            if !clause.is_empty() {
+                self.alter_clause(&mut table, clause, stmt)?;
             }
         }
-        self.upsert(entity);
         Ok(())
     }
 
-    /// One CREATE TABLE body item or ALTER TABLE ADD clause: a column or a table constraint.
-    fn table_item(&self, entity: &mut Entity, item: &str, force_column: bool) -> Result<()> {
+    fn alter_clause(&mut self, table: &mut String, clause: &str, stmt: &str) -> Result<()> {
+        let idx = self.position(table, stmt)?;
+        if let Some(c) = re!(r"(?is)^add\s+(column\s+)?(?:if\s+not\s+exists\s+)?(.*)$").captures(clause) {
+            let mut entity = self.entities[idx].clone();
+            self.table_item(&mut entity, c[2].trim(), c.get(1).is_some())?;
+            self.entities[idx] = entity;
+            return Ok(());
+        }
+        if let Some(c) = re!(concat!(r"(?is)^rename\s+(?:to|as)\s+(", qualified!(), r")$")).captures(clause) {
+            let to = last_segment(&c[1]);
+            self.rename_table(table, &to)?;
+            *table = to;
+            return Ok(());
+        }
+        if let Some(c) = re!(concat!(r"(?is)^rename\s+(?:column\s+)?(", ident!(), r")\s+to\s+(", ident!(), r")$")).captures(clause) {
+            return self.rename_column(table, &unquote(&c[1]), &unquote(&c[2]), stmt);
+        }
+        if let Some(c) = re!(concat!(r"(?is)^drop\s+(?:constraint|foreign\s+key|check)\s+(?:if\s+exists\s+)?(", ident!(), r")(?:\s+(?:cascade|restrict))?$")).captures(clause) {
+            return self.drop_constraint(table, &unquote(&c[1]), stmt);
+        }
+        if re!(r"(?is)^drop\s+primary\s+key$").is_match(clause) {
+            self.entities[idx].primary_key.clear();
+            self.named.retain(|(t, _, n)| t != table || !matches!(n, Named::PrimaryKey));
+            return Ok(());
+        }
+        if let Some(c) = re!(concat!(r"(?is)^drop\s+(?:index|key)\s+(", ident!(), r")$")).captures(clause) {
+            let name = unquote(&c[1]);
+            let indexes = &mut self.entities[idx].indexes;
+            let before = indexes.len();
+            indexes.retain(|i| i.name != name);
+            return if indexes.len() < before { Ok(()) } else { Err(invalid(format!("'{}' drops unknown index '{name}'", preview(stmt)))) };
+        }
+        if let Some(c) = re!(concat!(r"(?is)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?(", ident!(), r")(?:\s+(?:cascade|restrict))?$")).captures(clause) {
+            return self.drop_column(table, &unquote(&c[1]), clause.to_ascii_lowercase().contains("if exists"), stmt);
+        }
+        if let Some(c) = re!(concat!(r"(?is)^alter\s+(?:column\s+)?(", ident!(), r")\s+(.*)$")).captures(clause) {
+            return self.alter_column(idx, &unquote(&c[1]), c[2].trim(), stmt);
+        }
+        if let Some(c) = re!(r"(?is)^modify\s+(?:column\s+)?(?:if\s+exists\s+)?(.*)$").captures(clause) {
+            let column = parse_column(c[1].trim(), &self.enums)?;
+            return self.replace_column(idx, column, stmt);
+        }
+        if let Some(c) = re!(concat!(r"(?is)^change\s+(?:column\s+)?(?:if\s+exists\s+)?(", ident!(), r")\s+(.*)$")).captures(clause) {
+            let column = parse_column(c[2].trim(), &self.enums)?;
+            let old = unquote(&c[1]);
+            if old != column.field.name {
+                self.rename_column(table, &old, &column.field.name, stmt)?;
+            }
+            return self.replace_column(idx, column, stmt);
+        }
+        if re!(concat!(
+            r"(?is)^(?:owner\s+to|enable|disable|force|no\s+force|validate\s+constraint|cluster\s+on|set\s+(?:tablespace|schema|logged|unlogged|access\s+method|without|with)",
+            r"|engine\b|comment\b|auto_increment\b|convert\s+to|(?:default\s+)?(?:character\s+set|charset|collate)\b|row_format|algorithm|lock\b|replica\s+identity|inherit|no\s+inherit)"
+        ))
+        .is_match(clause)
+        {
+            return Ok(());
+        }
+        Err(unsupported(stmt))
+    }
+
+    fn alter_column(&mut self, idx: usize, column: &str, action: &str, stmt: &str) -> Result<()> {
+        let enums = self.enums.clone();
+        let entity = &mut self.entities[idx];
+        let field = entity
+            .fields
+            .iter_mut()
+            .find(|f| f.name == column)
+            .ok_or_else(|| invalid(format!("'{}' references unknown column '{column}'", preview(stmt))))?;
+        if let Some(c) = re!(r"(?is)^(?:set\s+data\s+)?type\s+(.*)$").captures(action) {
+            let toks = tokens(&c[1]);
+            let end = toks
+                .iter()
+                .position(|t| COLUMN_KEYWORDS.contains(&word(t).as_str()) || matches!(word(t).as_str(), "USING" | "COLLATE"))
+                .unwrap_or(toks.len());
+            let (type_family, enum_values) = family_and_values(&toks[..end].join(" "), &enums);
+            field.type_family = type_family;
+            field.enum_values = enum_values;
+        } else if re!(r"(?is)^set\s+not\s+null$").is_match(action) {
+            field.nullable = false;
+        } else if re!(r"(?is)^drop\s+not\s+null$").is_match(action) {
+            field.nullable = true;
+        } else if let Some(c) = re!(r"(?is)^set\s+default\s+(.*)$").captures(action) {
+            field.default = (!c[1].trim().eq_ignore_ascii_case("null")).then(|| default_kind(&c[1]));
+        } else if re!(r"(?is)^(?:drop\s+default|drop\s+identity.*)$").is_match(action) {
+            field.default = None;
+        } else if re!(r"(?is)^add\s+generated\b.*identity").is_match(action) {
+            field.default = Some(DefaultKind::Sequence);
+        } else if !re!(r"(?is)^(?:set\s+(?:statistics|storage|compression)|drop\s+expression)").is_match(action) {
+            return Err(unsupported(stmt));
+        }
+        Ok(())
+    }
+
+    /// MySQL `MODIFY`/`CHANGE`: the column is redefined in place.
+    fn replace_column(&mut self, idx: usize, column: Column, stmt: &str) -> Result<()> {
+        let name = column.field.name.clone();
+        let entity = &mut self.entities[idx];
+        let slot = entity
+            .fields
+            .iter_mut()
+            .find(|f| f.name == name)
+            .ok_or_else(|| invalid(format!("'{}' references unknown column '{name}'", preview(stmt))))?;
+        *slot = column.field;
+        if column.primary_key {
+            entity.primary_key = vec![name.clone()];
+        }
+        if column.unique && !entity.unique.contains(&vec![name.clone()]) {
+            entity.unique.push(vec![name]);
+        }
+        Ok(())
+    }
+
+    fn rename_table(&mut self, from: &str, to: &str) -> Result<()> {
+        if !self.entities.iter().any(|e| e.name == from) {
+            return Err(invalid(format!("RENAME references unknown table '{from}'")));
+        }
+        if self.entities.iter().any(|e| e.name == to) {
+            return Err(invalid(format!("RENAME target table '{to}' already exists")));
+        }
+        for e in &mut self.entities {
+            if e.name == from {
+                e.name = to.to_string();
+            }
+            for r in e.references.iter_mut().filter(|r| r.to_entity == from) {
+                r.to_entity = to.to_string();
+            }
+        }
+        for (t, _, n) in &mut self.named {
+            if t == from {
+                *t = to.to_string();
+            }
+            if let Named::Reference(r) = n {
+                if r.to_entity == from {
+                    r.to_entity = to.to_string();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_column(&mut self, table: &str, from: &str, to: &str, stmt: &str) -> Result<()> {
+        let idx = self.position(table, stmt)?;
+        let field = self.entities[idx]
+            .fields
+            .iter_mut()
+            .find(|f| f.name == from)
+            .ok_or_else(|| invalid(format!("'{}' renames unknown column '{from}'", preview(stmt))))?;
+        field.name = to.to_string();
+        for e in &mut self.entities {
+            let own = e.name == table;
+            for r in &mut e.references {
+                rename_in_reference(r, own, table, from, to);
+            }
+            if own {
+                swap_column(&mut e.primary_key, from, to);
+                e.unique.iter_mut().for_each(|u| swap_column(u, from, to));
+                e.indexes.iter_mut().for_each(|i| swap_column(&mut i.fields, from, to));
+            }
+        }
+        for (t, _, n) in &mut self.named {
+            match n {
+                Named::Reference(r) => rename_in_reference(r, t == table, table, from, to),
+                Named::Unique(u) if t == table => swap_column(u, from, to),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_column(&mut self, table: &str, column: &str, if_exists: bool, stmt: &str) -> Result<()> {
+        let idx = self.position(table, stmt)?;
+        let entity = &mut self.entities[idx];
+        let Some(at) = entity.fields.iter().position(|f| f.name == column) else {
+            return if if_exists { Ok(()) } else { Err(invalid(format!("'{}' drops unknown column '{column}'", preview(stmt)))) };
+        };
+        entity.fields.remove(at);
+        let touches = |cols: &[String]| cols.iter().any(|c| c == column);
+        if touches(&entity.primary_key) {
+            entity.primary_key.clear();
+        }
+        entity.references.retain(|r| !touches(&r.fields));
+        entity.unique.retain(|u| !touches(u));
+        entity.indexes.retain(|i| !touches(&i.fields));
+        for e in &mut self.entities {
+            e.references.retain(|r| !(r.to_entity == table && touches(&r.to_fields)));
+        }
+        self.prune_named();
+        Ok(())
+    }
+
+    fn drop_constraint(&mut self, table: &str, name: &str, stmt: &str) -> Result<()> {
+        let idx = self.position(table, stmt)?;
+        let at = self
+            .named
+            .iter()
+            .position(|(t, n, _)| t == table && n == name)
+            .ok_or_else(|| invalid(format!("'{}' drops unknown constraint '{name}'", preview(stmt))))?;
+        let (_, _, constraint) = self.named.remove(at);
+        let entity = &mut self.entities[idx];
+        match constraint {
+            Named::PrimaryKey => entity.primary_key.clear(),
+            Named::Reference(r) => entity.references.retain(|x| *x != r),
+            Named::Unique(u) => entity.unique.retain(|x| *x != u),
+            Named::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Forgets named constraints whose definition no longer exists on their table.
+    fn prune_named(&mut self) {
+        let entities = &self.entities;
+        self.named.retain(|(t, _, n)| {
+            let Some(e) = entities.iter().find(|e| e.name == *t) else { return false };
+            match n {
+                Named::Reference(r) => e.references.contains(r),
+                Named::Unique(u) => e.unique.contains(u),
+                Named::PrimaryKey => !e.primary_key.is_empty(),
+                Named::Other => true,
+            }
+        });
+    }
+
+    fn drop_objects(&mut self, kind: &str, if_exists: bool, names: &str, stmt: &str) -> Result<()> {
+        let names = re!(r"(?is)\s+(?:cascade|restrict)\s*$").replace(names, "");
+        let names = if kind == "index" { re!(concat!(r"(?is)\s+on\s+", qualified!(), r".*$")).replace(&names, "").into_owned() } else { names.into_owned() };
+        for name in split_top(&names, ',') {
+            let name = last_segment(&name);
+            match kind {
+                "type" => self.enums.retain(|(n, _)| *n != name),
+                "index" => {
+                    let owner = self.entities.iter_mut().find(|e| e.indexes.iter().any(|i| i.name == name));
+                    match owner {
+                        Some(e) => e.indexes.retain(|i| i.name != name),
+                        None if if_exists => {}
+                        None => return Err(invalid(format!("'{}' drops unknown index '{name}'", preview(stmt)))),
+                    }
+                }
+                _ => {
+                    if !self.entities.iter().any(|e| e.name == name) {
+                        if if_exists {
+                            continue;
+                        }
+                        return Err(invalid(format!("'{}' drops unknown table or view '{name}'", preview(stmt))));
+                    }
+                    self.entities.retain(|e| e.name != name);
+                    for e in &mut self.entities {
+                        e.references.retain(|r| r.to_entity != name);
+                    }
+                    self.prune_named();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One CREATE TABLE body item or ALTER TABLE ADD clause; records the constraint it adds.
+    fn table_item(&mut self, entity: &mut Entity, item: &str, force_column: bool) -> Result<()> {
+        let explicit = match re!(concat!(r"(?is)^constraint\s+(", ident!(), r")\s+")).captures(item) {
+            Some(c) if !force_column => Some(unquote(&c[1])),
+            _ => None,
+        };
+        let before = (entity.primary_key.clone(), entity.references.len(), entity.unique.len());
+        self.table_item_inner(entity, item, force_column)?;
+        let table = entity.name.clone();
+        let mut added: Vec<(String, Named)> = Vec::new();
+        if entity.primary_key != before.0 && !entity.primary_key.is_empty() {
+            added.push((format!("{table}_pkey"), Named::PrimaryKey));
+        }
+        for r in &entity.references[before.1..] {
+            added.push((format!("{table}_{}_fkey", r.fields.join("_")), Named::Reference(r.clone())));
+        }
+        for u in &entity.unique[before.2..] {
+            added.push((format!("{table}_{}_key", u.join("_")), Named::Unique(u.clone())));
+        }
+        if added.is_empty() && explicit.is_some() {
+            added.push((String::new(), Named::Other));
+        }
+        if let (Some(name), Some(first)) = (explicit, added.first_mut()) {
+            first.0 = name;
+        }
+        self.named.extend(added.into_iter().map(|(n, c)| (table.clone(), n, c)));
+        Ok(())
+    }
+
+    fn table_item_inner(&self, entity: &mut Entity, item: &str, force_column: bool) -> Result<()> {
         let item = match re!(concat!(r"(?is)^constraint\s+", ident!(), r"\s+(.*)$")).captures(item) {
-            Some(c) if !force_column => c.get(1).expect("group").as_str(),
+            Some(c) if !force_column => c.get(1).map_or(item, |m| m.as_str()),
             _ => item,
         };
         if !force_column {
@@ -757,7 +1121,7 @@ impl SqlSchema {
             }
             if re!(concat!(r"(?is)^(?:key|index)\s*(?:", ident!(), r"\s*)?\(")).is_match(item) {
                 let name = re!(concat!(r"(?is)^(?:key|index)\s+(", ident!(), r")\s*\(")).captures(item).map(|c| unquote(&c[1]));
-                let (inner, _) = first_group(item).expect("matched a parenthesis");
+                let (inner, _) = first_group(item).ok_or_else(|| invalid(format!("index without columns in '{}'", entity.name)))?;
                 let fields = column_list(&inner);
                 let name = name.unwrap_or_else(|| generated_index_name(&entity.name, &fields));
                 entity.indexes.push(Index { name, fields, unique: false });
@@ -782,7 +1146,7 @@ impl SqlSchema {
 
     fn create_index(&mut self, c: &regex::Captures<'_>, stmt: &str) -> Result<()> {
         let table = last_segment(&c[3]);
-        let open = c.get(4).expect("columns group").start() - 1;
+        let open = c.get(4).map_or(0, |m| m.start()).saturating_sub(1);
         let close = matching_paren(stmt, open).ok_or_else(|| invalid(format!("unbalanced parentheses in CREATE INDEX on '{table}'")))?;
         let fields = column_list(&stmt[open + 1..close]);
         let name = c.get(2).map_or_else(|| generated_index_name(&table, &fields), |m| unquote(m.as_str()));
@@ -794,7 +1158,7 @@ impl SqlSchema {
 }
 
 fn preview(stmt: &str) -> String {
-    stmt.chars().take(60).collect()
+    stmt.chars().take(80).collect()
 }
 
 pub fn parse_sql_ddl(text: &str) -> Result<SchemaModel> {
@@ -808,13 +1172,14 @@ pub fn parse_sql_ddl(text: &str) -> Result<SchemaModel> {
     Ok(SchemaModel::new("declarative", schema.entities))
 }
 
-/// Applies `V<version>__*.sql` files in ascending numeric version order (`V2` before `V10`), or every
-/// `*.sql` file in name order when none are versioned.
+/// Applies `V<version>__*.sql` files in ascending numeric version order (`V2` before `V10`), then
+/// `R__*.sql` files in name order; with neither, every `*.sql` file in name order.
 pub fn parse_sql_migrations(dir: &Path) -> Result<SchemaModel> {
     if !dir.is_dir() {
         return Err(RecastError::NotFound { message: format!("migrations directory '{}' does not exist", dir.display()) });
     }
     let mut versioned: Vec<(Vec<u64>, String)> = Vec::new();
+    let mut repeatable: Vec<String> = Vec::new();
     let mut plain: Vec<String> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -827,13 +1192,20 @@ pub fn parse_sql_migrations(dir: &Path) -> Result<SchemaModel> {
                 let version = c[1].split(['.', '_']).map(|p| p.parse().unwrap_or(u64::MAX)).collect();
                 versioned.push((version, name));
             }
+            None if name.starts_with("R__") => repeatable.push(name),
             None => plain.push(name),
         }
     }
     versioned.sort();
+    repeatable.sort();
     plain.sort();
-    let ordered: Vec<String> =
-        if versioned.is_empty() { plain } else { versioned.into_iter().map(|(_, n)| n).collect() };
+    // As Flyway does: versioned files in version order, then repeatable files in name order; other
+    // files are ignored once either kind exists.
+    let ordered: Vec<String> = if versioned.is_empty() && repeatable.is_empty() {
+        plain
+    } else {
+        versioned.into_iter().map(|(_, n)| n).chain(repeatable).collect()
+    };
     if ordered.is_empty() {
         return Err(invalid(format!("no .sql files in '{}'", dir.display())));
     }
