@@ -180,7 +180,7 @@ fn multipart_part_over_one_mib_is_dropped_and_listed() {
     entries.push(big);
     let (file, rep) = import_har(&har, &opts(files_origins())).unwrap();
     assert_eq!(rep.kept, 6);
-    assert_eq!(rep.dropped_multipart, vec!["POST /upload".to_string()]);
+    assert_eq!(rep.dropped_multipart, vec!["POST /upload: a part is larger than 1 MiB".to_string()]);
     assert_eq!(file.exchanges.iter().filter(|e| e.origin == "files").count(), 1);
 }
 
@@ -272,4 +272,206 @@ fn web_adapter_registers_har_actions() {
     let err = adapter.execute("rea_har_inspect", json!({"har": "capture.har"}), &ctx).unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("rea"), "{err}");
+}
+
+// ---- fix round 1: scrub every replaced value, wider credential detection, correlation scope ----
+
+fn api_only() -> BTreeMap<String, String> {
+    BTreeMap::from([("api".into(), "http://127.0.0.1:41001".into())])
+}
+
+fn har_entry(method: &str, path_and_query: &str, headers: Value, post: Option<(&str, &str)>, status: u16, resp_ct: &str, resp_text: &str) -> Value {
+    let mut request = json!({
+        "method": method,
+        "url": format!("http://127.0.0.1:41001{path_and_query}"),
+        "headers": headers,
+        "queryString": [],
+    });
+    if let Some((mime, text)) = post {
+        request["postData"] = json!({"mimeType": mime, "text": text});
+    }
+    json!({
+        "startedDateTime": "2026-12-09T10:00:00Z",
+        "request": request,
+        "response": {"status": status, "headers": [{"name": "Content-Type", "value": resp_ct}], "content": {"mimeType": resp_ct, "text": resp_text}},
+    })
+}
+
+fn import_entries(entries: Vec<Value>) -> (ExchangeFile, ImportReport) {
+    import_har(&json!({"log": {"entries": entries}}), &opts(api_only())).unwrap()
+}
+
+fn assert_absent(file: &ExchangeFile, rep: &ImportReport, needles: &[&str]) {
+    let text = format!("{}{}", serde_json::to_string(file).unwrap(), serde_json::to_string(rep).unwrap());
+    for n in needles {
+        assert!(!text.contains(n), "`{n}` leaked into the output: {text}");
+    }
+}
+
+#[test]
+fn replaced_values_are_scrubbed_from_every_sink() {
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    let form = json!([{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry(
+            "POST", "/signup", ct, Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "application/json",
+            r#"{"echo":"hunter2-secret","accessToken":"tok-AAAAAAAAAAAAAAAA","again":"tok-AAAAAAAAAAAAAAAA"}"#,
+        ),
+        har_entry(
+            "GET", "/me", json!([{"name": "Authorization", "value": "Bearer tok-AAAAAAAAAAAAAAAA"}]), None, 200, "application/json",
+            r#"{"auth":"Bearer tok-AAAAAAAAAAAAAAAA","note":"pw is hunter2-secret"}"#,
+        ),
+        har_entry("GET", "/whoami", json!([{"name": "Authorization", "value": "Bearer external-bearer-zzz"}]), None, 200, "text/plain", "you are external-bearer-zzz"),
+        har_entry(
+            "POST", "/confirm", form, Some(("application/x-www-form-urlencoded", "password_confirmation=hunter2-secret&qty=2")), 200, "text/xml",
+            "<r>hunter2-secret</r>",
+        ),
+    ]);
+    assert_absent(&file, &rep, &["hunter2-secret", "tok-AAAAAAAAAAAAAAAA", "external-bearer-zzz"]);
+    let signup = &file.exchanges[0];
+    let body = signup.expect.body.as_ref().unwrap().json.as_ref().unwrap();
+    assert_eq!((body["echo"].as_str(), body["again"].as_str(), body["accessToken"].as_str()), (Some("<masked>"), Some("<masked>"), Some("<masked>")));
+    assert!(signup.masks.iter().any(|m| m.pointer == "/echo" && m.reason == "Credential value"));
+    assert!(signup.masks.iter().any(|m| m.pointer == "/again" && m.reason.starts_with("Correlated value reused by x002")));
+    assert!(matches!(&file.exchanges[3].request.body, Some(Body::Form(f)) if f.contains(&("password_confirmation".into(), "${secret:PASSWORD}".into()))));
+    assert_eq!(file.exchanges[3].expect.body.as_ref().unwrap().text.as_deref(), Some("<r>${secret:PASSWORD}</r>"));
+    assert_eq!(file.exchanges[2].expect.body.as_ref().unwrap().text.as_deref(), Some("you are ${secret:AUTHORIZATION}"));
+}
+
+#[test]
+fn camel_case_credential_keys_and_x_token_headers_are_redacted() {
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry(
+            "POST", "/auth", ct, None, 200, "application/json",
+            r#"{"accessToken":"tok-REUSED-0123456789","refreshToken":"refresh-NEVERREUSED-77","idToken":"idt-NEVER-88","user":"u"}"#,
+        ),
+        har_entry(
+            "POST", "/use", json!([{"name": "Content-Type", "value": "application/json"}, {"name": "X-Auth-Token", "value": "xauth-9999"}, {"name": "X-Access-Token", "value": "xacc-8888"}]),
+            Some(("application/json", r#"{"t":"tok-REUSED-0123456789","clientSecret":"cs-123456","currentPassword":"cp-654321"}"#)), 200, "application/json", "{}",
+        ),
+    ]);
+    assert_absent(&file, &rep, &["refresh-NEVERREUSED-77", "idt-NEVER-88", "xauth-9999", "xacc-8888", "cs-123456", "cp-654321"]);
+    let headers = &file.exchanges[1].request.headers;
+    assert_eq!(headers.get("x-auth-token").map(String::as_str), Some("${secret:X_AUTH_TOKEN}"));
+    assert_eq!(headers.get("x-access-token").map(String::as_str), Some("${secret:X_ACCESS_TOKEN}"));
+    assert!(rep.placeholders.contains(&"CLIENTSECRET".to_string()) && rep.placeholders.contains(&"CURRENTPASSWORD".to_string()));
+    assert!(file.exchanges[0].masks.iter().any(|m| m.pointer == "/refreshToken" && m.reason == "Credential value"));
+}
+
+#[test]
+fn json_under_a_non_json_content_type_is_redacted_and_correlated() {
+    let plain = json!([{"name": "Content-Type", "value": "text/plain;charset=UTF-8"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", plain.clone(), Some(("text/plain;charset=UTF-8", r#"{"password":"plain-pass-123"}"#)), 200, "text/plain", r#"{"sessionKey":"key-0123456789ABCDEF"}"#),
+        har_entry("POST", "/next", plain, Some(("text/plain;charset=UTF-8", r#"{"k":"key-0123456789ABCDEF"}"#)), 200, "text/plain", "ok"),
+    ]);
+    assert_absent(&file, &rep, &["plain-pass-123", "key-0123456789ABCDEF"]);
+    assert_eq!(file.exchanges[0].request.body, Some(Body::Json(json!({"password": "${secret:PASSWORD}"}))));
+    assert_eq!(file.exchanges[0].captures[0].pointer.as_deref(), Some("/sessionKey"));
+    assert_eq!(file.exchanges[1].request.body, Some(Body::Json(json!({"k": "${sessionkey}"}))));
+}
+
+fn multipart_text(field: &str, value: &str) -> String {
+    format!("--B\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhi\r\n--B--\r\n")
+}
+
+#[test]
+fn multipart_with_a_credential_field_is_dropped_with_a_reason() {
+    let mp = json!([{"name": "Content-Type", "value": "multipart/form-data; boundary=B"}]);
+    let mime = "multipart/form-data; boundary=B";
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", mp.clone(), Some((mime, &multipart_text("password", "mp-secret-123"))), 200, "application/json", "{}"),
+        har_entry("POST", "/upload", mp.clone(), Some((mime, &multipart_text("_token", "csrf-abcdef"))), 200, "application/json", "{}"),
+        har_entry("POST", "/plain", mp, Some((mime, &multipart_text("title", "hello"))), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(rep.kept, 1);
+    assert_eq!(file.exchanges.len(), 1);
+    assert_eq!(file.exchanges[0].id, "x001-post-plain");
+    assert_eq!(
+        rep.dropped_multipart,
+        vec!["POST /login: field `password` is a credential".to_string(), "POST /upload: field `_token` is a credential".to_string()]
+    );
+    assert_absent(&file, &rep, &["mp-secret-123", "csrf-abcdef"]);
+}
+
+#[test]
+fn multipart_holding_a_known_secret_is_dropped() {
+    let mp = json!([{"name": "Content-Type", "value": "multipart/form-data; boundary=B"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", json!([]), Some(("application/json", r#"{"password":"known-secret-1"}"#)), 200, "application/json", "{}"),
+        har_entry("POST", "/upload", mp, Some(("multipart/form-data; boundary=B", &multipart_text("note", "known-secret-1"))), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges.len(), 1);
+    assert_eq!(rep.dropped_multipart, vec!["POST /upload: a part holds a value replaced elsewhere in the import".to_string()]);
+    assert_absent(&file, &rep, &["known-secret-1"]);
+}
+
+#[test]
+fn correlation_reaches_paths_and_ids_never_carry_a_token() {
+    let uuid = "123e4567-e89b-12d3-a456-426614174000";
+    let reset = "RESETTOKEN0123456789";
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/orders", json!([]), None, 201, "application/json", &format!(r#"{{"orderId":"{uuid}"}}"#)),
+        har_entry("GET", &format!("/orders/{uuid}"), json!([]), None, 200, "application/json", "{}"),
+        har_entry("POST", "/forgot", json!([]), None, 200, "application/json", &format!(r#"{{"resetCode":"{reset}"}}"#)),
+        har_entry("GET", &format!("/reset/{reset}"), json!([]), None, 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges[1].request.path, "/orders/${orderid}");
+    assert_eq!(file.exchanges[3].request.path, "/reset/${resetcode}");
+    assert_eq!(file.exchanges[3].id, "x004-get-resetcode");
+    assert!(file.exchanges[0].masks.iter().any(|m| m.pointer == "/orderId" && m.reason == "Correlated value reused by x002-get-orderid"));
+    assert_absent(&file, &rep, &[uuid, reset]);
+}
+
+#[test]
+fn credential_urls_in_headers_and_json_leaves_are_redacted() {
+    let (file, rep) = import_entries(vec![har_entry(
+        "POST", "/cb",
+        json!([{"name": "Content-Type", "value": "application/json"}, {"name": "Referer", "value": "http://127.0.0.1:41000/reset-password?token=XYZXYZ99&lang=en"}]),
+        Some(("application/json", r#"{"redirect":"https://app.test/cb?access_token=ABCDEF123456&state=1"}"#)), 200, "application/json",
+        r#"{"next":"https://app.test/cb?access_token=ABCDEF123456"}"#,
+    )]);
+    let ex = &file.exchanges[0];
+    assert_eq!(ex.request.headers.get("referer").map(String::as_str), Some("http://127.0.0.1:41000/reset-password?token=${secret:TOKEN}&lang=en"));
+    assert_eq!(ex.request.body, Some(Body::Json(json!({"redirect": "https://app.test/cb?access_token=${secret:ACCESS_TOKEN}&state=1"}))));
+    assert!(ex.masks.iter().any(|m| m.pointer == "/next" && m.reason == "Credential value"));
+    assert_absent(&file, &rep, &["XYZXYZ99", "ABCDEF123456"]);
+}
+
+#[test]
+fn unresolved_credentials_carry_a_hint() {
+    let (_, rep) = import();
+    assert_eq!(rep.unresolved_credential_hints.len(), 1);
+    let h = &rep.unresolved_credential_hints[0];
+    assert_eq!(h.exchange, "x005-get-profile");
+    assert!(h.hint.contains("RECAST_SECRET_AUTHORIZATION") && h.hint.contains(".recast/secrets.local.env") && h.hint.contains("record the login"));
+}
+
+#[test]
+fn human_output_lists_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let har = fixture("har/session.har");
+    let out = tmp.path().join("exchanges.json");
+    let (code, stdout, stderr) = run_recast(
+        tmp.path(),
+        &[
+            "http", "import-har", "--har", har.to_str().unwrap(), "--origin", "app=http://127.0.0.1:41000", "--origin", "api=http://127.0.0.1:41001",
+            "--out", out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("kept 5 Exchange(s)"), "{stdout}");
+    assert!(stdout.contains("warning: weak Exchange x003-get-checkout"), "{stdout}");
+    assert!(stdout.contains("proposed Mask (not applied) x001-post-login /user/id"), "{stdout}");
+    assert!(stdout.contains("warning: unresolved credential in x005-get-profile") && stdout.contains("RECAST_SECRET_AUTHORIZATION"), "{stdout}");
+    assert!(!stdout.contains("external-token-xyz"));
+
+    let mp = tmp.path().join("mp.har");
+    let mime = "multipart/form-data; boundary=B";
+    let har = json!({"log": {"entries": [har_entry("POST", "/login", json!([]), Some((mime, &multipart_text("password", "mp-secret-123"))), 200, "application/json", "{}")]}});
+    std::fs::write(&mp, har.to_string()).unwrap();
+    let (code, stdout, _) = run_recast(tmp.path(), &["http", "import-har", "--har", mp.to_str().unwrap(), "--origin", "api=http://127.0.0.1:41001", "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("warning: dropped Exchange POST /login: field `password` is a credential"), "{stdout}");
 }

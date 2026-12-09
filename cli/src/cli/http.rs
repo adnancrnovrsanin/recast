@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
-use crate::http_parity::import::{import_har_file, import_summary, report_path_for};
+use crate::http_parity::import::{import_har_file, import_human, import_summary};
 use crate::http_parity::model::{load_exchange_file, ExchangeFile, Matcher};
 use crate::http_parity::replay::{check_references, format_transcript, replay, transcript_lines, ExchangeResult, ReplayOptions};
 use crate::http_parity::secrets::WorkspaceSecrets;
@@ -99,17 +99,7 @@ pub(crate) fn cmd_http(store: &StateStore, command: HttpCommands) -> Result<Comm
 fn cmd_import_har(args: ImportHarArgs) -> Result<CommandOutput> {
     let origins = parse_key_urls("--origin", &args.origin)?;
     let report = import_har_file(&args.har, origins, args.include_static, args.include_path.as_deref(), &args.out)?;
-    let human = format!(
-        "kept {} Exchange(s), dropped {} static and {} preflight, {} secret placeholder(s), {} unresolved credential(s)
-wrote {} and {}",
-        report.kept,
-        report.dropped_static,
-        report.dropped_preflight,
-        report.placeholders.len(),
-        report.unresolved_credentials.len(),
-        args.out.display(),
-        report_path_for(&args.out).display(),
-    );
+    let human = import_human(&report, &args.out);
     Ok(CommandOutput::ok(import_summary(&report, &args.out), human))
 }
 
