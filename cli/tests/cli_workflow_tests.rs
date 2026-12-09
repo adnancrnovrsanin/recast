@@ -1162,3 +1162,87 @@ fn cli_ui_check_defaults_timeout_to_120_and_surfaces_findings_in_human_output() 
     );
 }
 
+#[test]
+fn cli_project_ui_check_lucy_resolves_look_compare_and_errors_when_missing() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let target = dir.path().join("app.bin");
+    fs::write(&target, b"dummy").unwrap();
+
+    let run_with_home = |args: &[&str]| -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_recast"))
+            .current_dir(dir.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("RECAST_LUCY_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into(),
+        )
+    };
+
+    assert_eq!(
+        run_with_home(&[
+            "init",
+            "--target",
+            target.to_str().unwrap(),
+            "--kind",
+            "binary",
+            "--mode",
+            "migration",
+            "--isolation",
+            "clean-room",
+            "--trust",
+            "trusted",
+            "--profile",
+            "web",
+            "--json"
+        ])
+        .0,
+        0
+    );
+
+    // Without Lucy installed, --lucy exits 2 with a helpful message.
+    let (code, err_out) = run_with_home(&["project", "ui-check", "--lucy", "--json"]);
+    assert_eq!(code, 2, "expected exit 2 without Lucy: {err_out}");
+    assert!(err_out.contains("recast setup --install-lucy"), "got: {err_out}");
+
+    // With Lucy present at ~/.recast/lucy, --lucy configures node + look-compare.mjs + extra args.
+    let lucy_dir = home.path().join(".recast/lucy");
+    fs::create_dir_all(lucy_dir.join("skills/using-lucy")).unwrap();
+    fs::write(lucy_dir.join("skills/using-lucy/SKILL.md"), "# using-lucy\n").unwrap();
+    fs::create_dir_all(lucy_dir.join("skills/look/scripts")).unwrap();
+    let look_compare = lucy_dir.join("skills/look/scripts/look-compare.mjs");
+    fs::write(&look_compare, "// stub\n").unwrap();
+
+    let (code, ok_out) = run_with_home(&[
+        "project",
+        "ui-check",
+        "--lucy",
+        "--json",
+        "--",
+        "--judge",
+        "claude",
+        "--model",
+        "sonnet",
+    ]);
+    assert_eq!(code, 0, "expected exit 0 with Lucy: {ok_out}");
+    let parsed: Value = serde_json::from_str(&ok_out).unwrap();
+    let cmd = parsed["project"]["ui_check_cmd"]["command"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cmd[0], "node");
+    assert_eq!(
+        std::path::Path::new(cmd[1].as_str().unwrap()),
+        look_compare.as_path()
+    );
+    assert_eq!(cmd[2], "--judge");
+    assert_eq!(cmd[3], "claude");
+    assert_eq!(cmd[4], "--model");
+    assert_eq!(cmd[5], "sonnet");
+    assert_eq!(parsed["project"]["ui_check_cmd"]["timeout_secs"], 120);
+}
+

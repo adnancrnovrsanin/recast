@@ -32,11 +32,12 @@ recast doctor --profile desktop:electron --json
 recast doctor --profile desktop:pyinstaller --json
 recast doctor --profile web --json
 recast setup --profile all --dry-run
-recast setup --profile desktop:java --cfr-jar C:\tools\cfr-0.152.jar
+recast setup --profile all --install-lucy
+recast setup --profile desktop:java --cfr-jar C:\tools\cfr-0.152.jar --lucy-dir C:\work\lucy
 recast setup --profile all
 ```
 
-Pass `--ghidra-dir <path>`, `--jdk-home <path>`, and `--cfr-jar <path>` to `recast setup` when Ghidra, JDK, or `cfr.jar` live outside standard paths. Pass `--yes-pkg-mgr` only when you want `recast setup` to invoke `winget`, `brew`, or `npm`. For `desktop:native`, `Recon` queries PyGhidra when available and falls back to `rea` on `PATH` without `npx` auto-download when Ghidra is absent.
+`recast doctor` requires Lucy across every `Profile`/`Subprofile` for Builder's Tier 2 skills and `look-compare`. Pass `--install-lucy` to clone Lucy into `~/.recast/lucy` and wire detected host plugins (`Antigravity`, `OpenCode`, `Codex`; in Claude Code run `/plugin marketplace add adnancrnovrsanin/lucy` and `/plugin install lucy@lucy`), or pass `--lucy-dir <path>` to point at an existing checkout. Pass `--ghidra-dir <path>`, `--jdk-home <path>`, and `--cfr-jar <path>` to `recast setup` when Ghidra, JDK, or `cfr.jar` live outside standard paths. Pass `--yes-pkg-mgr` only when you want `recast setup` to invoke `winget`, `brew`, `npm`, or clone missing Lucy automatically. For `desktop:native`, `Recon` queries PyGhidra when available and falls back to `rea` on `PATH` without `npx` auto-download when Ghidra is absent.
 
 ## Subprofiles and shared tools
 
@@ -88,7 +89,7 @@ Point Antigravity CLI at this repository root. It reads [plugin.json](plugin.jso
 For workspaces with UI `Slices`, register Lucy's `look-compare` command as `ui_check_cmd` (default timeout `120`s so the Judge reports its own `90`s timeout before Recast kills it) and attach `--kind ui` checks to each UI `Slice`:
 
 ```powershell
-recast project ui-check -- node "<lucy-checkout>/skills/look/scripts/look-compare.mjs"
+recast project ui-check --lucy
 recast slice check-add <slice-id> --id chk-ui --kind ui `
   --baseline-image .recast/vault/baseline.png `
   --candidate-image candidate/out/screen.png `
@@ -96,7 +97,7 @@ recast slice check-add <slice-id> --id chk-ui --kind ui `
   --viewport 1280x800 -- node candidate/capture.mjs
 ```
 
-The optional trailing `-- <capture-command...>` runs automatically before `ui_check_cmd` on every `recast slice check` so stale Candidate screenshots are never judged. See Lucy's `skills/look/references/compare.md` for Rubric schema and Judge flags (`--judge`, `--model`, `--agy`).
+`--lucy` resolves `<lucy-checkout>/skills/look/scripts/look-compare.mjs` from `~/.recast/config.json`, `RECAST_LUCY_DIR`, `~/.recast/lucy`, or installed host plugins; append `-- --judge <host> ...` for non-default Judge flags. The optional trailing `-- <capture-command...>` runs automatically before `ui_check_cmd` on every `recast slice check` so stale Candidate screenshots are never judged. See Lucy's `skills/look/references/compare.md` for Rubric schema and Judge flags (`--judge`, `--model`, `--agy`).
 
 ## Pilot quickstart
 

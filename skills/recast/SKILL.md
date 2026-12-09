@@ -19,7 +19,7 @@ Done when `recast status --json` exits `0` and reports the initialized `migratio
 
 ## 2. Check tools and run Recon
 
-Run `recast doctor --profile <scope> --json`, where `<scope>` is a `Subprofile` (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, `web`) or an aggregate scope (`desktop` or `all`). If required tools are missing, run `recast setup --profile <scope>`. Pass `--ghidra-dir <path>`, `--jdk-home <path>`, or `--cfr-jar <path>` for manually installed tools, and confirm `--yes-pkg-mgr` with the user before allowing `winget`, `brew`, or `npm`.
+Run `recast doctor --profile <scope> --json`, where `<scope>` is a `Subprofile` (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, `web`) or an aggregate scope (`desktop` or `all`). Lucy is required across every scope for Builder's Tier 2 coding discipline and `look-compare`. If `lucy` is missing, confirm with the user and run `recast setup --profile <scope> --install-lucy` (or point to an existing checkout with `--lucy-dir <path>`); in Claude Code, also instruct the user to run `/plugin marketplace add adnancrnovrsanin/lucy` and `/plugin install lucy@lucy`. If other required tools are missing, run `recast setup --profile <scope>`. Pass `--ghidra-dir <path>`, `--jdk-home <path>`, `--cfr-jar <path>`, or `--lucy-dir <path>` for manually installed tools, and confirm `--yes-pkg-mgr` with the user before allowing `winget`, `brew`, or `npm`.
 
 Run `recast recon` to triage PE/CLR, ELF, Mach-O, `.jar`/`.class`, `.asar`, PyInstaller, macOS `.app`, and web `Targets`. `Recon` automatically binds generic `project.profile` and `project.subprofile` to the detected `Subprofile`, keeps any explicit `--subprofile` override intact, warms `Subprofile` probes, maps subsystems and `Crown Jewel` logic, seeds the `Slice Queue`, and writes `.recast/recon.md`. On `desktop:native` `Targets` where Ghidra is neither configured nor running, `Recon` falls back to `rea` on `PATH` without `npx` auto-download if available.
 
@@ -29,7 +29,7 @@ Done when `Recon` is complete and `after_recon` is cleared by the user.
 
 ## 3. Execute Slices in queue order
 
-For workspaces with UI `Slices`, configure `ui_check_cmd` once before the first UI `Parity Check` (using Lucy's `look-compare` checkout path; default timeout is `120`s): `recast project ui-check -- node "<lucy-checkout>/skills/look/scripts/look-compare.mjs" [--judge <claude|opencode|antigravity>] [--model <model>] [--agy <path>]`.
+For workspaces with UI `Slices`, configure `ui_check_cmd` once before the first UI `Parity Check` (default timeout is `120`s): `recast project ui-check --lucy [-- --judge <claude|opencode|antigravity> --model <model> --agy <path>]` (or pass `node "<lucy-checkout>/skills/look/scripts/look-compare.mjs"` explicitly).
 
 Run `recast slice list --json` and process the next unverified `Slice` through five phases:
 

@@ -16,7 +16,7 @@ Implement one Recast `Slice` in the replacement codebase from its specification 
 
 ## Required coding workflow
 
-Apply Lucy's Tier 2 coding skills through the host's skill mechanism (not hardcoded to a single host tool):
+Apply Lucy's Tier 2 coding skills through the host's skill mechanism (not hardcoded to a single host tool). If Lucy's skills are unavailable in the active host, stop and report the missing Lucy installation to the coordinator (`recast setup --install-lucy`) rather than claiming a skill was applied:
 
 1. Run `recast slice show <slice-id> --json` to read the `Slice` `Decisions` (`parity`, `improve`, `drop`) and declared `Parity Check` commands (registering new checks via `recast slice check-add <slice-id> --id <check-id> -- <command...>` without modifying locked checks), then read `.recast/slices/<slice-id>/spec.md`.
 2. Apply `tdd` before writing implementation code: write failing tests from the `spec.md` and golden fixtures first, observe them fail, then implement minimal code to pass.

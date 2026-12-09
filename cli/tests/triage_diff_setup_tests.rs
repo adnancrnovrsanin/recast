@@ -84,16 +84,30 @@ fn directory_and_sqlite_diffs_are_deterministic() {
     assert!(!sdiff.identical && sdiff.tables[0].removed_rows.len() == 1 && sdiff.tables[0].added_rows.len() == 1);
 }
 
+fn create_fake_lucy(dir: &std::path::Path) {
+    fs::create_dir_all(dir.join("skills/using-lucy")).unwrap();
+    fs::write(dir.join("skills/using-lucy/SKILL.md"), "# using-lucy\n").unwrap();
+    fs::create_dir_all(dir.join("skills/look/scripts")).unwrap();
+    fs::write(dir.join("skills/look/scripts/look-compare.mjs"), "// stub\n").unwrap();
+    fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+    fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"lucy","version":"0.6.0"}"#,
+    )
+    .unwrap();
+}
+
 #[test]
 fn doctor_reports_fixes_and_setup_gates_pkg_mgr_and_saves_ghidra_jdk_paths() {
     let home = TempDir::new().unwrap();
     let probe = FakeProbe(HashMap::from([("python".into(), (PathBuf::from("python"), "Python 3.13.3".into()))]));
     let doc = run_doctor("desktop", &probe, home.path()).unwrap();
     assert!(!doc.ok && doc.tools.iter().any(|t| t.name == "diec" && !t.installed && t.fix.is_some()));
+    assert!(doc.tools.iter().any(|t| t.name == "lucy" && t.required && !t.installed && t.fix.is_some()));
 
     let (ghidra, jdk) = (home.path().join("ghidra"), home.path().join("jdk"));
     fs::create_dir_all(&ghidra).unwrap(); fs::create_dir_all(&jdk).unwrap();
-    let report = run_setup(&SetupOptions { profile: "desktop".into(), approve_pkg_manager: false, ghidra_dir: Some(ghidra.clone()), jdk_home: Some(jdk.clone()), cfr_jar: None, dry_run: true }, &probe, &OkRunner, home.path(), None).unwrap();
+    let report = run_setup(&SetupOptions { profile: "desktop".into(), approve_pkg_manager: false, install_lucy: false, ghidra_dir: Some(ghidra.clone()), jdk_home: Some(jdk.clone()), cfr_jar: None, lucy_dir: None, dry_run: true }, &probe, &OkRunner, home.path(), None).unwrap();
     assert!(report.config_saved && report.actions.iter().any(|a| a.requires_confirmation && !a.executed));
     let saved = load_user_config(home.path()).unwrap();
     assert_eq!((saved.ghidra_install_dir.as_deref(), saved.jdk_home.as_deref()), (Some(ghidra.as_path()), Some(jdk.as_path())));
@@ -302,9 +316,11 @@ fn setup_web_installs_mitmproxy_and_playwright_chromium_in_venv_without_global_n
         &SetupOptions {
             profile: "web".into(),
             approve_pkg_manager: false,
+            install_lucy: false,
             ghidra_dir: None,
             jdk_home: None,
             cfr_jar: None,
+            lucy_dir: None,
             dry_run: true,
         },
         &probe,
@@ -343,9 +359,11 @@ fn setup_web_installs_mitmproxy_and_playwright_chromium_in_venv_without_global_n
         &SetupOptions {
             profile: "web".into(),
             approve_pkg_manager: true,
+            install_lucy: false,
             ghidra_dir: None,
             jdk_home: None,
             cfr_jar: None,
+            lucy_dir: None,
             dry_run: false,
         },
         &probe,
@@ -390,6 +408,7 @@ fn doctor_and_setup_prefer_windows_cmd_shim_over_extensionless_posix_shim() {
     fs::write(bin_dir.join("python.cmd"), "@echo off\r\necho Python 3.13.3\r\n").unwrap();
     fs::write(bin_dir.join("winget"), "#!/bin/sh\necho 0.0.0\n").unwrap();
     fs::write(bin_dir.join("winget.cmd"), "@echo off\r\necho winget-ok\r\n").unwrap();
+    create_fake_lucy(&dir.path().join(".recast/lucy"));
 
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let test_path = format!(
@@ -496,9 +515,11 @@ fn setup_installs_profile_bridges_extras_and_python_playwright_and_doctor_probes
             &SetupOptions {
                 profile: profile.into(),
                 approve_pkg_manager: false,
+                install_lucy: false,
                 ghidra_dir: None,
                 jdk_home: None,
                 cfr_jar: None,
+                lucy_dir: None,
                 dry_run: true,
             },
             &probe,
@@ -525,9 +546,11 @@ fn setup_installs_profile_bridges_extras_and_python_playwright_and_doctor_probes
         &SetupOptions {
             profile: "web".into(),
             approve_pkg_manager: false,
+            install_lucy: false,
             ghidra_dir: None,
             jdk_home: None,
             cfr_jar: None,
+            lucy_dir: None,
             dry_run: false,
         },
         &probe,
@@ -669,30 +692,36 @@ fn doctor_scopes_required_tools_per_subprofile_and_preserves_aggregates() {
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(req("desktop:native"), vec!["python", "diec"]);
-    assert_eq!(req("desktop:dotnet"), vec!["python", "ilspycmd"]);
-    assert_eq!(req("desktop:java"), vec!["python", "jdk", "cfr"]);
-    assert_eq!(req("desktop:electron"), vec!["python"]);
-    assert_eq!(req("desktop:pyinstaller"), vec!["python"]);
-    assert_eq!(req("web"), vec!["python", "node", "npm"]);
-    assert_eq!(req("desktop"), vec!["python", "diec"]);
-    assert_eq!(req("all"), vec!["python", "diec", "node", "npm"]);
+    assert_eq!(req("desktop:native"), vec!["python", "lucy", "diec"]);
+    assert_eq!(req("desktop:dotnet"), vec!["python", "lucy", "ilspycmd"]);
+    assert_eq!(req("desktop:java"), vec!["python", "lucy", "jdk", "cfr"]);
+    assert_eq!(req("desktop:electron"), vec!["python", "lucy"]);
+    assert_eq!(req("desktop:pyinstaller"), vec!["python", "lucy"]);
+    assert_eq!(req("web"), vec!["python", "lucy", "node", "npm"]);
+    assert_eq!(req("desktop"), vec!["python", "lucy", "diec"]);
+    assert_eq!(req("all"), vec!["python", "lucy", "diec", "node", "npm"]);
 
-    assert_eq!(all_names("desktop:native"), vec!["python", "diec", "ghidra", "jdk", "rea", "tshark"]);
-    assert_eq!(all_names("desktop:dotnet"), vec!["python", "ilspycmd", "dotnet", "tshark"]);
-    assert_eq!(all_names("desktop:java"), vec!["python", "jdk", "cfr", "tshark"]);
-    assert_eq!(all_names("desktop:electron"), vec!["python", "node", "playwright", "tshark"]);
-    assert_eq!(all_names("desktop:pyinstaller"), vec!["python", "pycdc", "tshark"]);
-    assert_eq!(all_names("web"), vec!["python", "node", "npm", "playwright", "mitmdump", "tshark"]);
+    assert_eq!(all_names("desktop:native"), vec!["python", "lucy", "diec", "ghidra", "jdk", "rea", "tshark"]);
+    assert_eq!(all_names("desktop:dotnet"), vec!["python", "lucy", "ilspycmd", "dotnet", "tshark"]);
+    assert_eq!(all_names("desktop:java"), vec!["python", "lucy", "jdk", "cfr", "tshark"]);
+    assert_eq!(all_names("desktop:electron"), vec!["python", "lucy", "node", "playwright", "tshark"]);
+    assert_eq!(all_names("desktop:pyinstaller"), vec!["python", "lucy", "pycdc", "tshark"]);
+    assert_eq!(all_names("web"), vec!["python", "lucy", "node", "npm", "playwright", "mitmdump", "tshark"]);
     assert_eq!(
         all_names("desktop"),
-        vec!["python", "diec", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "node", "playwright", "pycdc", "tshark"]
+        vec!["python", "lucy", "diec", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "node", "playwright", "pycdc", "tshark"]
     );
     assert_eq!(
         all_names("all"),
-        vec!["python", "diec", "node", "npm", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "playwright", "mitmdump", "pycdc", "tshark"]
+        vec!["python", "lucy", "diec", "node", "npm", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "playwright", "mitmdump", "pycdc", "tshark"]
     );
 
+    // Without Lucy installed, even desktop:electron / desktop:pyinstaller fail doctor.
+    assert!(!run_doctor("desktop:electron", &probe, home.path()).unwrap().ok);
+    assert!(!run_doctor("desktop:pyinstaller", &probe, home.path()).unwrap().ok);
+
+    // Once Lucy is installed (e.g. under ~/.recast/lucy), desktop:electron and desktop:pyinstaller pass.
+    create_fake_lucy(&home.path().join(".recast/lucy"));
     assert!(run_doctor("desktop:electron", &probe, home.path()).unwrap().ok);
     assert!(run_doctor("desktop:pyinstaller", &probe, home.path()).unwrap().ok);
     assert!(!run_doctor("desktop:dotnet", &probe, home.path()).unwrap().ok);
@@ -760,17 +789,21 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     let opts_missing_cfr = SetupOptions {
         profile: "desktop:java".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: Some(missing_cfr),
+        lucy_dir: None,
         dry_run: true,
     };
     let opts_dir_cfr = SetupOptions {
         profile: "desktop:java".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: Some(dir_cfr),
+        lucy_dir: None,
         dry_run: true,
     };
     assert_eq!(
@@ -791,9 +824,11 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     let opts_valid_cfr_dry = SetupOptions {
         profile: "desktop:java".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: Some(cfr.clone()),
+        lucy_dir: None,
         dry_run: true,
     };
     let java_rep = run_setup(&opts_valid_cfr_dry, &probe_mac, &OkRunner, home.path(), None).unwrap();
@@ -816,9 +851,11 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     let opts_electron = SetupOptions {
         profile: "desktop:electron".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: None,
+        lucy_dir: None,
         dry_run: false,
     };
     let el_rep = run_setup(&opts_electron, &probe_mac, &runner, home.path(), Some(&bridges)).unwrap();
@@ -842,9 +879,11 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     let opts_dotnet_unapproved = SetupOptions {
         profile: "desktop:dotnet".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: None,
+        lucy_dir: None,
         dry_run: false,
     };
     let opts_dotnet_approved = SetupOptions {
@@ -869,9 +908,11 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
     let opts_native_dry = SetupOptions {
         profile: "desktop:native".into(),
         approve_pkg_manager: false,
+        install_lucy: false,
         ghidra_dir: None,
         jdk_home: None,
         cfr_jar: None,
+        lucy_dir: None,
         dry_run: true,
     };
     let nat = run_setup(&opts_native_dry, &probe_mac, &runner_nat, home.path(), None).unwrap();
@@ -891,9 +932,11 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
         &SetupOptions {
             profile: "desktop:java".into(),
             approve_pkg_manager: false,
+            install_lucy: false,
             ghidra_dir: None,
             jdk_home: None,
             cfr_jar: None,
+            lucy_dir: None,
             dry_run: true,
         },
         &probe_mac,
@@ -990,4 +1033,135 @@ fn setup_handles_cfr_jar_electron_extras_and_gated_stage2_installers() {
             && t.installed
             && t.path.as_deref() == Some(std::path::Path::new(mac_wireshark))
     }));
+}
+
+#[test]
+fn doctor_and_setup_detect_validate_clone_and_wire_lucy_across_hosts() {
+    let home = TempDir::new().unwrap();
+    let probe = EnvPlatformProbe {
+        bins: HashMap::from([
+            ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+            ("git".into(), (PathBuf::from("git"), "git 2.47".into())),
+            ("node".into(), (PathBuf::from("node"), "v22.0.0".into())),
+            ("opencode".into(), (PathBuf::from("opencode"), "2.4.6".into())),
+            ("codex".into(), (PathBuf::from("codex"), "0.172.0".into())),
+            ("claude".into(), (PathBuf::from("claude"), "2.1.0".into())),
+        ]),
+        env: HashMap::new(),
+        platform: "windows",
+    };
+
+    // 1. Missing Lucy fails doctor and reports actionable fix.
+    let doc_missing = run_doctor("desktop:electron", &probe, home.path()).unwrap();
+    assert!(!doc_missing.ok);
+    let lucy_missing = doc_missing.tools.iter().find(|t| t.name == "lucy").unwrap();
+    assert!(lucy_missing.required && !lucy_missing.installed);
+    assert!(lucy_missing.fix.as_deref().unwrap().contains("--install-lucy"));
+
+    // 2. Invalid --lucy-dir (missing or not a checkout) fails with exit 2.
+    let not_lucy = home.path().join("empty_dir");
+    fs::create_dir_all(&not_lucy).unwrap();
+    for bad in [home.path().join("no_such_lucy"), not_lucy] {
+        let err = run_setup(
+            &SetupOptions {
+                profile: "desktop:electron".into(),
+                approve_pkg_manager: false,
+                install_lucy: false,
+                ghidra_dir: None,
+                jdk_home: None,
+                cfr_jar: None,
+                lucy_dir: Some(bad),
+                dry_run: true,
+            },
+            &probe,
+            &OkRunner,
+            home.path(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    // 3. With detected hosts (.gemini, opencode, codex, claude), --install-lucy clones Lucy,
+    //    saves cfg.lucy_dir, runs Antigravity/OpenCode/Codex installers, and warns for Claude Code.
+    fs::create_dir_all(home.path().join(".gemini")).unwrap();
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let runner = CaptureRunner(Mutex::new(Vec::new()));
+    let rep_install = run_setup(
+        &SetupOptions {
+            profile: "desktop:electron".into(),
+            approve_pkg_manager: false,
+            install_lucy: true,
+            ghidra_dir: None,
+            jdk_home: None,
+            cfr_jar: None,
+            lucy_dir: None,
+            dry_run: false,
+        },
+        &probe,
+        &runner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+
+    for expected_id in [
+        "install_lucy",
+        "install_lucy_antigravity",
+        "install_lucy_opencode",
+        "install_lucy_codex_marketplace",
+        "install_lucy_codex_plugin",
+    ] {
+        assert!(
+            rep_install
+                .actions
+                .iter()
+                .any(|a| a.id == expected_id && a.executed),
+            "expected executed action '{expected_id}' in {:?}",
+            rep_install.actions
+        );
+    }
+    assert!(
+        rep_install
+            .warnings
+            .iter()
+            .any(|w| w.contains("/plugin marketplace add adnancrnovrsanin/lucy")),
+        "expected Claude Code install guidance in warnings: {:?}",
+        rep_install.warnings
+    );
+    assert_eq!(
+        load_user_config(home.path()).unwrap().lucy_dir,
+        Some(home.path().join(".recast").join("lucy"))
+    );
+
+    // 4. Explicit --lucy-dir persists and satisfies doctor (with version from .claude-plugin/plugin.json).
+    let custom_lucy = home.path().join("my-lucy");
+    create_fake_lucy(&custom_lucy);
+    let rep_custom = run_setup(
+        &SetupOptions {
+            profile: "desktop:electron".into(),
+            approve_pkg_manager: false,
+            install_lucy: false,
+            ghidra_dir: None,
+            jdk_home: None,
+            cfr_jar: None,
+            lucy_dir: Some(custom_lucy.clone()),
+            dry_run: true,
+        },
+        &probe,
+        &OkRunner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+    assert!(rep_custom.config_saved);
+    assert!(
+        !rep_custom.actions.iter().any(|a| a.id.starts_with("install_lucy")),
+        "existing Lucy without --install-lucy must not plan clone/host actions"
+    );
+    let doc_ok = run_doctor("desktop:electron", &probe, home.path()).unwrap();
+    assert!(doc_ok.ok);
+    let lucy_ok = doc_ok.tools.iter().find(|t| t.name == "lucy").unwrap();
+    assert_eq!(lucy_ok.path.as_deref(), Some(custom_lucy.as_path()));
+    assert_eq!(lucy_ok.version.as_deref(), Some("0.6.0"));
 }

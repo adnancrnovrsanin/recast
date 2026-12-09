@@ -149,13 +149,138 @@ pub struct DoctorReport {
     pub tools: Vec<ToolStatus>,
 }
 
+pub const LUCY_REPO_URL: &str = "https://github.com/adnancrnovrsanin/lucy.git";
+
+/// Returns `true` when `dir` is a Lucy checkout containing both its constitution and `look-compare`.
+pub fn is_lucy_checkout(dir: &Path) -> bool {
+    dir.join("skills")
+        .join("using-lucy")
+        .join("SKILL.md")
+        .is_file()
+        && dir
+            .join("skills")
+            .join("look")
+            .join("scripts")
+            .join("look-compare.mjs")
+            .is_file()
+}
+
+fn read_lucy_version(dir: &Path) -> Option<String> {
+    let manifest = dir.join(".claude-plugin").join("plugin.json");
+    let raw = std::fs::read_to_string(manifest).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+fn resolve_lucy_from_opencode_config(home_dir: &Path) -> Option<PathBuf> {
+    let oc_dir = home_dir.join(".config").join("opencode");
+    for name in ["opencode.jsonc", "opencode.json"] {
+        let path = oc_dir.join(name);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for key in ["plugins", "skills"] {
+            if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+                for entry in arr.iter().filter_map(|v| v.as_str()) {
+                    let p = PathBuf::from(entry);
+                    if is_lucy_checkout(&p) {
+                        return Some(p);
+                    }
+                    if let Some(parent) = p.parent() {
+                        if is_lucy_checkout(parent) {
+                            return Some(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_lucy_from_claude_cache(home_dir: &Path) -> Option<PathBuf> {
+    let cache_root = home_dir
+        .join(".claude")
+        .join("plugins")
+        .join("cache")
+        .join("lucy")
+        .join("lucy");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&cache_root)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| is_lucy_checkout(p))
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+/// Resolve an installed Lucy checkout directory from config, env, `~/.recast/lucy`, or host plugins.
+pub fn resolve_lucy_dir(
+    cfg: &config::UserConfig,
+    probe: &dyn ToolProbe,
+    home_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = cfg.lucy_dir.as_ref().filter(|p| is_lucy_checkout(p)) {
+        return Some(dir.clone());
+    }
+    if let Some(env_dir) = probe
+        .env_var("RECAST_LUCY_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_lucy_checkout(p))
+    {
+        return Some(env_dir);
+    }
+    let candidates = [
+        home_dir.join(".recast").join("lucy"),
+        home_dir
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("lucy"),
+        home_dir
+            .join(".claude")
+            .join("plugins")
+            .join("marketplaces")
+            .join("lucy"),
+    ];
+    for candidate in candidates {
+        if is_lucy_checkout(&candidate) {
+            return Some(candidate);
+        }
+    }
+    resolve_lucy_from_opencode_config(home_dir)
+        .or_else(|| resolve_lucy_from_claude_cache(home_dir))
+}
+
+/// Resolve the path to Lucy's `skills/look/scripts/look-compare.mjs` script, if Lucy is installed.
+pub fn resolve_lucy_look_compare(
+    home_dir: &Path,
+    probe: &dyn ToolProbe,
+) -> Result<Option<PathBuf>> {
+    let cfg = load_user_config(home_dir)?;
+    Ok(resolve_lucy_dir(&cfg, probe, home_dir).map(|dir| {
+        dir.join("skills")
+            .join("look")
+            .join("scripts")
+            .join("look-compare.mjs")
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupOptions {
     pub profile: String,
     pub approve_pkg_manager: bool,
+    pub install_lucy: bool,
     pub ghidra_dir: Option<PathBuf>,
     pub jdk_home: Option<PathBuf>,
     pub cfr_jar: Option<PathBuf>,
+    pub lucy_dir: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -276,6 +401,7 @@ fn platform_pkg_fix(platform: &str, win_cmd: &str, mac_cmd: &str, fallback: &str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolId {
     Python,
+    Lucy,
     Diec,
     Ghidra,
     Jdk,
@@ -295,6 +421,7 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
     match scope {
         ProfileScope::DesktopNative => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Diec, true),
             (ToolId::Ghidra, false),
             (ToolId::Jdk, false),
@@ -303,29 +430,34 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
         ],
         ProfileScope::DesktopDotnet => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Ilspycmd, true),
             (ToolId::Dotnet, false),
             (ToolId::Tshark, false),
         ],
         ProfileScope::DesktopJava => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Jdk, true),
             (ToolId::Cfr, true),
             (ToolId::Tshark, false),
         ],
         ProfileScope::DesktopElectron => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Node, false),
             (ToolId::Playwright, false),
             (ToolId::Tshark, false),
         ],
         ProfileScope::DesktopPyinstaller => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Pycdc, false),
             (ToolId::Tshark, false),
         ],
         ProfileScope::Web => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Node, true),
             (ToolId::Npm, true),
             (ToolId::Playwright, false),
@@ -334,6 +466,7 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
         ],
         ProfileScope::Desktop => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Diec, true),
             (ToolId::Ghidra, false),
             (ToolId::Jdk, false),
@@ -348,6 +481,7 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
         ],
         ProfileScope::All => &[
             (ToolId::Python, true),
+            (ToolId::Lucy, true),
             (ToolId::Diec, true),
             (ToolId::Node, true),
             (ToolId::Npm, true),
@@ -385,15 +519,24 @@ fn status_from_path(
     }
 }
 
-fn check_catalog_tool(
-    tool: ToolId,
-    required: bool,
+struct DoctorContext<'a> {
     scope: ProfileScope,
-    probe: &dyn ToolProbe,
-    cfg: &config::UserConfig,
-    venv_dir: &Path,
-    platform: &str,
-) -> ToolStatus {
+    probe: &'a dyn ToolProbe,
+    cfg: &'a config::UserConfig,
+    home_dir: &'a Path,
+    venv_dir: &'a Path,
+    platform: &'a str,
+}
+
+fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> ToolStatus {
+    let DoctorContext {
+        scope,
+        probe,
+        cfg,
+        home_dir,
+        venv_dir,
+        platform,
+    } = *ctx;
     match tool {
         ToolId::Python => check_tool(
             probe,
@@ -412,6 +555,18 @@ fn check_catalog_tool(
                 ),
             },
         ),
+        ToolId::Lucy => {
+            let lucy_path = resolve_lucy_dir(cfg, probe, home_dir);
+            let lucy_ver = lucy_path.as_deref().and_then(read_lucy_version);
+            status_from_path(
+                "lucy",
+                "core",
+                required,
+                lucy_path,
+                lucy_ver,
+                "Install Lucy via: recast setup --install-lucy (or configure an existing checkout with: recast setup --lucy-dir <path>)".to_string(),
+            )
+        }
         ToolId::Diec => check_tool(
             probe,
             ToolSpec {
@@ -628,11 +783,17 @@ pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Resu
         .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
     let venv_exists = venv_dir.is_dir();
 
+    let ctx = DoctorContext {
+        scope,
+        probe,
+        cfg: &cfg,
+        home_dir,
+        venv_dir: &venv_dir,
+        platform: &platform,
+    };
     let tools: Vec<ToolStatus> = scope_catalog(scope)
         .iter()
-        .map(|&(tool, required)| {
-            check_catalog_tool(tool, required, scope, probe, &cfg, &venv_dir, &platform)
-        })
+        .map(|&(tool, required)| check_catalog_tool(tool, required, &ctx))
         .collect();
 
     let ok = tools.iter().filter(|t| t.required).all(|t| t.installed);
@@ -819,6 +980,23 @@ pub fn run_setup(
         }
         cfg.cfr_jar = Some(cfr_jar.clone());
     }
+    if let Some(lucy_dir) = &opts.lucy_dir {
+        if !lucy_dir.is_dir() {
+            return Err(RecastError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("lucy directory does not exist: {}", lucy_dir.display()),
+            )));
+        }
+        if !is_lucy_checkout(lucy_dir) {
+            return Err(RecastError::SchemaInvalid {
+                message: format!(
+                    "lucy directory '{}' is missing skills/using-lucy/SKILL.md or skills/look/scripts/look-compare.mjs",
+                    lucy_dir.display()
+                ),
+            });
+        }
+        cfg.lucy_dir = Some(lucy_dir.clone());
+    }
 
     let venv_dir = cfg
         .venv_dir
@@ -826,11 +1004,12 @@ pub fn run_setup(
         .unwrap_or_else(|| home_dir.join(".recast").join("venv"));
     cfg.venv_dir = Some(venv_dir.clone());
 
-    let should_save_cfg = !opts.dry_run
+    let mut config_saved = !opts.dry_run
         || opts.ghidra_dir.is_some()
         || opts.jdk_home.is_some()
-        || opts.cfr_jar.is_some();
-    if should_save_cfg {
+        || opts.cfr_jar.is_some()
+        || opts.lucy_dir.is_some();
+    if config_saved {
         save_user_config(home_dir, &cfg)?;
     }
 
@@ -1058,6 +1237,164 @@ pub fn run_setup(
     }
 
     let mut warnings = Vec::new();
+    let existing_lucy = resolve_lucy_dir(&cfg, probe, home_dir);
+    let lucy_approved = opts.install_lucy || opts.approve_pkg_manager;
+    if existing_lucy.is_none() || opts.install_lucy {
+        let lucy_root = match existing_lucy {
+            Some(dir) => dir,
+            None => {
+                let target_lucy = home_dir.join(".recast").join("lucy");
+                let git_prog = probe
+                    .which("git")
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "git".to_string());
+                let clone_args = vec![
+                    "clone".to_string(),
+                    LUCY_REPO_URL.to_string(),
+                    target_lucy.to_string_lossy().into_owned(),
+                ];
+                let (executed, note) = if opts.dry_run {
+                    (
+                        false,
+                        Some("dry-run: requires --install-lucy or --yes-pkg-mgr to execute".to_string()),
+                    )
+                } else if lucy_approved {
+                    if let Some(parent) = target_lucy.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    run_setup_command(runner, &git_prog, &clone_args, home_dir)?;
+                    cfg.lucy_dir = Some(target_lucy.clone());
+                    save_user_config(home_dir, &cfg)?;
+                    config_saved = true;
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(
+                            "confirmation required: pass --install-lucy or --yes-pkg-mgr to clone Lucy"
+                                .to_string(),
+                        ),
+                    )
+                };
+                let mut command = vec![git_prog];
+                command.extend(clone_args);
+                actions.push(SetupAction {
+                    id: "install_lucy".to_string(),
+                    description: format!("Clone Lucy plugin checkout into {}", target_lucy.display()),
+                    command,
+                    requires_confirmation: true,
+                    executed,
+                    note,
+                });
+                target_lucy
+            }
+        };
+
+        let node_prog = probe
+            .which("node")
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let mut plan_host_action = |id: &str, description: String, cmd: Vec<String>| -> Result<()> {
+            let (executed, note) = if opts.dry_run {
+                (
+                    false,
+                    Some("dry-run: requires --install-lucy or --yes-pkg-mgr to execute".to_string()),
+                )
+            } else if lucy_approved {
+                let (prog, rest) = cmd.split_first().expect("non-empty host installer command");
+                run_setup_command(runner, prog, rest, home_dir)?;
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(
+                        "confirmation required: pass --install-lucy or --yes-pkg-mgr to execute"
+                            .to_string(),
+                    ),
+                )
+            };
+            actions.push(SetupAction {
+                id: id.to_string(),
+                description,
+                command: cmd,
+                requires_confirmation: true,
+                executed,
+                note,
+            });
+            Ok(())
+        };
+
+        if home_dir.join(".gemini").is_dir() || home_dir.join(".t3").is_dir() {
+            if let Some(node) = &node_prog {
+                let script = lucy_root.join("scripts").join("install-antigravity.mjs");
+                plan_host_action(
+                    "install_lucy_antigravity",
+                    "Link Lucy plugin into Antigravity config homes".to_string(),
+                    vec![node.clone(), script.to_string_lossy().into_owned()],
+                )?;
+            } else {
+                warnings.push(
+                    "Node.js not found on PATH; after installing Node, link Lucy into Antigravity with: node <lucy_dir>/scripts/install-antigravity.mjs"
+                        .to_string(),
+                );
+            }
+        }
+
+        if probe.which("opencode").is_some()
+            || home_dir.join(".config").join("opencode").is_dir()
+        {
+            if let Some(node) = &node_prog {
+                let script = lucy_root.join("scripts").join("install-opencode.mjs");
+                plan_host_action(
+                    "install_lucy_opencode",
+                    "Configure Lucy plugin and skills in OpenCode".to_string(),
+                    vec![node.clone(), script.to_string_lossy().into_owned()],
+                )?;
+            } else {
+                warnings.push(
+                    "Node.js not found on PATH; after installing Node, configure Lucy in OpenCode with: node <lucy_dir>/scripts/install-opencode.mjs"
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(codex_path) = probe.which("codex") {
+            let codex = codex_path.to_string_lossy().into_owned();
+            plan_host_action(
+                "install_lucy_codex_marketplace",
+                "Register Lucy local marketplace in Codex".to_string(),
+                vec![
+                    codex.clone(),
+                    "plugin".to_string(),
+                    "marketplace".to_string(),
+                    "add".to_string(),
+                    lucy_root.to_string_lossy().into_owned(),
+                ],
+            )?;
+            plan_host_action(
+                "install_lucy_codex_plugin",
+                "Install Lucy plugin in Codex".to_string(),
+                vec![
+                    codex,
+                    "plugin".to_string(),
+                    "add".to_string(),
+                    "lucy@lucy-codex".to_string(),
+                ],
+            )?;
+            warnings.push(
+                "In Codex, open /hooks and explicitly trust Lucy's SessionStart and Stop hook commands."
+                    .to_string(),
+            );
+        }
+
+        if home_dir.join(".claude").is_dir() || probe.which("claude").is_some() {
+            warnings.push(
+                "Claude Code plugins must be installed inside Claude Code: run '/plugin marketplace add adnancrnovrsanin/lucy' then '/plugin install lucy@lucy'."
+                    .to_string(),
+            );
+        }
+    }
+
     if repo_bridges_dir.is_none() {
         let venv_python = venv_bin_path(&venv_dir, platform, "python");
         let bridges_importable =
@@ -1075,7 +1412,7 @@ pub fn run_setup(
         profile: opts.profile.clone(),
         dry_run: opts.dry_run,
         venv_dir,
-        config_saved: should_save_cfg,
+        config_saved,
         actions,
         warnings,
     })
@@ -1152,9 +1489,11 @@ mod tests {
             &SetupOptions {
                 profile: "web".into(),
                 approve_pkg_manager: false,
+                install_lucy: false,
                 ghidra_dir: None,
                 jdk_home: None,
                 cfr_jar: None,
+                lucy_dir: None,
                 dry_run: false,
             },
             &probe,
@@ -1165,7 +1504,7 @@ mod tests {
         .unwrap();
 
         let calls = runner.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 4); // venv create + pip install bridges[web] + pip install mitmproxy + playwright install chromium; brew was NOT executed
+        assert_eq!(calls.len(), 4); // venv create + pip install bridges[web] + pip install mitmproxy + playwright install chromium; brew/git were NOT executed
         assert!(calls[1].contains(&"pip".to_string()));
         assert!(calls[2].contains(&"mitmproxy".to_string()));
         assert!(calls[3].contains(&"chromium".to_string()));
@@ -1176,9 +1515,11 @@ mod tests {
             &SetupOptions {
                 profile: "web".into(),
                 approve_pkg_manager: true,
+                install_lucy: false,
                 ghidra_dir: None,
                 jdk_home: None,
                 cfr_jar: None,
+                lucy_dir: None,
                 dry_run: false,
             },
             &probe,
@@ -1189,6 +1530,7 @@ mod tests {
         .unwrap();
         let calls2 = runner2.calls.lock().unwrap().clone();
         assert!(calls2.iter().any(|c| c[0] == "brew"));
+        assert!(calls2.iter().any(|c| c[0] == "git" && c.get(1).map(String::as_str) == Some("clone")));
         assert!(!calls2.iter().any(|c| c[0] == "npm"));
         assert!(calls2.iter().any(|c| c.contains(&"chromium".to_string())));
         assert!(rep2.actions.iter().filter(|a| a.requires_confirmation).all(|a| a.executed));

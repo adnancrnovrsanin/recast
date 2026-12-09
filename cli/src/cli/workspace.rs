@@ -15,7 +15,9 @@ use crate::schema::slice::SliceRecord;
 use crate::schema::state::ResumeStrategy;
 use crate::schema::study::{StudyRecord, StudyStatus};
 use crate::schema::{now_rfc3339, validate_safe_id, SCHEMA_VERSION};
-use crate::setup_doctor::{run_doctor, run_setup, OsToolProbe, SetupOptions};
+use crate::setup_doctor::{
+    resolve_lucy_look_compare, run_doctor, run_setup, OsToolProbe, SetupOptions,
+};
 use crate::state_store::StateStore;
 use crate::workflow_engine;
 
@@ -175,11 +177,15 @@ pub struct ProjectUiCheckArgs {
     #[arg(long, default_value_t = 120)]
     pub timeout_secs: u64,
 
+    /// Auto-configure Lucy's skills/look/scripts/look-compare.mjs using the detected or configured Lucy checkout
+    #[arg(long)]
+    pub lucy: bool,
+
     /// Repeated command arguments (alternative to trailing `-- <COMMAND>...`)
     #[arg(long = "cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub cmd_args: Vec<String>,
 
-    /// Trailing command and arguments after `--`
+    /// Trailing command and arguments after `--` (or extra look-compare flags when --lucy is set)
     #[arg(last = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
@@ -231,9 +237,13 @@ pub struct SetupArgs {
     #[arg(long, default_value = "all")]
     pub profile: String,
 
-    /// Approve running system package managers (winget, brew, npm) for missing tools
+    /// Approve running system package managers (winget, brew, npm) and cloning Lucy for missing tools
     #[arg(long = "yes-pkg-mgr")]
     pub yes_pkg_mgr: bool,
+
+    /// Approve cloning Lucy into ~/.recast/lucy (if missing) and wiring detected AI host plugins
+    #[arg(long = "install-lucy")]
+    pub install_lucy: bool,
 
     /// Path to an existing Ghidra installation directory
     #[arg(long = "ghidra-dir")]
@@ -246,6 +256,10 @@ pub struct SetupArgs {
     /// Path to an existing CFR decompiler JAR file
     #[arg(long = "cfr-jar")]
     pub cfr_jar: Option<PathBuf>,
+
+    /// Path to an existing Lucy checkout directory
+    #[arg(long = "lucy-dir")]
+    pub lucy_dir: Option<PathBuf>,
 
     /// Path to Recast Python bridges/ directory (containing pyproject.toml)
     #[arg(long = "bridges-dir")]
@@ -285,11 +299,17 @@ pub(crate) fn cmd_doctor(args: DoctorArgs) -> Result<CommandOutput> {
             report.tools.len()
         )
     } else {
-        format!(
+        let mut lines = vec![format!(
             "Doctor found missing tools for profile '{}': {}",
             report.profile,
             missing.join(", ")
-        )
+        )];
+        for tool in report.tools.iter().filter(|t| t.required && !t.installed) {
+            if let Some(fix) = &tool.fix {
+                lines.push(format!("  - {} (required): {}", tool.name, fix));
+            }
+        }
+        lines.join("\n")
     };
     Ok(CommandOutput {
         exit_code,
@@ -358,9 +378,11 @@ pub(crate) fn cmd_setup(store: &StateStore, args: SetupArgs) -> Result<CommandOu
     let opts = SetupOptions {
         profile: args.profile,
         approve_pkg_manager: args.yes_pkg_mgr,
+        install_lucy: args.install_lucy,
         ghidra_dir: args.ghidra_dir,
         jdk_home: args.jdk_home,
         cfr_jar: args.cfr_jar,
+        lucy_dir: args.lucy_dir,
         dry_run: args.dry_run,
     };
     let report = run_setup(&opts, &probe, &runner, &home_dir, bridges_dir.as_deref())?;
@@ -615,12 +637,31 @@ pub(crate) fn cmd_pause(store: &StateStore, command: PauseCommands) -> Result<Co
 pub(crate) fn cmd_project(store: &StateStore, command: ProjectCommands) -> Result<CommandOutput> {
     match command {
         ProjectCommands::UiCheck(args) => {
-            if !args.cmd_args.is_empty() && !args.command.is_empty() {
+            if args.lucy && !args.cmd_args.is_empty() {
+                return Err(RecastError::GateBlocked {
+                    message: "pass either --lucy or --cmd, not both".to_string(),
+                });
+            }
+            if !args.lucy && !args.cmd_args.is_empty() && !args.command.is_empty() {
                 return Err(RecastError::GateBlocked {
                     message: "pass either --cmd or trailing `-- <command>`, not both".to_string(),
                 });
             }
-            let command = if !args.command.is_empty() {
+            let command = if args.lucy {
+                let home_dir = resolve_home_dir()?;
+                let script = resolve_lucy_look_compare(&home_dir, &OsToolProbe)?.ok_or_else(
+                    || RecastError::ToolError {
+                        tool: "lucy".to_string(),
+                        message: "Lucy checkout not found; run 'recast setup --install-lucy' or 'recast setup --lucy-dir <path>' first".to_string(),
+                    },
+                )?;
+                let mut cmd = vec![
+                    "node".to_string(),
+                    script.to_string_lossy().into_owned(),
+                ];
+                cmd.extend(args.command);
+                cmd
+            } else if !args.command.is_empty() {
                 args.command
             } else {
                 args.cmd_args
