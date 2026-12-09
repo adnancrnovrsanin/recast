@@ -223,29 +223,135 @@ fn map_json_strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 
 // ---- request string sinks ------------------------------------------------------------------
 
+/// Where a string sits; it decides how a short value may match inside it.
+#[derive(Clone, Copy, PartialEq)]
+enum Sink {
+    Path,
+    /// A header value: the whole value or one `;`/`,`-separated item of it.
+    Header,
+    /// A query value, form value or JSON string leaf: the whole string.
+    Value,
+    /// Free text: a word bounded by non-alphanumeric characters.
+    Text,
+}
+
 /// Visit every string of a request that can carry a value: path, header values, query values,
 /// JSON body leaves, form values and a text body.
-fn map_request_strings(req: &mut ExRequest, f: &mut dyn FnMut(&mut String)) {
-    f(&mut req.path);
-    req.headers.values_mut().for_each(&mut *f);
-    req.query.iter_mut().for_each(|(_, v)| f(v));
+fn map_request_strings(req: &mut ExRequest, f: &mut dyn FnMut(&mut String, Sink)) {
+    f(&mut req.path, Sink::Path);
+    req.headers.values_mut().for_each(|v| f(v, Sink::Header));
+    req.query.iter_mut().for_each(|(_, v)| f(v, Sink::Value));
     match &mut req.body {
-        Some(Body::Json(j)) => map_json_strings(j, f),
-        Some(Body::Form(form)) => form.iter_mut().for_each(|(_, v)| f(v)),
-        Some(Body::Text(t)) => f(t),
+        Some(Body::Json(j)) => map_json_strings(j, &mut |s| f(s, Sink::Value)),
+        Some(Body::Form(form)) => form.iter_mut().for_each(|(_, v)| f(v, Sink::Value)),
+        Some(Body::Text(t)) => f(t, Sink::Text),
         _ => {}
     }
+}
+
+/// Values shorter than this match only as a whole delimited token, never as a substring.
+fn is_short(raw: &str) -> bool {
+    raw.chars().count() < MIN_CORRELATED_CHARS
+}
+
+fn word_positions(s: &str, raw: &str) -> Vec<usize> {
+    s.match_indices(raw)
+        .filter(|(at, _)| {
+            let before = s[..*at].chars().next_back();
+            let after = s[*at + raw.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// True when `raw` occurs in `s`: anywhere for long values, as a word for short ones.
+fn contains_value(s: &str, raw: &str) -> bool {
+    if is_short(raw) {
+        !word_positions(s, raw).is_empty()
+    } else {
+        s.contains(raw)
+    }
+}
+
+fn replace_words(s: &str, raw: &str, repl: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for at in word_positions(s, raw) {
+        out.push_str(&s[last..at]);
+        out.push_str(repl);
+        last = at + raw.len();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// Replace `raw` in `s` by `repl` under the matching rule of `sink`. Returns whether it changed.
+fn replace_value(s: &mut String, raw: &str, repl: &str, sink: Sink) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let new = if !is_short(raw) {
+        if !s.contains(raw) {
+            return false;
+        }
+        replace_outside_placeholders(s, raw, repl)
+    } else {
+        match sink {
+            Sink::Value => {
+                if s != raw {
+                    return false;
+                }
+                repl.to_string()
+            }
+            Sink::Path => s.split('/').map(|seg| if seg == raw { repl } else { seg }).collect::<Vec<_>>().join("/"),
+            Sink::Header => {
+                let item = |x: &str| {
+                    let t = x.trim();
+                    if t == raw {
+                        x.replacen(t, repl, 1)
+                    } else {
+                        x.to_string()
+                    }
+                };
+                let mut out = String::new();
+                let mut cur = String::new();
+                for c in s.chars() {
+                    if c == ';' || c == ',' {
+                        out.push_str(&item(&cur));
+                        out.push(c);
+                        cur.clear();
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                out.push_str(&item(&cur));
+                out
+            }
+            Sink::Text => {
+                let mut out = String::with_capacity(s.len());
+                let mut last = 0;
+                for m in placeholder_re().find_iter(s) {
+                    out.push_str(&replace_words(&s[last..m.start()], raw, repl));
+                    out.push_str(m.as_str());
+                    last = m.end();
+                }
+                out.push_str(&replace_words(&s[last..], raw, repl));
+                out
+            }
+        }
+    };
+    if new == *s {
+        return false;
+    }
+    *s = new;
+    true
 }
 
 /// Replace `needle` everywhere in the request. Returns whether anything changed.
 fn substitute(req: &mut ExRequest, needle: &str, repl: &str) -> bool {
     let mut hit = false;
-    map_request_strings(req, &mut |s| {
-        if s.contains(needle) {
-            *s = s.replace(needle, repl);
-            hit = true;
-        }
-    });
+    map_request_strings(req, &mut |s, sink| hit |= replace_value(s, needle, repl, sink));
     hit
 }
 
@@ -280,12 +386,9 @@ impl ScrubEntry {
         Self { raw: raw.to_string(), placeholder: "<masked>".to_string(), kind: ScrubKind::Credential, response_only: true }
     }
 
-    fn short(&self) -> bool {
-        self.raw.chars().count() < MIN_SUBSTRING_CHARS
-    }
-
+    /// A response JSON string leaf holds the value: the whole leaf for short values.
     fn matches(&self, s: &str) -> bool {
-        if self.short() {
+        if is_short(&self.raw) {
             s == self.raw
         } else {
             s.contains(&self.raw)
@@ -326,15 +429,9 @@ fn replace_outside_placeholders(s: &str, raw: &str, repl: &str) -> String {
     out
 }
 
-fn scrub_string(s: &mut String, entries: &[&ScrubEntry]) {
+fn scrub_string(s: &mut String, entries: &[&ScrubEntry], sink: Sink) {
     for e in entries {
-        if e.short() {
-            if *s == e.raw {
-                *s = e.placeholder.clone();
-            }
-        } else if s.contains(&e.raw) {
-            *s = replace_outside_placeholders(s, &e.raw, &e.placeholder);
-        }
+        replace_value(s, &e.raw, &e.placeholder, sink);
     }
 }
 
@@ -426,7 +523,7 @@ fn multipart_parts<'a>(content_type: &str, text: &'a str) -> Vec<(&'a str, &'a s
 
 /// True when a non-file part value holds `value`.
 fn multipart_values_contain(content_type: &str, text: &str, value: &str) -> bool {
-    multipart_parts(content_type, text).into_iter().any(|(head, body)| !head.to_ascii_lowercase().contains("filename=") && body.contains(value))
+    multipart_parts(content_type, text).into_iter().any(|(head, body)| !head.to_ascii_lowercase().contains("filename=") && contains_value(body, value))
 }
 
 const MULTIPART_REUSE: &str = "multipart part reuses a recorded value; correlation inside multipart is not supported";
@@ -450,7 +547,7 @@ fn multipart_problem(content_type: &str, text: &str, scrub: &[ScrubEntry], reuse
             }
         }
         // Every scrub value, response-side or request-side, as a substring of the part.
-        if scrub.iter().any(|e| body.contains(&e.raw)) {
+        if scrub.iter().any(|e| contains_value(body, &e.raw) || contains_value(head, &e.raw)) {
             return Some("a part holds a value replaced elsewhere in the import".to_string());
         }
     }
@@ -709,7 +806,7 @@ fn secret_placeholders(work: &[Work]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for w in work {
         let mut req = w.ex.request.clone();
-        map_request_strings(&mut req, &mut |s| {
+        map_request_strings(&mut req, &mut |s, _| {
             for c in re.captures_iter(s) {
                 if !names.contains(&c[1].to_string()) {
                     names.push(c[1].to_string());
@@ -758,6 +855,36 @@ fn drop_jar_cookies(headers: &mut BTreeMap<String, String>, jar: &BTreeSet<Strin
     } else {
         headers.insert("cookie".to_string(), kept.join("; "));
     }
+}
+
+/// Hints for the placeholders that stand for one value rather than a whole header, so following
+/// the hint for the header alone would still fail at replay.
+fn value_placeholder_hints(work: &[Work]) -> Vec<UnresolvedHint> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\$\{secret:(AUTHORIZATION_TOKEN|COOKIE_[A-Z0-9_]+)\}").expect("static regex"));
+    let mut hints: Vec<UnresolvedHint> = Vec::new();
+    for w in work {
+        let mut req = w.ex.request.clone();
+        map_request_strings(&mut req, &mut |s, _| {
+            for c in re.captures_iter(s) {
+                let name = c[1].to_string();
+                if hints.iter().any(|h| h.exchange == w.ex.id && h.placeholder == name) {
+                    continue;
+                }
+                let what = if name == "AUTHORIZATION_TOKEN" {
+                    "the bearer token without the scheme (the part after `Bearer `)".to_string()
+                } else {
+                    format!("the value of the `{}` cookie (the part after `=`)", name.trim_start_matches("COOKIE_").to_ascii_lowercase())
+                };
+                hints.push(UnresolvedHint {
+                    exchange: w.ex.id.clone(),
+                    placeholder: name.clone(),
+                    hint: format!("set RECAST_SECRET_{name} to {what}, or add {name} to .recast/secrets.local.env"),
+                });
+            }
+        });
+    }
+    hints
 }
 
 fn unresolved_hint(id: &str, placeholder: &str) -> UnresolvedHint {
@@ -941,7 +1068,7 @@ fn finish_expect(w: &mut Work, ids: &[String], text_entries: &[&ScrubEntry], rec
         (Kind::Text, _) => {
             let original = String::from_utf8_lossy(&w.body).into_owned();
             let mut text = original.clone();
-            scrub_string(&mut text, text_entries);
+            scrub_string(&mut text, text_entries, Sink::Text);
             if text == original {
                 Some(ExpectBody { text: Some(text), ..ExpectBody::default() })
             } else {
@@ -1000,7 +1127,7 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
     }
     for (i, w) in work.iter_mut().enumerate() {
         let entries = sorted_entries(&scrub, &|e| e.applies_to_request(i));
-        map_request_strings(&mut w.ex.request, &mut |s| scrub_string(s, &entries));
+        map_request_strings(&mut w.ex.request, &mut |s, sink| scrub_string(s, &entries, sink));
     }
 
     let mut restart = false;
@@ -1041,6 +1168,7 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
         report.unresolved_credentials.push(ids[i].clone());
         report.unresolved_credential_hints.push(unresolved_hint(&ids[i], &name));
     }
+    report.unresolved_credential_hints.extend(value_placeholder_hints(&work));
     report.kept = work.len();
     report.placeholders = secret_placeholders(&work);
     let file = ExchangeFile { schema_version: 1, recorded_origins: opts.origins.clone(), exchanges: work.into_iter().map(|w| w.ex).collect() };

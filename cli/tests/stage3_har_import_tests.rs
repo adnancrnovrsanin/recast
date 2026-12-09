@@ -314,20 +314,20 @@ fn replaced_values_are_scrubbed_from_every_sink() {
     let form = json!([{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}]);
     let (file, rep) = import_entries(vec![
         har_entry(
-            "POST", "/signup", ct, Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "application/json",
-            r#"{"echo":"hunter2-secret","accessToken":"tok-AAAAAAAAAAAAAAAA","again":"tok-AAAAAAAAAAAAAAAA"}"#,
+            "POST", "/signup", ct, Some(("application/json", r#"{"password":"hunter2-secret1"}"#)), 200, "application/json",
+            r#"{"echo":"hunter2-secret1","accessToken":"tok-AAAAAAAAAAAAAAAA","again":"tok-AAAAAAAAAAAAAAAA"}"#,
         ),
         har_entry(
             "GET", "/me", json!([{"name": "Authorization", "value": "Bearer tok-AAAAAAAAAAAAAAAA"}]), None, 200, "application/json",
-            r#"{"auth":"Bearer tok-AAAAAAAAAAAAAAAA","note":"pw is hunter2-secret"}"#,
+            r#"{"auth":"Bearer tok-AAAAAAAAAAAAAAAA","note":"hunter2-secret1"}"#,
         ),
         har_entry("GET", "/whoami", json!([{"name": "Authorization", "value": "Bearer external-bearer-zzz"}]), None, 200, "text/plain", "you are external-bearer-zzz"),
         har_entry(
-            "POST", "/confirm", form, Some(("application/x-www-form-urlencoded", "password_confirmation=hunter2-secret&qty=2")), 200, "text/xml",
-            "<r>hunter2-secret</r>",
+            "POST", "/confirm", form, Some(("application/x-www-form-urlencoded", "password_confirmation=hunter2-secret1&qty=2")), 200, "text/xml",
+            "<r>hunter2-secret1</r>",
         ),
     ]);
-    assert_absent(&file, &rep, &["hunter2-secret", "tok-AAAAAAAAAAAAAAAA", "external-bearer-zzz"]);
+    assert_absent(&file, &rep, &["hunter2-secret1", "tok-AAAAAAAAAAAAAAAA", "external-bearer-zzz"]);
     let signup = &file.exchanges[0];
     let body = signup.expect.body.as_ref().unwrap().json.as_ref().unwrap();
     assert_eq!((body["echo"].as_str(), body["again"].as_str(), body["accessToken"].as_str()), (Some("<masked>"), Some("<masked>"), Some("<masked>")));
@@ -560,8 +560,8 @@ fn cookie_values_and_bearer_tokens_get_their_own_placeholders() {
 #[test]
 fn scrubbed_text_expectations_become_text_contains_or_weak() {
     let (file, rep) = import_entries(vec![
-        har_entry("POST", "/login", json!([]), Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "text/plain", "welcome back, hunter2-secret, enjoy your stay"),
-        har_entry("POST", "/login2", json!([]), Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "text/plain", "hi hunter2-secret"),
+        har_entry("POST", "/login", json!([]), Some(("application/json", r#"{"password":"hunter2-secret1"}"#)), 200, "text/plain", "welcome back, hunter2-secret1, enjoy your stay"),
+        har_entry("POST", "/login2", json!([]), Some(("application/json", r#"{"password":"hunter2-secret1"}"#)), 200, "text/plain", "hi hunter2-secret1"),
         har_entry("GET", "/plain", json!([]), None, 200, "text/plain", "nothing replaced here"),
     ]);
     let first = &file.exchanges[0];
@@ -572,4 +572,62 @@ fn scrubbed_text_expectations_become_text_contains_or_weak() {
     let second = &file.exchanges[1];
     assert!(second.weak && second.expect.body.is_none() && rep.weak.contains(&second.id));
     assert_eq!(file.exchanges[2].expect.body.as_ref().unwrap().text.as_deref(), Some("nothing replaced here"));
+}
+
+// ---- fix round 3 ----
+
+#[test]
+fn short_values_match_only_as_whole_delimited_tokens() {
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry("GET", "/config", json!([]), None, 200, "application/json", r#"{"api_key":"test","user":{"password":"none"},"label":"the test run"}"#),
+        har_entry("GET", "/tests/latest", json!([]), None, 200, "application/json", "{}"),
+        har_entry("POST", "/nonexistent", ct.clone(), Some(("application/json", r#"{"note":"latest none-of-it","name":"contest","word":"test"}"#)), 200, "text/plain", "a contest, test and none of it"),
+        har_entry("GET", "/items", json!([{"name": "X-Flag", "value": "test"}, {"name": "X-List", "value": "a; test, b"}]), None, 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges[1].request.path, "/tests/latest");
+    assert_eq!(file.exchanges[2].request.path, "/nonexistent");
+    assert_eq!(file.exchanges[1].id, "x002-get-latest");
+    assert_eq!(
+        file.exchanges[2].request.body,
+        Some(Body::Json(json!({"note": "latest none-of-it", "name": "contest", "word": "${api_key}"})))
+    );
+    assert_eq!(file.exchanges[3].request.headers.get("x-flag").map(String::as_str), Some("${api_key}"));
+    assert_eq!(file.exchanges[3].request.headers.get("x-list").map(String::as_str), Some("a; ${api_key}, b"));
+    // Response side: the whole leaf is masked, a longer leaf that merely contains the word is not.
+    let body = file.exchanges[0].expect.body.as_ref().unwrap().json.as_ref().unwrap();
+    assert_eq!((body["api_key"].as_str(), body["user"]["password"].as_str(), body["label"].as_str()), (Some("<masked>"), Some("<masked>"), Some("the test run")));
+    // Free text: whole words only.
+    let text = file.exchanges[2].expect.body.as_ref().unwrap();
+    assert!(text.text.is_none() && text.text_contains.iter().any(|t| t.contains("a contest,")), "{text:?}");
+    let _ = rep;
+}
+
+#[test]
+fn value_placeholders_get_their_own_hints() {
+    let (_, rep) = import_entries(vec![
+        har_entry(
+            "GET", "/tokens/ext-token-abcdef", json!([{"name": "Authorization", "value": "Bearer ext-token-abcdef"}, {"name": "Cookie", "value": "sid=sessionvalue99"}, {"name": "X-Echo", "value": "sessionvalue99"}]),
+            None, 200, "application/json", "{}",
+        ),
+    ]);
+    let find = |p: &str| rep.unresolved_credential_hints.iter().find(|h| h.placeholder == p).unwrap_or_else(|| panic!("no hint for {p}"));
+    assert!(find("AUTHORIZATION").hint.contains("RECAST_SECRET_AUTHORIZATION"));
+    let token = find("AUTHORIZATION_TOKEN");
+    assert_eq!(token.exchange, "x001-get-secret-authorization-token");
+    assert!(token.hint.contains("RECAST_SECRET_AUTHORIZATION_TOKEN") && token.hint.contains("without the scheme"));
+    let cookie = find("COOKIE_SID");
+    assert!(cookie.hint.contains("RECAST_SECRET_COOKIE_SID") && cookie.hint.contains("value of the `sid` cookie"));
+}
+
+#[test]
+fn multipart_part_headers_are_searched_for_secrets() {
+    let body = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"report-final-v2.pdf\"\r\n\r\nPDF\r\n--B--\r\n";
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", json!([]), Some(("application/json", r#"{"password":"report-final-v2"}"#)), 200, "application/json", "{}"),
+        har_entry("POST", "/upload", mp_headers(), Some((MP, body)), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges.len(), 1);
+    assert_eq!(rep.dropped_multipart, vec!["POST /upload: a part holds a value replaced elsewhere in the import".to_string()]);
+    assert_absent(&file, &rep, &["report-final-v2"]);
 }
