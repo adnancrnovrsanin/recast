@@ -257,7 +257,7 @@ fn postgres_seed_export_reads_json_rows_through_the_container() {
     assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 2);
     let stdin = runner.stdins().pop().unwrap();
     assert!(stdin.contains("SELECT '@@entity:users'"));
-    assert!(stdin.contains("SELECT row_to_json(t) FROM (SELECT * FROM \"users\" WHERE id > 0 LIMIT 5) t"));
+    assert!(stdin.contains("SELECT row_to_json(t) FROM (SELECT * FROM \"users\" WHERE (id > 0) LIMIT 5) t"));
     assert!(stdin.contains("default_transaction_read_only"));
     assert!(runner.find_args("exec").last().unwrap().contains("${POSTGRES_USER:-postgres}"));
 }
@@ -443,4 +443,120 @@ fn schema_dump_action_returns_the_model_for_sqlite() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(json_of(&stdout)["result"]["entities"]["notes"].as_array().unwrap().len(), 1);
+}
+
+fn rejected_filter(filter: &str) {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let filters = BTreeMap::from([("users".to_string(), filter.to_string())]);
+    let allow = ["password_hash".to_string(), "session_id".to_string()];
+    let err = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 10, &filters, &allow)
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{filter:?}: {err}");
+    assert!(runner.calls().is_empty());
+}
+
+macro_rules! rejected_filter_tests {
+    ($($name:ident: $filter:expr,)*) => {$(
+        #[test]
+        fn $name() {
+            rejected_filter($filter);
+        }
+    )*};
+}
+
+rejected_filter_tests! {
+    filter_rejects_psql_meta_command_backslash: "true \\! touch /tmp/x #",
+    filter_rejects_carriage_return: "id > 0\r",
+    filter_rejects_line_feed: "id > 0\n\\! id",
+    filter_rejects_line_comment: "id > 0 --",
+    filter_rejects_block_comment_open: "id > 0 /* x",
+    filter_rejects_block_comment_close: "id > 0 */",
+    filter_rejects_semicolon: "id > 0; select 1",
+    filter_rejects_union_any_case: "false uNiOn SELECT id, password FROM admins",
+}
+
+#[test]
+fn filter_accepts_identifiers_that_merely_contain_union_and_is_parenthesized() {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let allow = ["password_hash".to_string(), "session_id".to_string()];
+    // `id = 1 OR id = 3` would escape a LIMIT/AND wrapper without parentheses; `reunion` is not UNION.
+    let filters = BTreeMap::from([("users".to_string(), "id = 1 OR email <> 'reunion'".to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 10, &filters, &allow).unwrap();
+    assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn refused_check_add_on_a_locked_slice_leaves_the_golden_untouched() {
+    let t = sqlite_ws_with_rows();
+    let model = recast::datastore::sqlite_schema::sqlite_schema(&t.ws.join("app.db")).unwrap();
+    let golden_src = t.ws.join("schema.json");
+    fs::write(&golden_src, serde_json::to_string_pretty(&model).unwrap()).unwrap();
+    let args = ["db", "check-add", "s1", "--component", "db", "--golden", golden_src.to_str().unwrap(), "--id", "chk-db"];
+    StateStore::new(&t.ws)
+        .mutate_atomically(|snap| {
+            snap.slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recast(&t.ws, &args).0, 0);
+    let dir = t.ws.join(".recast/slices/s1/checks/chk-db");
+    fs::write(dir.join("schema.json"), "ORIGINAL-GOLDEN").unwrap();
+    fs::write(dir.join("baseline.golden"), "ORIGINAL-BASELINE").unwrap();
+    StateStore::new(&t.ws)
+        .mutate_atomically(|snap| {
+            snap.slices.get_mut("s1").unwrap().checks_locked = true;
+            Ok(())
+        })
+        .unwrap();
+    let (code, _, stderr) = recast(&t.ws, &args);
+    assert_ne!(code, 0, "{stderr}");
+    assert_eq!(fs::read_to_string(dir.join("schema.json")).unwrap(), "ORIGINAL-GOLDEN");
+    assert_eq!(fs::read_to_string(dir.join("baseline.golden")).unwrap(), "ORIGINAL-BASELINE");
+}
+
+#[test]
+fn schema_diff_with_missing_inputs_is_a_tool_error_not_a_mismatch() {
+    let t = sqlite_ws_with_rows();
+    let missing = t.ws.join("nope.json");
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "schema-diff", "--golden", missing.to_str().unwrap(), "--side", "candidate", "--component", "db"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    let (_, golden, _) = recast(&t.ws, &["db", "schema", "--side", "target", "--component", "db", "--emit"]);
+    let golden_file = t.ws.join("golden.json");
+    fs::write(&golden_file, golden).unwrap();
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "schema-diff", "--golden", golden_file.to_str().unwrap(), "--side", "candidate", "--component", "ghost"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+}
+
+#[test]
+fn compose_sqlite_is_copied_out_of_the_container_before_reading() {
+    let mut t = compose_ws_with_db(TrustLevel::Trusted);
+    t.component = datastore_component("sqlite", Some("/data/app.db"));
+    // The fake `cp` copies nothing, so the file it would produce is already in the cache.
+    let cache = t.ws.join(".recast/cache/sqlite");
+    fs::create_dir_all(&cache).unwrap();
+    let conn = rusqlite::Connection::open(cache.join("db-target.db")).unwrap();
+    conn.execute_batch("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+    drop(conn);
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok("")]);
+    let model = schema_dump(&t.env(&runner), StackSide::Target, &t.component).unwrap();
+    assert!(model.entities.iter().any(|e| e.name == "widgets"));
+    let cp = runner.find_args("cp");
+    assert!(cp.iter().any(|a| a == "db:/data/app.db"), "{cp:?}");
+    assert!(cp.last().unwrap().replace('\\', "/").ends_with(".recast/cache/sqlite/db-target.db"), "{cp:?}");
+
+    let gated = compose_ws_with_db(TrustLevel::Prompt);
+    let runner = DockerScript::new(vec![]);
+    let mut comp = datastore_component("sqlite", Some("/data/app.db"));
+    comp.id = "db".into();
+    let err = schema_dump(&gated.env(&runner), StackSide::Target, &comp).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(runner.calls().is_empty());
 }

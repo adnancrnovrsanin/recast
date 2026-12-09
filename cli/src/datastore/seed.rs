@@ -34,6 +34,33 @@ fn schema_invalid(message: String) -> RecastError {
     RecastError::SchemaInvalid { message }
 }
 
+/// A filter is one SQL boolean expression: no statement separators, comments, client
+/// meta-commands (backslash), line breaks, or `UNION` (which could read fields the secret gate never saw).
+fn forbidden_filter_token(filter: &str) -> Option<&'static str> {
+    for (token, label) in [
+        (";", "';'"),
+        ("\\", "a backslash"),
+        ("\r", "a line break"),
+        ("\n", "a line break"),
+        ("--", "'--'"),
+        ("/*", "'/*'"),
+        ("*/", "'*/'"),
+    ] {
+        if filter.contains(token) {
+            return Some(label);
+        }
+    }
+    let lower = filter.to_ascii_lowercase();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    lower
+        .match_indices("union")
+        .any(|(i, w)| {
+            !lower[..i].chars().next_back().is_some_and(is_word)
+                && !lower[i + w.len()..].chars().next().is_some_and(is_word)
+        })
+        .then_some("the word UNION")
+}
+
 fn validate(entities: &[String], limit: usize, filters: &BTreeMap<String, String>) -> Result<()> {
     if entities.is_empty() {
         return Err(schema_invalid("seed export needs at least one entity".to_string()));
@@ -48,8 +75,8 @@ fn validate(entities: &[String], limit: usize, filters: &BTreeMap<String, String
         if !entities.contains(entity) {
             return Err(schema_invalid(format!("--where names entity '{entity}', which is not in --entities")));
         }
-        if filter.contains(';') {
-            return Err(schema_invalid(format!("the filter for '{entity}' must not contain ';'")));
+        if let Some(token) = forbidden_filter_token(filter) {
+            return Err(schema_invalid(format!("the filter for '{entity}' must not contain {token}")));
         }
     }
     Ok(())
@@ -72,7 +99,7 @@ fn sqlite_value(value: ValueRef<'_>) -> Value {
 fn sqlite_rows(path: &Path, entity: &str, filter: Option<&String>, limit: usize) -> Result<Vec<Value>> {
     let tool = |e: rusqlite::Error| RecastError::ToolError { tool: "sqlite".to_string(), message: e.to_string() };
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(tool)?;
-    let where_clause = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+    let where_clause = filter.map(|f| format!(" WHERE ({f})")).unwrap_or_default();
     let mut stmt = conn.prepare(&format!("SELECT * FROM \"{entity}\"{where_clause} LIMIT {limit}")).map_err(tool)?;
     let names: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
     let rows = stmt
@@ -98,7 +125,7 @@ fn live_statements(engine: Engine, entities: &[(&Entity, Option<&String>)], limi
     };
     for (entity, filter) in entities {
         let name = &entity.name;
-        let where_clause = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        let where_clause = filter.map(|f| format!(" WHERE ({f})")).unwrap_or_default();
         sql.push_str(&format!("SELECT '{ENTITY_MARKER}{name}';\n"));
         if engine == Engine::Mysql {
             let pairs: Vec<String> = entity

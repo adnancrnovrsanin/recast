@@ -232,9 +232,17 @@ fn cmd_schema(store: &StateStore, args: DbSchemaArgs) -> Result<CommandOutput> {
     Ok(CommandOutput::ok(json, human))
 }
 
+/// Inside a check, a missing input is a tool error (exit 2), not a parity mismatch (exit 1).
+fn input_error(err: RecastError) -> RecastError {
+    match err {
+        RecastError::NotFound { message } => RecastError::SchemaInvalid { message },
+        other => other,
+    }
+}
+
 fn cmd_schema_diff(store: &StateStore, args: DbSchemaDiffArgs) -> Result<CommandOutput> {
-    let golden = read_golden(&args.golden)?;
-    let component = find_component(store, &args.component)?;
+    let golden = read_golden(&args.golden).map_err(input_error)?;
+    let component = find_component(store, &args.component).map_err(input_error)?;
     let side = side_of(args.side);
     let actual = with_env(store, args.confirm_target_exec, |env| schema_dump(env, side, &component))?;
     let differences = diff_schema(&golden, &actual, args.level.into());
@@ -268,11 +276,9 @@ fn cmd_check_add(store: &StateStore, args: DbCheckAddArgs) -> Result<CommandOutp
     validate_safe_id(&id)?;
 
     let dir = store.slice_dir(&args.slice)?.join("checks").join(&id);
-    fs::create_dir_all(&dir)?;
     let relative_dir = format!(".recast/slices/{}/checks/{id}", args.slice);
     let copied = format!("{relative_dir}/schema.json");
-    fs::copy(&args.golden, dir.join("schema.json"))?;
-    write_file(&dir.join("baseline.golden"), &canonical_text(&golden)?)?;
+    let baseline = canonical_text(&golden)?;
 
     let strings = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
     let command = strings(&[
@@ -290,7 +296,13 @@ fn cmd_check_add(store: &StateStore, args: DbCheckAddArgs) -> Result<CommandOutp
         timeout_secs: CHECK_TIMEOUT_SECS,
         ui: None,
     };
-    store.mutate_atomically(|snap| workflow_engine::add_slice_check(&mut snap.slices, &args.slice, spec.clone()))?;
+    // The lock and duplicate-id checks run first; the files are written only once the check is accepted.
+    store.mutate_atomically(|snap| {
+        workflow_engine::add_slice_check(&mut snap.slices, &args.slice, spec.clone())?;
+        fs::create_dir_all(&dir)?;
+        fs::copy(&args.golden, dir.join("schema.json"))?;
+        write_file(&dir.join("baseline.golden"), &baseline)
+    })?;
     let human = format!("Recorded schema check '{id}' on slice '{}' ({} level).", args.slice, args.level.as_str());
     Ok(CommandOutput::ok(json!({"ok": true, "slice": args.slice, "check": spec}), human))
 }

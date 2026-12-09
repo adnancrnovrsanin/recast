@@ -16,7 +16,7 @@ use super::sqlite_schema::sqlite_schema;
 use crate::check_runner::{CommandOutput, CommandRequest, CommandRunner};
 use crate::docker_io::DockerCli;
 use crate::error::{RecastError, Result};
-use crate::schema::component::ComponentRecord;
+use crate::schema::component::{ComponentRecord, OriginKind};
 use crate::schema::stack::{StackKind, StackSide};
 use crate::stacks::{compose_invocation, resolve, StackEnv, StackOp};
 
@@ -459,6 +459,44 @@ fn sqlite_path(env: &StackEnv, component: &ComponentRecord) -> Result<PathBuf> {
     Ok(if path.is_absolute() { path.to_path_buf() } else { env.store.root().join(path) })
 }
 
+/// The SQLite file to read. For a Component on a Compose Stack, `datastore.path` is a container
+/// path: the file is copied out through `compose_cp` (Trust-gated like any dump) into
+/// `.recast/cache/sqlite/<component>-<side>.db`. Command Stacks, source origins, and workspaces
+/// without a Stack read the host path directly.
+fn sqlite_file_for(env: &StackEnv, side: StackSide, component: &ComponentRecord, op: &str) -> Result<PathBuf> {
+    let on_compose = env.project.stacks.get(side).is_some_and(|c| c.kind == StackKind::Compose)
+        && component.origin.kind != OriginKind::SourceDir;
+    if !on_compose {
+        return sqlite_path(env, component);
+    }
+    let container_path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).ok_or_else(|| {
+        RecastError::SchemaInvalid {
+            message: format!(
+                "component '{0}' has no SQLite path; run recast component set {0} --sqlite-path <file>",
+                component.id
+            ),
+        }
+    })?;
+    resolve(env, side, op, true)?;
+    let (docker, project, files, env_file) = compose_invocation(env, side, StackOp::Snapshot)?;
+    let service = component.origin.compose_service.clone().unwrap_or_else(|| component.id.clone());
+    let dest = env
+        .store
+        .recast_dir()
+        .join("cache")
+        .join("sqlite")
+        .join(format!("{}-{}.db", component.id, side.as_str()));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let from = format!("{service}:{container_path}");
+    let out = docker.compose_cp(&project, &files, env_file.as_deref(), &from, &dest.to_string_lossy())?;
+    if out.exit_code != 0 {
+        return Err(tool_failure("docker", "copying the SQLite file out of the container", &out, &[]));
+    }
+    Ok(dest)
+}
+
 fn redact(text: &str, secrets: &[String]) -> String {
     secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |acc, s| acc.replace(s.as_str(), "***"))
 }
@@ -497,7 +535,7 @@ impl<'a> Live<'a> {
     pub(crate) fn open(env: &StackEnv<'a>, side: StackSide, component: &ComponentRecord, op: &str) -> Result<Self> {
         let engine = engine_of(component)?;
         if engine == Engine::Sqlite {
-            return Ok(Self { engine, link: Link::Sqlite(sqlite_path(env, component)?) });
+            return Ok(Self { engine, link: Link::Sqlite(sqlite_file_for(env, side, component, op)?) });
         }
         let config = resolve(env, side, op, true)?;
         let link = match config.kind {
