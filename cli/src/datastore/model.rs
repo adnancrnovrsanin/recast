@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::{RecastError, Result};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TypeFamily {
@@ -112,6 +114,28 @@ impl SchemaModel {
 
 pub fn without_engine_detail(m: &SchemaModel) -> SchemaModel {
     SchemaModel { engine_detail: None, ..m.clone() }
+}
+
+/// The canonical text of a schema: pretty JSON without `confidence` or `engine_detail` and without
+/// a trailing newline. `db schema --emit`, golden files, and `baseline.golden` all use it.
+pub fn canonical_text(m: &SchemaModel) -> Result<String> {
+    let mut value = serde_json::to_value(m)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("confidence");
+        map.remove("engine_detail");
+    }
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// Parses a golden schema file: a full model or the canonical text (which has no `confidence`).
+pub fn parse_golden(text: &str) -> Result<SchemaModel> {
+    let mut value: Value = serde_json::from_str(text)
+        .map_err(|e| RecastError::SchemaInvalid { message: format!("golden schema is not valid JSON: {e}") })?;
+    if let Some(map) = value.as_object_mut() {
+        map.entry("confidence").or_insert_with(|| Value::String("file".to_string()));
+    }
+    serde_json::from_value(value)
+        .map_err(|e| RecastError::SchemaInvalid { message: format!("golden schema is not a schema model: {e}") })
 }
 
 /// Maps a SQL type name to its family. Case-insensitive; parameters are ignored.

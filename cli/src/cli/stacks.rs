@@ -148,7 +148,7 @@ pub struct StackSetArgs {
     pub argv: Vec<String>,
 }
 
-fn side_of(arg: SideArg) -> StackSide {
+pub(super) fn side_of(arg: SideArg) -> StackSide {
     match arg {
         SideArg::Target => StackSide::Target,
         SideArg::Candidate => StackSide::Candidate,

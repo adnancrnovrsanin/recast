@@ -1,0 +1,22 @@
+@@columns
+shop	users	id	int	int(11)	NO	nextval(auto_increment)	1
+shop	users	email	varchar	varchar(255)	NO		2
+shop	orders	id	bigint	bigint(20)	NO		1
+shop	orders	user_id	int	int(11)	YES		2
+shop	orders	total	decimal	decimal(10,2)	YES		3
+shop	orders	status	varchar	varchar(16)	NO	'open'	4
+shop	order_totals	user_id	int	int(11)	YES		1
+shop	order_totals	total	decimal	decimal(10,2)	YES		2
+@@constraints
+shop	users	PRIMARY	PRIMARY KEY	id	1
+shop	users	email	UNIQUE	email	1
+shop	orders	PRIMARY	PRIMARY KEY	id	1
+shop	orders	orders_user_fk	FOREIGN KEY	user_id	1	users	id
+@@indexes
+shop	users	PRIMARY	UNIQUE (id)
+shop	users	email	UNIQUE (email)
+shop	orders	PRIMARY	UNIQUE (id)
+shop	orders	idx_orders_user	(user_id)
+@@enums
+@@views
+shop	order_totals

@@ -1,0 +1,24 @@
+@@columns
+public	users	id	integer	int4	NO	nextval('users_id_seq'::regclass)	1
+public	users	email	character varying	varchar	NO		2
+public	orders	id	bigint	int8	NO		1
+public	orders	user_id	integer	int4	YES		2
+public	orders	total	numeric	numeric	YES		3
+public	orders	status	USER-DEFINED	order_status	NO	'open'::order_status	4
+public	order_totals	user_id	integer	int4	YES		1
+public	order_totals	total	numeric	numeric	YES		2
+@@constraints
+public	users	users_pkey	PRIMARY KEY	id	1
+public	users	users_email_key	UNIQUE	email	1
+public	orders	orders_pkey	PRIMARY KEY	id	1
+public	orders	orders_user_id_fkey	FOREIGN KEY	user_id	1	users	id
+@@indexes
+public	users	users_pkey	CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)
+public	users	users_email_key	CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)
+public	orders	orders_pkey	CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)
+public	orders	idx_orders_user	CREATE INDEX idx_orders_user ON public.orders USING btree (user_id)
+@@enums
+order_status	open
+order_status	closed
+@@views
+public	order_totals

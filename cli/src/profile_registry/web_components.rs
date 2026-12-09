@@ -1,5 +1,6 @@
 //! `web:*` Component Subprofile adapters: static source actions over a `Component`'s artifact root.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -11,10 +12,17 @@ use crate::components::inventory::{
 };
 use crate::components::scope::{artifact_root, resolve_component};
 use crate::datastore::declarative::{parse_prisma, parse_rails_schema, parse_sql_ddl, parse_sql_migrations};
+use crate::datastore::live::schema_dump;
+use crate::datastore::seed::seed_export;
 use crate::datastore::sqlite_schema::sqlite_schema;
 use crate::error::{RecastError, Result};
 use crate::schema::component::ComponentRecord;
 use crate::schema::recon::{SubsystemSummary, TriageResult};
+use crate::schema::stack::StackSide;
+use crate::stacks::health::UreqHealthProbe;
+use crate::stacks::process::OsProcessLauncher;
+use crate::stacks::StackEnv;
+use crate::state_store::StateStore;
 use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
 use crate::triage::triage_target;
 
@@ -59,6 +67,8 @@ const DATASTORE: &[&str] = &[
     "api_contract_inspect",
     "schema_from_declarative",
     "sqlite_schema",
+    "schema_dump",
+    "seed_export",
 ];
 const BUILD: &[&str] = &[
     "source_inventory",
@@ -121,6 +131,12 @@ impl ProfileAdapter for WebComponentAdapter {
             return compare_endpoints(&params, ctx);
         }
         let component = resolve_component(ctx, &params, self.key)?;
+        // Live dumps read the running datastore, so they need no source root.
+        match action {
+            "schema_dump" => return dump_action(&component, &params, ctx),
+            "seed_export" => return seed_action(&component, &params, ctx),
+            _ => {}
+        }
         let root = artifact_root(&component)?;
         match action {
             "source_inventory" => source_inventory(&root),
@@ -225,6 +241,73 @@ fn schema_action(
         "schema": model,
         "vault_artifacts": [artifact],
     }))
+}
+
+fn side_param(map: &serde_json::Map<String, Value>) -> Result<StackSide> {
+    match map.get("side").and_then(Value::as_str).unwrap_or("target") {
+        "target" => Ok(StackSide::Target),
+        "candidate" => Ok(StackSide::Candidate),
+        other => Err(RecastError::SchemaInvalid {
+            message: format!("parameter 'side' must be target or candidate, got '{other}'"),
+        }),
+    }
+}
+
+fn string_list(map: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    let invalid = || RecastError::SchemaInvalid { message: format!("parameter '{key}' must be a list of strings") };
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(items)) => {
+            items.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(invalid)).collect()
+        }
+        Some(_) => Err(invalid()),
+    }
+}
+
+/// Runs `f` with a `StackEnv` over the workspace; the Trust gate runs inside the datastore code.
+fn with_stack_env<T>(ctx: &ActionContext<'_>, f: impl FnOnce(&StackEnv) -> Result<T>) -> Result<T> {
+    let store = StateStore::new(ctx.workspace_root);
+    let env = StackEnv {
+        store: &store,
+        project: ctx.project,
+        runner: ctx.runner,
+        launcher: &OsProcessLauncher,
+        health: &UreqHealthProbe,
+        confirmation: ctx.confirmation,
+    };
+    f(&env)
+}
+
+fn dump_action(component: &ComponentRecord, params: &Value, ctx: &ActionContext<'_>) -> Result<Value> {
+    let map = params.as_object().cloned().unwrap_or_default();
+    let side = side_param(&map)?;
+    let model = with_stack_env(ctx, |env| schema_dump(env, side, component))?;
+    Ok(json!({
+        "side": side.as_str(),
+        "confidence": model.confidence,
+        "entity_count": model.entities.len(),
+        "schema": model,
+    }))
+}
+
+fn seed_action(component: &ComponentRecord, params: &Value, ctx: &ActionContext<'_>) -> Result<Value> {
+    let map = params.as_object().cloned().unwrap_or_default();
+    let side = side_param(&map)?;
+    let entities = string_list(&map, "entities")?;
+    let allow = string_list(&map, "allow_fields")?;
+    let limit = optional_pos_usize(&map, "limit")?.unwrap_or(100);
+    let invalid_where = || RecastError::SchemaInvalid {
+        message: "parameter 'where' must map entity names to filter strings".to_string(),
+    };
+    let filters: BTreeMap<String, String> = match map.get("where") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(k, v)| v.as_str().map(|f| (k.clone(), f.to_string())).ok_or_else(invalid_where))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(invalid_where()),
+    };
+    with_stack_env(ctx, |env| seed_export(env, side, component, &entities, limit, &filters, &allow))
 }
 
 /// Turns a nested relative path into a single vault filename segment.

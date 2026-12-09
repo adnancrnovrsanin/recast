@@ -1,4 +1,5 @@
 pub mod components;
+pub mod db;
 pub mod stacks;
 pub mod tools;
 pub mod workflow;
@@ -111,6 +112,12 @@ pub enum Commands {
         command: stacks::StackCommands,
     },
 
+    /// Dump, diff, and seed-export datastore schemas
+    Db {
+        #[command(subcommand)]
+        command: db::DbCommands,
+    },
+
     /// Invoke a ProfileAdapter tool action (trust-gated for dynamic execution)
     Tool(tools::ToolArgs),
 }
@@ -119,6 +126,8 @@ pub(crate) struct CommandOutput {
     pub exit_code: i32,
     pub json: Value,
     pub human: String,
+    /// Text printed to stdout exactly as given, instead of `human` or the JSON envelope.
+    pub raw: Option<String>,
 }
 
 impl CommandOutput {
@@ -127,7 +136,13 @@ impl CommandOutput {
             exit_code: 0,
             json,
             human: human.into(),
+            raw: None,
         }
+    }
+
+    /// Output printed verbatim (no trailing newline added), e.g. `db schema --emit`.
+    pub fn raw(text: String) -> Self {
+        Self { exit_code: 0, json: Value::Null, human: String::new(), raw: Some(text) }
     }
 }
 
@@ -157,6 +172,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Ghidra { command } => tools::cmd_ghidra(&store, command),
         Commands::Component { command } => components::cmd_component(&store, command),
         Commands::Stack { command } => stacks::cmd_stack(&store, command),
+        Commands::Db { command } => db::cmd_db(&store, command),
         Commands::Tool(args) => tools::cmd_tool(&store, args),
         Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
@@ -230,7 +246,10 @@ pub fn run_from_env() -> i32 {
 
     match dispatch(cli) {
         Ok(out) => {
-            if json_mode {
+            if let Some(raw) = &out.raw {
+                print!("{raw}");
+                let _ = std::io::stdout().flush();
+            } else if json_mode {
                 emit_json(&out.json);
             } else if out.exit_code == 0 {
                 println!("{}", out.human);

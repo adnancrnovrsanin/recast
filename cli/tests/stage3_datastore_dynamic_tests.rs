@@ -1,0 +1,446 @@
+mod common;
+
+use common::stage3::{
+    command_ws_with_db, compose_ws_with_db, datastore_component, fail, ok, schema_fixture, sqlite_ws, vault_contains,
+    DbWs, DockerScript,
+};
+use recast::datastore::diff::{diff_schema, DiffLevel};
+use recast::datastore::live::{model_from_mysql, model_from_psql, schema_dump};
+use recast::datastore::model::{canonical_text, SchemaModel, TypeFamily};
+use recast::datastore::seed::seed_export;
+use recast::schema::project::TrustLevel;
+use recast::schema::slice::SliceRecord;
+use recast::schema::stack::StackSide;
+use recast::state_store::StateStore;
+use recast::trust_guard::Confirmation;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn read(name: &str) -> String {
+    schema_fixture(name)
+}
+
+#[test]
+fn psql_sections_become_a_live_model() {
+    let m = model_from_psql(&read("psql-dump.txt")).unwrap();
+    assert_eq!(m.confidence, "live");
+    let orders = m.entities.iter().find(|e| e.name == "orders").unwrap();
+    let status = orders.fields.iter().find(|f| f.name == "status").unwrap();
+    assert_eq!(status.type_family, TypeFamily::Enum);
+    assert_eq!(status.enum_values, vec!["open", "closed"]);
+    assert_eq!(orders.references[0].to_entity, "users");
+    assert_eq!(orders.references[0].to_fields, vec!["id"]);
+    assert!(m.entities.iter().any(|e| e.name == "order_totals" && e.kind == "view"));
+    let users = m.entities.iter().find(|e| e.name == "users").unwrap();
+    assert_eq!(users.primary_key, vec!["id"]);
+    assert_eq!(users.unique, vec![vec!["email".to_string()]]);
+    assert!(users.indexes.is_empty(), "key indexes are not plain indexes");
+    assert_eq!(orders.indexes.len(), 1);
+    assert_eq!(orders.indexes[0].name, "idx_orders_user");
+    assert!(m.engine_detail.is_some());
+}
+
+#[test]
+fn missing_section_is_schema_invalid() {
+    let text = read("psql-dump.txt").replace("@@views\n", "").replace("@@views\r\n", "");
+    let err = model_from_psql(&text).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("@@views"), "{err}");
+}
+
+#[test]
+fn non_public_schemas_are_qualified_for_postgres_only() {
+    let text = read("psql-dump.txt").replace("public\torders\t", "sales\torders\t");
+    let m = model_from_psql(&text).unwrap();
+    assert!(m.entities.iter().any(|e| e.name == "sales.orders"));
+    let my = model_from_mysql(&read("mysql-dump.txt")).unwrap();
+    assert!(my.entities.iter().all(|e| !e.name.contains('.')), "MySQL names are never qualified");
+}
+
+#[test]
+fn mysql_and_psql_models_agree_structurally() {
+    let pg = model_from_psql(&read("psql-dump.txt")).unwrap();
+    let my = model_from_mysql(&read("mysql-dump.txt")).unwrap();
+    let only_tables = |m: &SchemaModel| SchemaModel {
+        entities: m.entities.iter().filter(|e| e.kind == "table").cloned().collect(),
+        ..m.clone()
+    };
+    assert!(diff_schema(&only_tables(&pg), &only_tables(&my), DiffLevel::Structure).is_empty());
+}
+
+#[test]
+fn container_dump_expands_credentials_inside_container() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&read("psql-dump.txt")), ok("CREATE TABLE users ();")]);
+    let model = schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap();
+    assert_eq!(model.confidence, "live");
+    let exec = runner.find_args("exec");
+    let script = exec.last().unwrap();
+    assert!(script.contains("${POSTGRES_USER:-postgres}"));
+    assert!(script.contains("${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"));
+    assert!(!runner.all_args_text().contains("SENTINEL_9F3A"), "no credential values on argv");
+    assert!(!runner.all_env_text().contains("SENTINEL_9F3A"), "no credential values in the env either");
+    assert!(runner.stdins().iter().any(|s| s.contains("@@columns")), "the section queries travel on stdin");
+    assert!(vault_contains(&t.ws, "schema", "@@columns"), "raw section output is stored in the Vault");
+    assert!(vault_contains(&t.ws, "schema", "CREATE TABLE users"), "raw pg_dump output is stored in the Vault");
+    let dump_call = runner.calls().into_iter().filter(|c| c.iter().any(|a| a == "exec")).nth(1).unwrap();
+    assert!(dump_call.last().unwrap().contains("pg_dump"));
+    assert!(dump_call.last().unwrap().contains("--schema-only --no-owner --no-privileges"));
+}
+
+#[test]
+fn container_dump_for_mysql_reads_password_files_and_falls_back_to_mariadb() {
+    let mut t = compose_ws_with_db(TrustLevel::Trusted);
+    t.component = datastore_component("mariadb", None);
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&read("mysql-dump.txt")), ok("-- dump")]);
+    schema_dump(&t.env(&runner), StackSide::Target, &t.component).unwrap();
+    let script = runner.find_args("exec").last().unwrap().clone();
+    assert!(script.contains("${MYSQL_PASSWORD:-${MARIADB_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"));
+    assert!(script.contains("${MYSQL_USER:-${MARIADB_USER:-root}}"));
+    assert!(script.contains("MYSQL_PASSWORD_FILE"));
+    assert!(script.contains("MYSQL_PWD"));
+    assert!(script.contains("mariadb"));
+    let calls = runner.calls();
+    let dump = calls.iter().filter(|c| c.iter().any(|a| a == "exec")).nth(1).unwrap();
+    assert!(dump.last().unwrap().contains("--no-data --routines --triggers"));
+}
+
+#[test]
+fn target_schema_dump_is_trust_gated_before_any_docker_call() {
+    let t = compose_ws_with_db(TrustLevel::Prompt);
+    let runner = DockerScript::new(vec![]);
+    let err = schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(runner.calls().is_empty());
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&read("psql-dump.txt")), ok("-- dump")]);
+    schema_dump(&t.env_with(&runner, Confirmation::ExplicitFlag), StackSide::Target, &t.db_component()).unwrap();
+}
+
+#[test]
+fn host_dsn_dump_passes_credentials_in_env_never_on_argv() {
+    let var = "RECAST_TEST_DSN_PG_HOST_PATH";
+    std::env::set_var(var, "postgres://app:s3cr3t%21@db.internal:5433/shop");
+    let t = command_ws_with_db(TrustLevel::Trusted, "postgres", var);
+    let runner = DockerScript::new(vec![ok(&read("psql-dump.txt")), ok("-- dump")]);
+    schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap();
+    let args = runner.all_args_text();
+    for leaked in ["s3cr3t", "app:", "postgres://", "db.internal"] {
+        assert!(!args.contains(leaked), "argv leaked {leaked}: {args}");
+    }
+    let env = runner.all_env_text();
+    for expected in ["PGHOST=db.internal", "PGPORT=5433", "PGUSER=app", "PGPASSWORD=s3cr3t!", "PGDATABASE=shop"] {
+        assert!(env.contains(expected), "missing {expected} in {env}");
+    }
+    assert_eq!(runner.programs(), vec!["psql", "pg_dump"]);
+}
+
+#[test]
+fn host_dsn_mysql_uses_flags_and_mysql_pwd() {
+    let var = "RECAST_TEST_DSN_MYSQL_HOST_PATH";
+    std::env::set_var(var, "mysql://root:hunter2@127.0.0.1:3307/shop");
+    let t = command_ws_with_db(TrustLevel::Trusted, "mysql", var);
+    let runner = DockerScript::new(vec![ok(&read("mysql-dump.txt")), ok("-- dump")]);
+    schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap();
+    let first = &runner.calls()[0];
+    for (flag, value) in [("-h", "127.0.0.1"), ("-P", "3307"), ("-u", "root")] {
+        let at = first.iter().position(|a| a == flag).unwrap_or_else(|| panic!("no {flag} in {first:?}"));
+        assert_eq!(first[at + 1], value);
+    }
+    assert_eq!(first.last().unwrap(), "shop");
+    assert!(!runner.all_args_text().contains("hunter2"));
+    assert!(runner.all_env_text().contains("MYSQL_PWD=hunter2"));
+    assert_eq!(runner.programs(), vec!["mysql", "mysqldump"]);
+}
+
+#[test]
+fn host_dsn_errors_name_the_variable_and_redact_the_value() {
+    let missing = "RECAST_TEST_DSN_NEVER_SET";
+    std::env::remove_var(missing);
+    let t = command_ws_with_db(TrustLevel::Trusted, "postgres", missing);
+    let runner = DockerScript::new(vec![]);
+    let err = schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains(missing), "{err}");
+    assert!(runner.calls().is_empty());
+
+    let var = "RECAST_TEST_DSN_REDACT";
+    std::env::set_var(var, "postgres://app:topsecret@db:5432/shop");
+    let t = command_ws_with_db(TrustLevel::Trusted, "postgres", var);
+    let runner = DockerScript::new(vec![fail(2, "connection to postgres://app:topsecret@db:5432/shop failed: topsecret")]);
+    let err = schema_dump(&t.env(&runner), StackSide::Target, &t.db_component()).unwrap_err();
+    assert!(!err.to_string().contains("topsecret"), "{err}");
+
+    std::env::set_var(var, "not a url topsecret");
+    let err = schema_dump(&t.env(&DockerScript::new(vec![])), StackSide::Target, &t.db_component()).unwrap_err();
+    assert!(!err.to_string().contains("topsecret"), "{err}");
+}
+
+fn sqlite_ws_with_rows() -> DbWs {
+    let t = sqlite_ws();
+    let path = t.ws.join("app.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT, session_id TEXT);
+         INSERT INTO users VALUES (1, 'a@x.io', 'h1', 's1'), (2, 'b@x.io', 'h2', 's2'), (3, 'c@x.io', 'h3', 's3');
+         CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT, score REAL, raw BLOB);
+         INSERT INTO notes VALUES (1, 'hi', 1.5, x'ff00'), (2, NULL, 2.0, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    t
+}
+
+#[test]
+fn seed_export_rejects_injection_and_secret_fields_until_allowed() {
+    let t = sqlite_ws_with_rows(); // users(id, email, password_hash, session_id), 3 rows
+    let runner = DockerScript::new(vec![]);
+    let comp = t.db_component();
+    let bad = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users;drop".into()], 10, &BTreeMap::new(), &[]);
+    assert_eq!(bad.unwrap_err().exit_code(), 2);
+    let gated = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 2, &BTreeMap::new(), &[])
+        .unwrap_err();
+    assert_eq!(gated.exit_code(), 1);
+    assert!(gated.to_string().contains("users.password_hash") && gated.to_string().contains("users.session_id"));
+    let allow = ["password_hash".to_string(), "session_id".to_string()];
+    let out = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 2, &BTreeMap::new(), &allow)
+        .unwrap();
+    assert_eq!(out["schema_version"], 1);
+    let rows = out["entities"]["users"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].get("password_hash").is_some() && rows[0].get("email").is_some());
+    assert!(runner.calls().is_empty(), "SQLite needs no process");
+}
+
+#[test]
+fn seed_export_applies_filters_and_rejects_semicolons_and_unknown_entities() {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let comp = t.db_component();
+    let allow = ["password_hash".to_string(), "session_id".to_string()];
+    let filters = BTreeMap::from([("users".to_string(), "id >= 2".to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 10, &filters, &allow).unwrap();
+    let ids: Vec<i64> = out["entities"]["users"].as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![2, 3]);
+
+    let semi = BTreeMap::from([("users".to_string(), "1=1; DROP TABLE users".to_string())]);
+    let err = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 10, &semi, &allow).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let stray = BTreeMap::from([("orders".to_string(), "1=1".to_string())]);
+    let err = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 10, &stray, &allow).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let err = seed_export(&t.env(&runner), StackSide::Target, &comp, &["ghosts".into()], 10, &BTreeMap::new(), &[]).unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+}
+
+#[test]
+fn seed_export_maps_sqlite_values_to_json() {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["notes".into()], 10, &BTreeMap::new(), &[]).unwrap();
+    let rows = out["entities"]["notes"].as_array().unwrap();
+    assert_eq!(rows[0]["body"], "hi");
+    assert_eq!(rows[0]["score"], 1.5);
+    assert_eq!(rows[0]["raw"], "ff00");
+    assert!(rows[1]["body"].is_null() && rows[1]["raw"].is_null());
+}
+
+#[test]
+fn postgres_seed_export_reads_json_rows_through_the_container() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let rows = "@@entity:users\n{\"id\":1,\"email\":\"a@x.io\"}\n{\"id\":2,\"email\":\"b@x.io\"}\n";
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&read("psql-dump.txt")), ok(rows)]);
+    let filters = BTreeMap::from([("users".to_string(), "id > 0".to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 5, &filters, &[]).unwrap();
+    assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 2);
+    let stdin = runner.stdins().pop().unwrap();
+    assert!(stdin.contains("SELECT '@@entity:users'"));
+    assert!(stdin.contains("SELECT row_to_json(t) FROM (SELECT * FROM \"users\" WHERE id > 0 LIMIT 5) t"));
+    assert!(stdin.contains("default_transaction_read_only"));
+    assert!(runner.find_args("exec").last().unwrap().contains("${POSTGRES_USER:-postgres}"));
+}
+
+#[test]
+fn mysql_seed_export_builds_json_object_from_schema_fields() {
+    let mut t = compose_ws_with_db(TrustLevel::Trusted);
+    t.component = datastore_component("mysql", None);
+    let rows = "@@entity:users\n{\"id\": 1, \"email\": \"a@x.io\"}\n";
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&read("mysql-dump.txt")), ok(rows)]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.component, &["users".into()], 5, &BTreeMap::new(), &[]).unwrap();
+    assert_eq!(out["entities"]["users"][0]["email"], "a@x.io");
+    let stdin = runner.stdins().pop().unwrap();
+    assert!(stdin.contains("JSON_OBJECT('id', `id`, 'email', `email`)"), "{stdin}");
+    assert!(stdin.contains("FROM `users` LIMIT 5"));
+}
+
+#[test]
+fn live_seed_export_hides_secret_fields_before_reading_rows() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let schema = read("psql-dump.txt").replace("public\tusers\temail\t", "public\tusers\tapi_key\t");
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&schema)]);
+    let err = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 5, &BTreeMap::new(), &[])
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.to_string().contains("users.api_key"));
+    assert_eq!(runner.calls().iter().filter(|c| c.iter().any(|a| a == "exec")).count(), 1, "no row query ran");
+}
+
+fn recast(ws: &Path, args: &[&str]) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_recast")).current_dir(ws).args(args).output().unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+#[test]
+fn db_schema_emit_prints_canonical_text_exactly() {
+    let t = sqlite_ws_with_rows();
+    let (code, stdout, stderr) = recast(&t.ws, &["db", "schema", "--side", "target", "--component", "db", "--emit"]);
+    assert_eq!(code, 0, "{stderr}");
+    let model = recast::datastore::sqlite_schema::sqlite_schema(Path::new(&t.component.datastore.as_ref().unwrap().path.clone().unwrap())).unwrap();
+    assert_eq!(stdout, canonical_text(&model).unwrap(), "exact text, no extra newline");
+    let value = json_of(&stdout);
+    assert!(value.get("confidence").is_none() && value.get("engine_detail").is_none());
+    assert_eq!(value["schema_version"], 1);
+
+    let out_file = t.ws.join("schema.json");
+    let (code, _, stderr) = recast(&t.ws, &["db", "schema", "--side", "target", "--component", "db", "--out", out_file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), stdout);
+}
+
+#[test]
+fn db_schema_on_a_prompt_target_needs_confirmation_before_docker() {
+    let t = compose_ws_with_db(TrustLevel::Prompt);
+    let (code, _, stderr) = recast(&t.ws, &["db", "schema", "--side", "target", "--component", "db"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("trust_denied"), "{stderr}");
+}
+
+#[test]
+fn db_schema_diff_exits_zero_on_match_and_one_with_a_report() {
+    let t = sqlite_ws_with_rows();
+    let (_, golden, _) = recast(&t.ws, &["db", "schema", "--side", "target", "--component", "db", "--emit"]);
+    let golden_file = t.ws.join("golden.json");
+    fs::write(&golden_file, &golden).unwrap();
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = ["db", "schema-diff", "--side", "candidate", "--component", "db", "--golden"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        a.push(golden_file.to_string_lossy().into_owned());
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a
+    };
+    // The Candidate side has no Stack here; SQLite is static, so both sides read the same file.
+    let run = |a: Vec<String>| recast(&t.ws, &a.iter().map(String::as_str).collect::<Vec<_>>());
+    let (code, stdout, stderr) = run(args(&[]));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("match"), "{stdout}");
+
+    let drifted: Value = {
+        let mut v = json_of(&golden);
+        v["entities"][0]["fields"][0]["name"] = Value::String("renamed".into());
+        v
+    };
+    fs::write(&golden_file, serde_json::to_string_pretty(&drifted).unwrap()).unwrap();
+    let report = t.ws.join("report.json");
+    let (code, _, stderr) = run(args(&["--report", report.to_str().unwrap()]));
+    assert_eq!(code, 1, "{stderr}");
+    let written = json_of(&fs::read_to_string(&report).unwrap());
+    assert!(written.as_array().map(|a| !a.is_empty()).unwrap_or(false), "{written}");
+    let (code, _, _) = run(args(&["--level", "structure"]));
+    assert_eq!(code, 1, "a missing field differs at the structure level too");
+}
+
+#[test]
+fn db_check_add_writes_check_dir_and_canonical_golden() {
+    let t = sqlite_ws_with_rows();
+    StateStore::new(&t.ws)
+        .mutate_atomically(|snap| {
+            snap.slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let model = recast::datastore::sqlite_schema::sqlite_schema(Path::new(&t.component.datastore.as_ref().unwrap().path.clone().unwrap())).unwrap();
+    let golden_src = t.ws.join("schema.json");
+    let full = serde_json::to_string_pretty(&model).unwrap();
+    fs::write(&golden_src, &full).unwrap();
+
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "check-add", "s1", "--component", "db", "--golden", golden_src.to_str().unwrap(), "--id", "chk-db"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let dir = t.ws.join(".recast/slices/s1/checks/chk-db");
+    assert_eq!(fs::read_to_string(dir.join("schema.json")).unwrap(), full, "the golden is copied");
+    assert_eq!(fs::read_to_string(dir.join("baseline.golden")).unwrap(), canonical_text(&model).unwrap());
+
+    let slice = StateStore::new(&t.ws).load_slice("s1").unwrap();
+    let check = slice.checks.iter().find(|c| c.id == "chk-db").unwrap();
+    assert_eq!(check.baseline_command.as_ref().unwrap(), &["recast", "db", "schema", "--side", "target", "--component", "db", "--emit"]);
+    assert_eq!(
+        check.command,
+        vec![
+            "recast".to_string(),
+            "db".into(),
+            "schema-diff".into(),
+            "--golden".into(),
+            ".recast/slices/s1/checks/chk-db/schema.json".into(),
+            "--side".into(),
+            "candidate".into(),
+            "--component".into(),
+            "db".into(),
+            "--level".into(),
+            "full".into(),
+        ]
+    );
+    assert_eq!(check.timeout_secs, 300);
+    assert_eq!(check.fixtures_dir, ".recast/slices/s1/checks/chk-db");
+    assert_eq!(check.kind, recast::schema::slice::CheckKind::Parity);
+}
+
+#[test]
+fn db_seed_export_writes_the_out_file() {
+    let t = sqlite_ws_with_rows();
+    let out_file = t.ws.join("seed.json");
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &[
+            "db", "seed-export", "--side", "target", "--component", "db", "--entities", "users", "--limit", "2",
+            "--where", "users:id >= 2", "--allow-field", "password_hash", "--allow-field", "session_id", "--out",
+            out_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let seed = json_of(&fs::read_to_string(&out_file).unwrap());
+    assert_eq!(seed["entities"]["users"].as_array().unwrap().len(), 2);
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "seed-export", "--side", "target", "--component", "db", "--entities", "users", "--out", out_file.to_str().unwrap()],
+    );
+    assert_eq!(code, 1, "{stderr}");
+}
+
+#[test]
+fn schema_dump_action_returns_the_model_for_sqlite() {
+    let t = sqlite_ws_with_rows();
+    let (code, stdout, stderr) = recast(&t.ws, &["tool", "web:datastore", "schema_dump", "--params", r#"{"component":"db"}"#, "--json"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["result"]["schema"]["entities"].as_array().unwrap().len(), 2, "{v}");
+    let (code, stdout, stderr) = recast(
+        &t.ws,
+        &["tool", "web:datastore", "seed_export", "--params", r#"{"component":"db","entities":["notes"],"limit":1}"#, "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json_of(&stdout)["result"]["entities"]["notes"].as_array().unwrap().len(), 1);
+}

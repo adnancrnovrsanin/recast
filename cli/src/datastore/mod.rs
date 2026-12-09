@@ -2,5 +2,7 @@
 
 pub mod declarative;
 pub mod diff;
+pub mod live;
 pub mod model;
+pub mod seed;
 pub mod sqlite_schema;

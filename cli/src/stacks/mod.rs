@@ -34,7 +34,7 @@ pub struct StackEnv<'a> {
 }
 
 /// The configured Stack for `side`, after the `Trust Level` gate for operations that run code.
-fn resolve<'a>(env: &StackEnv<'a>, side: StackSide, op: &str, gated: bool) -> Result<&'a StackConfig> {
+pub(crate) fn resolve<'a>(env: &StackEnv<'a>, side: StackSide, op: &str, gated: bool) -> Result<&'a StackConfig> {
     let config = env.project.stacks.get(side).ok_or_else(|| RecastError::GateBlocked {
         message: format!("no {0} Stack configured; run recast stack set {0}", side.as_str()),
     })?;

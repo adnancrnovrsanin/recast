@@ -350,6 +350,7 @@ pub(crate) fn cmd_doctor(store: &StateStore, args: DoctorArgs) -> Result<Command
         lines.join("\n")
     };
     Ok(CommandOutput {
+        raw: None,
         exit_code,
         json: serde_json::to_value(&report)?,
         human,

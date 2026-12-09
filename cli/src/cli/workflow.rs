@@ -851,6 +851,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
             &run.reports,
         );
         return Ok(CommandOutput {
+            raw: None,
             exit_code: 2,
             json: json!({
                 "ok": false,
@@ -897,6 +898,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
             &run.reports,
         );
         Ok(CommandOutput {
+            raw: None,
             exit_code: 1,
             json: json!({
                 "ok": false,

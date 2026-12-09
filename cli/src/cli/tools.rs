@@ -96,6 +96,7 @@ pub(crate) fn cmd_diff(command: DiffCommands) -> Result<CommandOutput> {
                 )
             };
             Ok(CommandOutput {
+                raw: None,
                 exit_code,
                 json: json!({
                     "ok": report.identical,
@@ -122,6 +123,7 @@ pub(crate) fn cmd_diff(command: DiffCommands) -> Result<CommandOutput> {
                 )
             };
             Ok(CommandOutput {
+                raw: None,
                 exit_code,
                 json: json!({
                     "ok": report.identical,
