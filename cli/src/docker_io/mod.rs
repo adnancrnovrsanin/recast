@@ -73,11 +73,12 @@ impl<'a> DockerCli<'a> {
             stdin,
             env: Vec::new(),
         };
-        self.runner
-            .run(&request)
-            .map_err(|e| RecastError::DockerUnavailable {
-                message: format!("failed to run docker: {e}"),
-            })
+        self.runner.run(&request).map_err(|e| match e {
+            RecastError::Timeout { .. } => e,
+            other => RecastError::DockerUnavailable {
+                message: format!("failed to run docker: {other}"),
+            },
+        })
     }
 
     /// `[--context C] compose -p P -f F... [--env-file E]`, shared by every project command.

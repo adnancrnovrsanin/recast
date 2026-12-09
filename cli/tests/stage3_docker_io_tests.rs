@@ -348,6 +348,84 @@ fn compose_ps_parses_array_and_ndjson() {
 }
 
 #[test]
+fn url_credentials_with_at_signs_and_slashes_are_fully_redacted() {
+    let urls = ["postgres://app:p@ss@db:5432/app", "postgres://app:ab/cd@db/app"];
+    assert_eq!(
+        redact_args(&strs(&urls)),
+        vec!["postgres://<redacted>@db:5432/app", "postgres://<redacted>@db/app"]
+    );
+    for url in urls {
+        let json = serde_json::json!({ "services": { "a": { "environment": { "U": url } } } });
+        let model = project_compose(&json).unwrap();
+        assert_eq!(model.services["a"].env_hosts["U"], "db", "{url}");
+    }
+}
+
+#[test]
+fn secret_options_inside_one_argv_element_are_redacted() {
+    let args = redact_args(&strs(&[
+        "sh",
+        "-c",
+        "exec app --db-password=s3cr3t --api-token abc123 --name n",
+    ]));
+    assert_eq!(
+        args,
+        vec![
+            "sh",
+            "-c",
+            "exec app --db-password=<redacted> --api-token <redacted> --name n"
+        ]
+    );
+    let args = redact_args(&strs(&["sh", "-c", "run --Secret-Key s3cr3t"]));
+    assert!(!args[2].contains("s3cr3t"), "{args:?}");
+}
+
+#[test]
+fn timeout_passes_through_but_other_runner_errors_are_unavailable() {
+    let fake = fake_with(vec![
+        Err(RecastError::Timeout {
+            message: "slow".into(),
+        }),
+        Err(RecastError::ToolError {
+            tool: "docker".into(),
+            message: "x".into(),
+        }),
+    ]);
+    let cli = DockerCli::new(&fake, None, std::env::temp_dir());
+    let files = strs(&["c.yaml"]);
+    let first = cli.compose_down("p", &files, None, false).unwrap_err();
+    assert_eq!(first.code(), "timeout");
+    let second = cli.compose_down("p", &files, None, false).unwrap_err();
+    assert_eq!(second.code(), "docker_unavailable");
+}
+
+#[test]
+fn credential_bearing_label_values_are_dropped_even_for_allowlisted_prefixes() {
+    let json = serde_json::json!({ "services": { "a": { "labels": {
+        "traefik.http.routers.a.rule": "Host(`a.example`)",
+        "traefik.http.middlewares.m.basicauth.users": "admin:$apr1$hash",
+        "traefik.http.middlewares.m.headers.customrequestheaders.Authorization": "Bearer x",
+        "com.docker.compose.project": "shop",
+        "org.opencontainers.image.apiKey": "k"
+    } } } });
+    let labels = &project_compose(&json).unwrap().services["a"].labels;
+    assert_eq!(
+        labels["traefik.http.routers.a.rule"],
+        Some("Host(`a.example`)".to_string())
+    );
+    assert_eq!(
+        labels["com.docker.compose.project"],
+        Some("shop".to_string())
+    );
+    assert_eq!(labels["traefik.http.middlewares.m.basicauth.users"], None);
+    assert_eq!(
+        labels["traefik.http.middlewares.m.headers.customrequestheaders.Authorization"],
+        None
+    );
+    assert_eq!(labels["org.opencontainers.image.apiKey"], None);
+}
+
+#[test]
 fn spawn_failure_in_typed_methods_is_docker_unavailable() {
     let fake = fake_with(vec![Err(RecastError::ToolError {
         tool: "docker".into(),

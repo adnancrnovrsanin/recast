@@ -15,6 +15,7 @@ const LABEL_VALUE_PREFIXES: [&str; 3] = [
     "traefik.",
     "org.opencontainers.image.",
 ];
+const LABEL_SENSITIVE_FRAGMENTS: [&str; 6] = ["pass", "token", "secret", "key", "auth", "users"];
 const SENSITIVE_FRAGMENTS: [&str; 4] = ["pass", "token", "secret", "key"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -61,17 +62,62 @@ pub struct ComposeModel {
     pub external_networks: Vec<String>,
 }
 
-fn url_userinfo_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"://[^/\s@]+@").expect("valid regex"))
-}
-
-fn url_host_re() -> &'static Regex {
+fn inline_option_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z][A-Za-z0-9+.\-]*://(?:[^/@?#]*@)?(\[[^\]]+\]|[^/:?#@]+)")
-            .expect("valid regex")
+        Regex::new(
+            r#"(?i)(^|\s)(-{1,2}[a-z0-9_.\-]*(?:pass|token|secret|key)[a-z0-9_.\-]*)(=|\s+)("[^"]*"|'[^']*'|\S+)"#,
+        )
+        .expect("valid regex")
     })
+}
+
+fn scheme_prefix_len(value: &str) -> Option<usize> {
+    let idx = value.find("://")?;
+    let mut chars = value[..idx].chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+    valid.then_some(idx + 3)
+}
+
+fn token_end(rest: &str) -> usize {
+    rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .unwrap_or(rest.len())
+}
+
+/// Replaces URL userinfo (everything up to the LAST `@` of the whitespace-delimited token)
+/// with `<redacted>`. Over-redacts rather than leaking password fragments.
+fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(found) = text[pos..].find("://") {
+        let start = pos + found + 3;
+        out.push_str(&text[pos..start]);
+        let end = start + token_end(&text[start..]);
+        match text[start..end].rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED);
+                out.push('@');
+                pos = start + at + 1;
+            }
+            None => pos = start,
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Hostname of a `scheme://[userinfo@]host[:port]/...` value, userinfo ending at the last `@`.
+fn url_host(value: &str) -> Option<String> {
+    let rest = &value[scheme_prefix_len(value)?..];
+    let token = &rest[..token_end(rest)];
+    let authority = token.rfind('@').map_or(token, |at| &token[at + 1..]);
+    let host = if authority.starts_with('[') {
+        &authority[..authority.find(']').map_or(authority.len(), |i| i + 1)]
+    } else {
+        &authority[..authority.find(['/', ':', '?', '#']).unwrap_or(authority.len())]
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 fn is_sensitive_name(name: &str) -> bool {
@@ -92,8 +138,9 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
                 continue;
             }
         }
-        let arg = url_userinfo_re()
-            .replace_all(arg, format!("://{REDACTED}@").as_str())
+        let arg = redact_urls(arg);
+        let arg = inline_option_re()
+            .replace_all(&arg, format!("${{1}}${{2}}${{3}}{REDACTED}").as_str())
             .into_owned();
         if let Some(rest) = arg.strip_prefix("--") {
             match rest.split_once('=') {
@@ -207,8 +254,8 @@ fn project_environment(service: &Value) -> (Vec<String>, BTreeMap<String, String
     let mut hosts = BTreeMap::new();
     for (name, value) in &entries {
         let Some(value) = value else { continue };
-        if let Some(caps) = url_host_re().captures(value) {
-            hosts.insert(name.clone(), caps[1].to_string());
+        if let Some(host) = url_host(value) {
+            hosts.insert(name.clone(), host);
         } else if name.ends_with("_HOST") && !value.is_empty() {
             hosts.insert(name.clone(), value.clone());
         }
@@ -240,7 +287,9 @@ fn project_labels(service: &Value) -> BTreeMap<String, Option<String>> {
     pairs
         .into_iter()
         .map(|(k, v)| {
-            let keep = LABEL_VALUE_PREFIXES.iter().any(|p| k.starts_with(p));
+            let lower = k.to_ascii_lowercase();
+            let keep = LABEL_VALUE_PREFIXES.iter().any(|p| k.starts_with(p))
+                && !LABEL_SENSITIVE_FRAGMENTS.iter().any(|f| lower.contains(f));
             (k, keep.then_some(v))
         })
         .collect()
