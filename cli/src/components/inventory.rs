@@ -49,7 +49,7 @@ fn walk_files(root: &Path, max_depth: usize, limit: usize) -> (Vec<PathBuf>, boo
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if kind.is_dir() {
-                if depth < max_depth && name != ".recast" && !is_skipped_dir(&dir, &name) {
+                if depth < max_depth && !name.eq_ignore_ascii_case(".recast") && !is_skipped_dir(&dir, &name) {
                     subdirs.push((entry.path(), depth + 1));
                 }
             } else if kind.is_file() {
@@ -89,7 +89,7 @@ pub fn resolve_within(root: &Path, rel: &str) -> Result<PathBuf> {
     let mut clean = PathBuf::new();
     for part in Path::new(rel).components() {
         match part {
-            PathPart::Normal(seg) if seg == ".recast" => return Err(traversal()),
+            PathPart::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".recast") => return Err(traversal()),
             PathPart::Normal(seg) => clean.push(seg),
             PathPart::CurDir => {}
             _ => return Err(traversal()),
@@ -102,7 +102,11 @@ pub fn resolve_within(root: &Path, rel: &str) -> Result<PathBuf> {
     let canon = fs::canonicalize(&joined).map_err(|_| RecastError::NotFound {
         message: format!("'{rel}' does not exist in the component root"),
     })?;
-    if !canon.starts_with(&canon_root) {
+    let Ok(inside) = canon.strip_prefix(&canon_root) else {
+        return Err(traversal());
+    };
+    // Re-check the resolved path: case variants, short names, and links into `.recast` land here.
+    if inside.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".recast")) {
         return Err(traversal());
     }
     Ok(canon)
@@ -430,6 +434,34 @@ mod tests {
         for bad in [".recast/secrets.local.env", "./.recast/vault/a/b.txt", "sub/../.recast/x"] {
             assert_eq!(read_excerpt(t.path(), bad, 1, 10).unwrap_err().exit_code(), 2, "{bad}");
         }
+    }
+
+    #[test]
+    fn recast_state_is_hidden_case_insensitively_and_through_links() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), ".recast/secrets.local.env", "TOKEN=secret");
+        // On case-insensitive filesystems `.RECAST` resolves to the real directory; elsewhere it does not exist.
+        let err = read_excerpt(t.path(), ".RECAST/secrets.local.env", 1, 10).unwrap_err();
+        assert!(matches!(err, RecastError::PathTraversal { .. } | RecastError::NotFound { .. }), "{err}");
+        write(t.path(), ".RECAST/other.txt", "x");
+        assert_eq!(read_excerpt(t.path(), ".RECAST/other.txt", 1, 10).unwrap_err().exit_code(), 2);
+        let inv = source_inventory(t.path()).unwrap();
+        assert_eq!(inv["count"], 0, "{inv}");
+
+        let link = t.path().join("link");
+        let target = t.path().join(".recast");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !linked {
+            eprintln!("skip: cannot create a link to .recast");
+            return;
+        }
+        assert_eq!(read_excerpt(t.path(), "link/secrets.local.env", 1, 10).unwrap_err().exit_code(), 2);
     }
 
     #[test]
