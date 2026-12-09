@@ -136,34 +136,143 @@ impl Ctx<'_> {
 }
 
 /// Replaces secret values with `${secret:NAME}` in everything that reaches an output sink
-/// (mismatches, transcripts, reports). It works on decoded text and JSON string leaves and keys,
-/// so escape styles (`\/`, an accented letter, `&`) cannot hide an echo.
+/// (mismatches, transcripts, reports). Each secret is matched in its raw form, its Latin-1 lossy
+/// form, and the encodings an echo can take: percent-encoding, JSON escapes, HTML entities, and
+/// JSON-Pointer escapes. Text is scrubbed in one left-to-right pass that takes the longest needle
+/// at each position and copies existing markers verbatim, so markers are never rewritten.
 pub struct Scrubber {
     /// Longest needle first.
     forms: Vec<(String, String)>,
+    /// Secret value to marker, for JSON number and boolean leaves.
+    exact: Vec<(String, String)>,
+    markers: Vec<String>,
+}
+
+fn percent_variants(v: &str) -> Vec<String> {
+    fn keep_strict(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+    }
+    fn keep_form(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
+    }
+    fn keep_unreserved(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+    }
+    let mut out = Vec::new();
+    for keep in [keep_strict as fn(u8) -> bool, keep_form, keep_unreserved] {
+        for upper in [true, false] {
+            for plus in [true, false] {
+                out.push(
+                    v.bytes()
+                        .map(|b| match b {
+                            b' ' if plus => "+".to_string(),
+                            _ if keep(b) => (b as char).to_string(),
+                            _ if upper => format!("%{b:02X}"),
+                            _ => format!("%{b:02x}"),
+                        })
+                        .collect::<String>(),
+                );
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum JsonEscape {
+    Serde,
+    NonAscii { upper: bool },
+    NonAlnum { upper: bool },
+}
+
+fn json_variant(v: &str, escape_slash: bool, mode: JsonEscape) -> String {
+    let unicode = |c: char, upper: bool| -> String {
+        let mut units = [0u16; 2];
+        c.encode_utf16(&mut units)
+            .iter()
+            .map(|u| if upper { format!("\\u{u:04X}") } else { format!("\\u{u:04x}") })
+            .collect()
+    };
+    v.chars()
+        .map(|c| match mode {
+            _ if c == '/' && escape_slash => "\\/".to_string(),
+            JsonEscape::NonAlnum { upper } if !c.is_ascii_alphanumeric() => unicode(c, upper),
+            JsonEscape::NonAscii { upper } if !c.is_ascii() => unicode(c, upper),
+            _ => {
+                let quoted = Value::String(c.to_string()).to_string();
+                quoted[1..quoted.len() - 1].to_string()
+            }
+        })
+        .collect()
+}
+
+fn html_variants(v: &str) -> Vec<String> {
+    ["&#39;", "&#x27;", "&apos;"]
+        .iter()
+        .map(|apos| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', apos))
+        .collect()
 }
 
 impl Scrubber {
     pub fn new(secrets: &BTreeMap<String, String>) -> Self {
-        let mut forms = Vec::new();
+        let mut forms: Vec<(String, String)> = Vec::new();
+        let mut exact = Vec::new();
+        let mut markers = Vec::new();
         for (name, value) in secrets.iter().filter(|(_, v)| !v.is_empty()) {
             let marker = format!("${{secret:{name}}}");
-            forms.push((value.clone(), marker.clone()));
+            markers.push(marker.clone());
+            exact.push((value.clone(), marker.clone()));
+            let mut needles = vec![value.clone(), value.replace('~', "~0").replace('/', "~1")];
             // A Latin-1 body decoded lossily shows the secret's bytes as U+FFFD.
             if value.chars().all(|c| (c as u32) < 256) {
                 let latin1: Vec<u8> = value.chars().map(|c| c as u8).collect();
-                let lossy = String::from_utf8_lossy(&latin1).into_owned();
-                if lossy != *value {
-                    forms.push((lossy, marker));
+                needles.push(String::from_utf8_lossy(&latin1).into_owned());
+            }
+            needles.extend(percent_variants(value));
+            needles.extend(html_variants(value));
+            for slash in [false, true] {
+                for mode in [
+                    JsonEscape::Serde,
+                    JsonEscape::NonAscii { upper: false },
+                    JsonEscape::NonAscii { upper: true },
+                    JsonEscape::NonAlnum { upper: false },
+                    JsonEscape::NonAlnum { upper: true },
+                ] {
+                    needles.push(json_variant(value, slash, mode));
+                }
+            }
+            for needle in needles.into_iter().filter(|n| !n.is_empty()) {
+                if !forms.iter().any(|(existing, _)| *existing == needle) {
+                    forms.push((needle, marker.clone()));
                 }
             }
         }
         forms.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
-        Self { forms }
+        Self { forms, exact, markers }
     }
 
     pub fn scrub_text(&self, text: &str) -> String {
-        self.forms.iter().fold(text.to_string(), |acc, (needle, marker)| acc.replace(needle.as_str(), marker))
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            // `forms` is longest first, so the first hit is the longest needle at this position.
+            let hit = self.markers.iter().find(|m| rest.starts_with(m.as_str())).map(|m| (m.len(), m.as_str())).or_else(|| {
+                self.forms.iter().find(|(needle, _)| rest.starts_with(needle.as_str())).map(|(needle, marker)| (needle.len(), marker.as_str()))
+            });
+            match hit {
+                Some((len, replacement)) => {
+                    out.push_str(replacement);
+                    i += len;
+                }
+                None => {
+                    let c = rest.chars().next().expect("non-empty rest");
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+        }
+        out
     }
 
     pub fn scrub_value(&self, v: &Value) -> Value {
@@ -171,7 +280,14 @@ impl Scrubber {
             Value::String(s) => Value::String(self.scrub_text(s)),
             Value::Array(a) => Value::Array(a.iter().map(|x| self.scrub_value(x)).collect()),
             Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (self.scrub_text(k), self.scrub_value(x))).collect()),
-            other => other.clone(),
+            Value::Number(_) | Value::Bool(_) => {
+                let text = v.to_string();
+                match self.exact.iter().find(|(value, _)| *value == text) {
+                    Some((_, marker)) => Value::String(marker.clone()),
+                    None => v.clone(),
+                }
+            }
+            Value::Null => Value::Null,
         }
     }
 

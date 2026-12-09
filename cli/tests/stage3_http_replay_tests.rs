@@ -1,6 +1,6 @@
 use recast::error::RecastError;
 use recast::http_parity::model::ExchangeFile;
-use recast::http_parity::replay::{format_transcript, replay, transcript_lines, ReplayOptions};
+use recast::http_parity::replay::{format_transcript, replay, transcript_lines, ReplayOptions, Scrubber};
 use recast::http_parity::secrets::{SecretSource, WorkspaceSecrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -566,6 +566,10 @@ fn leak(s: String) -> &'static str {
 /// Runs one Exchange expecting `expect` against a server answering `body`, with the secret `value`,
 /// and asserts the value is in none of the outputs.
 fn assert_echo_hidden(value: &str, body: &'static str, headers: Vec<(&'static str, &'static str)>, expect: Value) {
+    assert_echo_hidden_also(value, body, headers, expect, &[]);
+}
+
+fn assert_echo_hidden_also(value: &str, body: &'static str, headers: Vec<(&'static str, &'static str)>, expect: Value, also_absent: &[&str]) {
     let srv = ScriptedServer::start(vec![("GET /echo", 200, body, headers)]);
     let tmp = workspace("trusted", "candidate", &srv.url(), 0);
     let ex = json!({"schema_version": 1, "exchanges": [{
@@ -588,6 +592,9 @@ fn assert_echo_hidden(value: &str, body: &'static str, headers: Vec<(&'static st
     let file_text = fs::read_to_string(&report).unwrap();
     for text in [&out, &err, &file_text, &tout, &terr] {
         assert!(!text.contains(value), "secret leaked: {text}");
+        for other in also_absent {
+            assert!(!text.contains(other), "secret form `{other}` leaked: {text}");
+        }
     }
     assert!(file_text.contains("${secret:ECHO_KEY}"), "{file_text}");
     let r: Value = serde_json::from_str(&file_text).unwrap();
@@ -653,4 +660,51 @@ fn an_invalid_fixture_exits_2_before_any_reset() {
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "exchange_unresolved");
     assert!(!tmp.path().join(".recast/vault/stacks").exists(), "no reset ran");
     assert!(!tmp.path().join(".recast/stacks/candidate.log").exists(), "no Stack was started");
+}
+
+#[test]
+fn encoded_echoes_of_secrets_in_urls_and_locations_are_scrubbed() {
+    // The request URL carries the form-encoded secret; the server echoes it back.
+    assert_echo_hidden_also(
+        "ab+c/d==",
+        r#"{"echo":"/echo?k=ab%2Bc%2Fd%3D%3D","lower":"ab%2bc%2fd%3d%3d"}"#,
+        vec![("location", "/echo?k=ab%2Bc%2Fd%3D%3D")],
+        json!({"status": 200, "headers": {"location": "/other"}, "body": {"json": {"echo": "different"}}}),
+        &["ab%2Bc", "ab%2bc", "d%3D%3D"],
+    );
+}
+
+#[test]
+fn a_secret_response_key_does_not_survive_in_pointer_form() {
+    assert_echo_hidden_also(
+        "pa/ss",
+        r#"{"pa/ss":1}"#,
+        vec![],
+        json!({"status": 200, "body": {"json": {"other": 1}}}),
+        &["pa~1ss"],
+    );
+}
+
+#[test]
+fn numeric_and_html_echoes_of_secrets_are_scrubbed() {
+    assert_echo_hidden("12345", r#"{"n":12345}"#, vec![], json!({"status": 200, "body": {"json": {"n": 1}}}));
+    assert_echo_hidden_also(
+        "a&b",
+        "<p>a&amp;b</p>",
+        vec![("content-type", "text/plain")],
+        json!({"status": 200, "body": {"text": "x"}}),
+        &["a&amp;b"],
+    );
+}
+
+#[test]
+fn the_scrubber_never_rewrites_inside_markers() {
+    let secrets = BTreeMap::from([("A".to_string(), "x".to_string()), ("E".to_string(), "e".to_string())]);
+    let s = Scrubber::new(&secrets);
+    let once = s.scrub_text("${secret:A} e x");
+    assert_eq!(once, "${secret:A} ${secret:E} ${secret:A}");
+    assert_eq!(s.scrub_text(&once), once, "scrubbing is idempotent");
+    // The longest needle wins over a shorter one at the same position.
+    let both = Scrubber::new(&BTreeMap::from([("S".to_string(), "ab".to_string()), ("L".to_string(), "abc".to_string())]));
+    assert_eq!(both.scrub_text("abc ab"), "${secret:L} ${secret:S}");
 }
