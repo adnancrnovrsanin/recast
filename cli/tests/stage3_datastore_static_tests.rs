@@ -215,6 +215,53 @@ fn repeatable_migrations_apply_after_versions_and_unprefixed_files_are_ignored()
 }
 
 #[test]
+fn alter_type_updates_enum_values_on_every_field_using_the_enum() {
+    let values = |m: &recast::datastore::model::SchemaModel, table: &str| {
+        let e = m.entities.iter().find(|e| e.name == table).unwrap();
+        e.fields.iter().find(|f| f.name == "mood").unwrap().enum_values.clone()
+    };
+    let m = migrations(&[
+        ("V1__init.sql", "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE a (mood mood); CREATE TABLE b (mood mood NOT NULL);"),
+        (
+            "V2__add.sql",
+            "ALTER TYPE mood ADD VALUE 'happy';\n\
+             ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok';\n\
+             ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';\n\
+             ALTER TYPE mood ADD VALUE 'fine' AFTER 'ok';",
+        ),
+        ("V3__rename.sql", "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';"),
+    ])
+    .unwrap();
+    let expected: Vec<String> = ["blue", "meh", "ok", "fine", "happy"].map(String::from).to_vec();
+    assert_eq!(values(&m, "a"), expected);
+    assert_eq!(values(&m, "b"), expected);
+}
+
+#[test]
+fn unhandled_create_alter_drop_and_rename_forms_fail_instead_of_being_skipped() {
+    let base = ("V1__init.sql", "CREATE TYPE mood AS ENUM ('a'); CREATE TABLE t (id int);");
+    for sql in [
+        "ALTER TYPE mood ADD VALUE 'a' BEFORE 'zzz';",
+        "ALTER TYPE mood DROP ATTRIBUTE x;",
+        "ALTER TYPE nope ADD VALUE 'x';",
+        "CREATE TYPE pair AS (a int, b int);",
+        "CREATE TABLE copy AS SELECT * FROM t;",
+        "ALTER VIEW v ADD COLUMN x int;",
+        "ALTER DOMAIN d SET NOT NULL;",
+        "CREATE DOMAIN d AS int;",
+        "DROP DOMAIN d;",
+        "CREATE FROBNICATOR x;",
+        "RENAME USER a TO b;",
+    ] {
+        let e = migrations(&[base, ("V2__x.sql", sql)]).unwrap_err();
+        assert!(matches!(e, recast::error::RecastError::SchemaInvalid { .. }), "{sql}: {e}");
+    }
+    // Statements that never change the model stay no-ops.
+    let ok = "SET search_path = x; INSERT INTO t VALUES (1); UPDATE t SET id = 2; DELETE FROM t; GRANT ALL ON t TO u; COMMENT ON TABLE t IS 'x'; BEGIN; COMMIT; CREATE SEQUENCE s; CREATE OR REPLACE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql; CREATE EXTENSION IF NOT EXISTS pgcrypto; ALTER TYPE mood RENAME TO feeling;";
+    assert!(migrations(&[base, ("V2__x.sql", ok)]).is_ok());
+}
+
+#[test]
 fn unparseable_input_is_schema_invalid() {
     for r in [
         parse_prisma("model User {\n id Int\n"),

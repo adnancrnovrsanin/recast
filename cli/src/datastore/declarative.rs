@@ -705,7 +705,7 @@ impl SqlSchema {
         if let Some(c) = re!(r"(?is)^drop\s+(table|view|materialized\s+view|index|type)\s+(?:concurrently\s+)?(if\s+exists\s+)?(.*)$").captures(stmt) {
             return self.drop_objects(&c[1].to_ascii_lowercase(), c.get(2).is_some(), &c[3], stmt);
         }
-        if re!(r"(?is)^drop\s+(?:sequence|trigger|function|procedure|extension|policy|rule|domain|role|user|aggregate|operator|cast|collation)\b").is_match(stmt) {
+        if re!(r"(?is)^drop\s+(?:sequence|trigger|function|procedure|extension|policy|rule|role|user|aggregate|operator|cast|collation)\b").is_match(stmt) {
             return Ok(());
         }
         if re!(r"(?is)^drop\b").is_match(stmt) {
@@ -752,7 +752,81 @@ impl SqlSchema {
         }
         if let Some(c) = re!(concat!(r"(?is)^create\s+type\s+(", qualified!(), r")\s+as\s+enum\s*\((.*)\)\s*$")).captures(stmt) {
             self.enums.push((last_segment(&c[1]), quoted_values(&c[2])));
+            return Ok(());
         }
+        if let Some(c) = re!(concat!(r"(?is)^alter\s+type\s+(", qualified!(), r")\s+(.*)$")).captures(stmt) {
+            return self.alter_type(&last_segment(&c[1]), c[2].trim(), stmt);
+        }
+        if let Some(c) = re!(concat!(r"(?is)^alter\s+(?:materialized\s+)?view\s+(?:if\s+exists\s+)?(", qualified!(), r")\s+(.*)$")).captures(stmt) {
+            let action = c[2].trim();
+            if let Some(to) = re!(concat!(r"(?is)^rename\s+to\s+(", qualified!(), r")$")).captures(action) {
+                return self.rename_table(&last_segment(&c[1]), &last_segment(&to[1]));
+            }
+            return if re!(r"(?is)^(?:owner\s+to|set\b|reset\b|alter\s+column\s+\S+\s+(?:set|drop)\s+default)").is_match(action) { Ok(()) } else { Err(unsupported(stmt)) };
+        }
+        // Objects that never appear in the schema model.
+        if re!(concat!(
+            r"(?is)^(?:alter\s+(?:sequence|function|procedure|role|user|schema|database|system|default\s+privileges|extension|policy|trigger|rule|aggregate|operator|collation|publication|subscription|tablespace|language|server|statistics|group|event|index)\b",
+            r"|create\s+(?:or\s+replace\s+)?(?:definer\s*=\s*\S+\s+)?(?:constraint\s+)?(?:(?:temp|temporary)\s+)?(?:sequence|function|procedure|trigger|extension|schema|role|user|policy|rule|aggregate|operator|cast|collation|database|event|publication|subscription|tablespace|language|server|foreign\s+data|text\s+search|statistics|transform|access\s+method)\b)"
+        ))
+        .is_match(stmt)
+        {
+            return Ok(());
+        }
+        // Anything else that would change the schema must not be skipped silently.
+        if re!(r"(?is)^(?:alter|drop|rename|create)\b").is_match(stmt) {
+            return Err(unsupported(stmt));
+        }
+        Ok(())
+    }
+
+    fn alter_type(&mut self, name: &str, action: &str, stmt: &str) -> Result<()> {
+        let at = self
+            .enums
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+            .ok_or_else(|| invalid(format!("'{}' references unknown enum type '{name}'", preview(stmt))))?;
+        let old = self.enums[at].1.clone();
+        let mut new = old.clone();
+        if let Some(c) = re!(r"(?is)^add\s+value\s+(if\s+not\s+exists\s+)?'((?:[^']|'')*)'(?:\s+(before|after)\s+'((?:[^']|'')*)')?$").captures(action) {
+            let value = c[2].replace("''", "'");
+            if old.contains(&value) {
+                return if c.get(1).is_some() { Ok(()) } else { Err(invalid(format!("'{}' adds existing enum value '{value}'", preview(stmt)))) };
+            }
+            match (c.get(3), c.get(4)) {
+                (Some(pos), Some(anchor)) => {
+                    let anchor = anchor.as_str().replace("''", "'");
+                    let i = old
+                        .iter()
+                        .position(|v| *v == anchor)
+                        .ok_or_else(|| invalid(format!("'{}' references unknown enum value '{anchor}'", preview(stmt))))?;
+                    new.insert(if pos.as_str().eq_ignore_ascii_case("before") { i } else { i + 1 }, value);
+                }
+                _ => new.push(value),
+            }
+        } else if let Some(c) = re!(r"(?is)^rename\s+value\s+'((?:[^']|'')*)'\s+to\s+'((?:[^']|'')*)'$").captures(action) {
+            let (from, to) = (c[1].replace("''", "'"), c[2].replace("''", "'"));
+            let i = old
+                .iter()
+                .position(|v| *v == from)
+                .ok_or_else(|| invalid(format!("'{}' renames unknown enum value '{from}'", preview(stmt))))?;
+            new[i] = to;
+        } else if let Some(c) = re!(concat!(r"(?is)^rename\s+to\s+(", ident!(), r")$")).captures(action) {
+            self.enums[at].0 = unquote(&c[1]);
+            return Ok(());
+        } else if re!(r"(?is)^(?:owner\s+to|set\s+schema)\b").is_match(action) {
+            return Ok(());
+        } else {
+            return Err(unsupported(stmt));
+        }
+        // Fields keep their values, not the type name, so the fields of this enum are those still
+        // holding its previous values.
+        for f in self.entities.iter_mut().flat_map(|e| e.fields.iter_mut()) {
+            if f.type_family == TypeFamily::Enum && f.enum_values == old {
+                f.enum_values = new.clone();
+            }
+        }
+        self.enums[at].1 = new;
         Ok(())
     }
 
