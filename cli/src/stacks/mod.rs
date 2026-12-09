@@ -1,6 +1,7 @@
 //! Managed `Stack` generation, configuration, and lifecycle.
 
 pub mod command_stack;
+pub mod compose_stack;
 pub mod generate;
 pub mod health;
 pub mod process;
@@ -18,6 +19,7 @@ use crate::trust_guard::{self, Confirmation, TrustAction};
 pub use generate::{
     free_port, generate_target_override, project_name, ExternalEnv, GenerateInput, GeneratedOverride,
 };
+pub use compose_stack::{compose_invocation, StackOp};
 use health::HealthProbe;
 use process::ProcessLauncher;
 
@@ -52,15 +54,11 @@ fn resolve<'a>(env: &StackEnv<'a>, side: StackSide, op: &str, gated: bool) -> Re
     Ok(config)
 }
 
-fn compose_pending(op: &str) -> RecastError {
-    RecastError::GateBlocked { message: format!("compose Stack '{op}' is not available yet") }
-}
-
 pub fn stack_up(env: &StackEnv, side: StackSide) -> Result<Value> {
     let config = resolve(env, side, "up", true)?;
     match config.kind {
         StackKind::Command => command_stack::up(env, side, config),
-        StackKind::Compose => Err(compose_pending("up")),
+        StackKind::Compose => compose_stack::up(env, side, config),
     }
 }
 
@@ -68,10 +66,7 @@ pub fn stack_down(env: &StackEnv, side: StackSide, volumes: bool) -> Result<()> 
     let config = resolve(env, side, "down", false)?;
     match config.kind {
         StackKind::Command => command_stack::down(env, side, config),
-        StackKind::Compose => {
-            let _ = volumes;
-            Err(compose_pending("down"))
-        }
+        StackKind::Compose => compose_stack::down(env, side, volumes)
     }
 }
 
@@ -80,7 +75,7 @@ pub fn stack_status(env: &StackEnv, side: StackSide) -> Result<Value> {
     let config = resolve(env, side, "status", false)?;
     match config.kind {
         StackKind::Command => command_stack::status(env, side, config),
-        StackKind::Compose => Err(compose_pending("status")),
+        StackKind::Compose => compose_stack::status(env, side),
     }
 }
 
@@ -89,7 +84,7 @@ pub fn stack_logs(env: &StackEnv, side: StackSide) -> Result<String> {
     let config = resolve(env, side, "logs", true)?;
     match config.kind {
         StackKind::Command => command_stack::logs(env, side),
-        StackKind::Compose => Err(compose_pending("logs")),
+        StackKind::Compose => compose_stack::logs(env, side),
     }
 }
 
@@ -97,7 +92,7 @@ pub fn stack_reset(env: &StackEnv, side: StackSide) -> Result<()> {
     let config = resolve(env, side, "reset", true)?;
     match config.kind {
         StackKind::Command => command_stack::reset(env, side, config),
-        StackKind::Compose => Err(compose_pending("reset")),
+        StackKind::Compose => compose_stack::reset(env, side, config),
     }
 }
 
@@ -105,6 +100,6 @@ pub fn stack_seed(env: &StackEnv, side: StackSide) -> Result<()> {
     let config = resolve(env, side, "seed", true)?;
     match config.kind {
         StackKind::Command => command_stack::seed(env, config),
-        StackKind::Compose => Err(compose_pending("seed")),
+        StackKind::Compose => compose_stack::seed(env, side, config),
     }
 }
