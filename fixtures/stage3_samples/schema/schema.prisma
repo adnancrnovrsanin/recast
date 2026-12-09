@@ -1,0 +1,19 @@
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  createdAt DateTime @default(now())
+  orders    Order[]
+}
+
+model Order {
+  id     Int     @id @default(autoincrement())
+  userId Int
+  total  Decimal
+  note   String?
+  user   User    @relation(fields: [userId], references: [id])
+}
+
+enum Status {
+  OPEN
+  CLOSED
+}

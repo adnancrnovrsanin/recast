@@ -10,6 +10,8 @@ use crate::components::inventory::{
     read_excerpt, resolve_within, source_inventory,
 };
 use crate::components::scope::{artifact_root, resolve_component};
+use crate::datastore::declarative::{parse_prisma, parse_rails_schema, parse_sql_ddl, parse_sql_migrations};
+use crate::datastore::sqlite_schema::sqlite_schema;
 use crate::error::{RecastError, Result};
 use crate::schema::component::ComponentRecord;
 use crate::schema::recon::{SubsystemSummary, TriageResult};
@@ -51,6 +53,13 @@ const PYTHON: &[&str] = &[
     "api_contract_inspect",
     "python_inventory",
 ];
+const DATASTORE: &[&str] = &[
+    "source_inventory",
+    "source_read",
+    "api_contract_inspect",
+    "schema_from_declarative",
+    "sqlite_schema",
+];
 const BUILD: &[&str] = &[
     "source_inventory",
     "source_read",
@@ -90,6 +99,7 @@ impl ProfileAdapter for WebComponentAdapter {
             "web:node" => NODE,
             "web:python" => PYTHON,
             "web:jvm" | "web:dotnet" | "web:native" => BUILD,
+            "web:datastore" => DATASTORE,
             _ => COMMON,
         }
     }
@@ -119,6 +129,8 @@ impl ProfileAdapter for WebComponentAdapter {
             "package_inventory" => package_inventory(&root),
             "python_inventory" => python_inventory(&root),
             "build_inventory" => build_inventory(&root),
+            "schema_from_declarative" => schema_action(&component, &root, &params, ctx, SchemaSource::Declarative),
+            "sqlite_schema" => schema_action(&component, &root, &params, ctx, SchemaSource::Sqlite),
             "rea_js_analyze" => {
                 let complete = params.get("complete").and_then(Value::as_bool).unwrap_or(false);
                 rea_js_analyze(ctx, &root, complete)
@@ -159,6 +171,58 @@ fn source_read(
         "end_line": excerpt.end_line,
         "sha256": excerpt.sha256,
         "text": excerpt.text,
+        "vault_artifacts": [artifact],
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum SchemaSource {
+    Declarative,
+    Sqlite,
+}
+
+/// Reads a schema from a file or directory under the `Component` root and stores it in the `Vault`.
+fn schema_action(
+    component: &ComponentRecord,
+    root: &Path,
+    params: &Value,
+    ctx: &ActionContext<'_>,
+    source: SchemaSource,
+) -> Result<Value> {
+    let map = params.as_object().cloned().unwrap_or_default();
+    let rel = require_safe_string(&map, "path")?;
+    let path = resolve_within(root, &rel)?;
+    let model = match source {
+        SchemaSource::Sqlite => sqlite_schema(&path)?,
+        SchemaSource::Declarative if path.is_dir() => parse_sql_migrations(&path)?,
+        SchemaSource::Declarative => {
+            let text = std::fs::read_to_string(&path)?;
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".prisma") {
+                parse_prisma(&text)?
+            } else if lower.ends_with(".rb") {
+                parse_rails_schema(&text)?
+            } else if lower.ends_with(".sql") {
+                parse_sql_ddl(&text)?
+            } else {
+                return Err(RecastError::SchemaInvalid {
+                    message: format!("'{rel}' is not a .prisma, .rb, or .sql schema source or a migrations directory"),
+                });
+            }
+        }
+    };
+    let artifact = write_vault_artifact(
+        ctx.vault_dir,
+        "schema",
+        &format!("{}-{}.json", component.id, model.confidence),
+        serde_json::to_string_pretty(&model)?.as_bytes(),
+        "datastore_schema",
+    )?;
+    Ok(json!({
+        "path": rel,
+        "confidence": model.confidence,
+        "entity_count": model.entities.len(),
+        "schema": model,
         "vault_artifacts": [artifact],
     }))
 }
