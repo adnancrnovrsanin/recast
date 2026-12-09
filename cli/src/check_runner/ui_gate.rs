@@ -130,6 +130,7 @@ pub(super) fn run_ui_check(
             cwd: workspace_root.to_path_buf(),
             timeout_secs: capture_timeout,
             stdin: None,
+            env: Vec::new(),
         };
         match runner.run(&capture_req) {
             Ok(cap_out) if cap_out.exit_code == 0 => {}
@@ -198,6 +199,7 @@ pub(super) fn run_ui_check(
         cwd: workspace_root.to_path_buf(),
         timeout_secs,
         stdin: None,
+        env: Vec::new(),
     };
 
     let output = match runner.run(&cmd_req) {

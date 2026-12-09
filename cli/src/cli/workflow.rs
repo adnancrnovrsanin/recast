@@ -20,7 +20,7 @@ use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHE
 use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
 use crate::triage::triage_target;
-use crate::trust_guard::Confirmation;
+use crate::trust_guard;
 use crate::workflow_engine::{self, CheckOutcome};
 
 use super::workspace::resolve_home_dir;
@@ -832,11 +832,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
         Ok((snap.project.clone(), snap.slices[&args.id].clone()))
     })?;
 
-    let confirmation = if args.confirm_target_exec {
-        Confirmation::ExplicitFlag
-    } else {
-        Confirmation::None
-    };
+    let confirmation = trust_guard::confirmation_from_process(args.confirm_target_exec);
 
     let run = run_slice_checks(&OsCommandRunner, &project, &slice, store.root(), confirmation)?;
 
@@ -1243,11 +1239,7 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
 
     let runner = OsCommandRunner;
     let probe = OsToolProbe;
-    let confirmation = if args.confirm_target_exec {
-        Confirmation::ExplicitFlag
-    } else {
-        Confirmation::None
-    };
+    let confirmation = trust_guard::confirmation_from_process(args.confirm_target_exec);
     let registry = ProfileRegistry::default_registry();
     let triage_ctx = ActionContext {
         project: &project,

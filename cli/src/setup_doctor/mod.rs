@@ -820,6 +820,7 @@ fn run_setup_command(
         cwd: cwd.to_path_buf(),
         timeout_secs: 300,
         stdin: None,
+        env: Vec::new(),
     };
     let out = runner.run(&req)?;
     if out.exit_code != 0 {

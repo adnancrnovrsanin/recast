@@ -26,6 +26,8 @@ pub struct CommandRequest {
     pub cwd: PathBuf,
     pub timeout_secs: u64,
     pub stdin: Option<Vec<u8>>,
+    /// Extra variables layered over the inherited parent environment.
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +294,7 @@ impl CommandRunner for OsCommandRunner {
 
         let mut cmd = Command::new(&spawn_prog);
         cmd.args(&spawn_args)
+            .envs(req.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&req.cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -416,6 +419,7 @@ fn build_request(argv: &[String], cwd: &Path, timeout_secs: u64) -> Result<Comma
         cwd: cwd.to_path_buf(),
         timeout_secs,
         stdin: None,
+        env: Vec::new(),
     })
 }
 

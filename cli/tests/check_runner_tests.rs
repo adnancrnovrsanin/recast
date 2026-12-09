@@ -81,7 +81,7 @@ fn real_stub_ui_check_cmd_and_os_timeout_enforcement() {
     // Timeout enforcement via OsCommandRunner.
     let err = OsCommandRunner.run(&CommandRequest {
         program: py.into(), args: vec!["-c".into(), "import time; time.sleep(5)".into()],
-        cwd: dir.path().to_path_buf(), timeout_secs: 1, stdin: None,
+        cwd: dir.path().to_path_buf(), timeout_secs: 1, stdin: None, env: Vec::new(),
     }).unwrap_err();
     assert!(matches!(err, RecastError::Timeout { .. }));
     assert_eq!(err.exit_code(), 2);
@@ -204,6 +204,7 @@ fn os_command_runner_reaps_timeout_with_sleeping_grandchild_without_hanging() {
             cwd: dir.path().to_path_buf(),
             timeout_secs: 1,
             stdin: None,
+            env: Vec::new(),
         })
         .unwrap_err();
     let elapsed = start.elapsed();

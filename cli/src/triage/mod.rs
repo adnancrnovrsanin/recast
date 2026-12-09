@@ -176,6 +176,7 @@ pub fn triage_target(
         cwd: workspace_root.to_path_buf(),
         timeout_secs: 30,
         stdin: None,
+        env: Vec::new(),
     };
 
     if let Ok(out) = runner.run(&req) {

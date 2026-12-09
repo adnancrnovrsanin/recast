@@ -13,7 +13,7 @@ use crate::hook_dispatcher::{dispatch_session_start, dispatch_stop, HostKind};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
 use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
-use crate::trust_guard::Confirmation;
+use crate::trust_guard;
 
 use super::workspace::resolve_home_dir;
 use super::CommandOutput;
@@ -308,11 +308,7 @@ pub(crate) fn cmd_tool(store: &StateStore, args: ToolArgs) -> Result<CommandOutp
     let bridge_host = BridgeHost::discover(&home_dir, None).ok();
     let runner = OsCommandRunner;
     let probe = OsToolProbe;
-    let confirmation = if args.confirm_target_exec {
-        Confirmation::ExplicitFlag
-    } else {
-        Confirmation::None
-    };
+    let confirmation = trust_guard::confirmation_from_process(args.confirm_target_exec);
 
     let registry = ProfileRegistry::default_registry();
     let adapter = registry.require(&args.adapter)?;

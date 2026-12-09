@@ -34,6 +34,27 @@ pub enum RecastError {
     #[error("operation timed out: {message}")]
     Timeout { message: String },
 
+    #[error("docker unavailable: {message}")]
+    DockerUnavailable { message: String },
+
+    #[error("invalid compose configuration: {message}")]
+    ComposeInvalid { message: String },
+
+    #[error("stack port conflict: {message}")]
+    StackPortConflict { message: String },
+
+    #[error("stack unhealthy: {message}")]
+    StackUnhealthy { message: String },
+
+    #[error("exchange unresolved: {message}")]
+    ExchangeUnresolved { message: String },
+
+    #[error("http transport error: {message}")]
+    HttpTransport { message: String },
+
+    #[error("baseline unstable: {message}")]
+    BaselineUnstable { message: String },
+
     #[error("tool error ({tool}): {message}")]
     ToolError { tool: String, message: String },
 
@@ -57,6 +78,13 @@ impl RecastError {
             | Self::SchemaInvalid { .. }
             | Self::PathTraversal { .. }
             | Self::Timeout { .. }
+            | Self::DockerUnavailable { .. }
+            | Self::ComposeInvalid { .. }
+            | Self::StackPortConflict { .. }
+            | Self::StackUnhealthy { .. }
+            | Self::ExchangeUnresolved { .. }
+            | Self::HttpTransport { .. }
+            | Self::BaselineUnstable { .. }
             | Self::ToolError { .. }
             | Self::Io(_)
             | Self::Json(_) => 2,
@@ -75,6 +103,13 @@ impl RecastError {
             Self::SchemaInvalid { .. } => "schema_invalid",
             Self::PathTraversal { .. } => "path_traversal",
             Self::Timeout { .. } => "timeout",
+            Self::DockerUnavailable { .. } => "docker_unavailable",
+            Self::ComposeInvalid { .. } => "compose_invalid",
+            Self::StackPortConflict { .. } => "stack_port_conflict",
+            Self::StackUnhealthy { .. } => "stack_unhealthy",
+            Self::ExchangeUnresolved { .. } => "exchange_unresolved",
+            Self::HttpTransport { .. } => "http_transport",
+            Self::BaselineUnstable { .. } => "baseline_unstable",
             Self::ToolError { .. } => "tool_error",
             Self::Io(_) => "io_error",
             Self::Json(_) => "json_error",

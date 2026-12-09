@@ -15,6 +15,24 @@ pub enum Confirmation {
     ExplicitFlag,
 }
 
+/// Environment variable that confirms Target execution exactly like `--confirm-target-exec`.
+pub const CONFIRM_TARGET_EXEC_ENV: &str = "RECAST_CONFIRM_TARGET_EXEC";
+
+/// `ExplicitFlag` when the flag is set or the env value is exactly `1`.
+pub fn confirmation_from(flag: bool, env_value: Option<&str>) -> Confirmation {
+    if flag || env_value == Some("1") {
+        Confirmation::ExplicitFlag
+    } else {
+        Confirmation::None
+    }
+}
+
+/// Like `confirmation_from`, reading `RECAST_CONFIRM_TARGET_EXEC` from the process environment.
+pub fn confirmation_from_process(flag: bool) -> Confirmation {
+    let value = std::env::var(CONFIRM_TARGET_EXEC_ENV).ok();
+    confirmation_from(flag, value.as_deref())
+}
+
 /// Authorize dynamic Target execution or instrumentation under the Target's Trust Level.
 pub fn authorize(
     trust: TrustLevel,

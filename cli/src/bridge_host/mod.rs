@@ -158,6 +158,7 @@ impl BridgeHost {
             cwd,
             timeout_secs: timeout_secs.max(1),
             stdin: Some(stdin_bytes),
+            env: Vec::new(),
         };
 
         let out = runner.run(&req)?;

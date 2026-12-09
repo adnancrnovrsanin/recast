@@ -107,6 +107,7 @@ fn run_ilspycmd(
         cwd: ctx.workspace_root.to_path_buf(),
         timeout_secs,
         stdin: None,
+        env: Vec::new(),
     };
     let out = ctx.runner.run(&req)?;
     if out.exit_code != 0 {
