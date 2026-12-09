@@ -1,5 +1,6 @@
 pub mod components;
 pub mod db;
+pub mod http;
 pub mod stacks;
 pub mod tools;
 pub mod workflow;
@@ -118,6 +119,12 @@ pub enum Commands {
         command: db::DbCommands,
     },
 
+    /// Replay recorded HTTP Exchanges and compare responses
+    Http {
+        #[command(subcommand)]
+        command: http::HttpCommands,
+    },
+
     /// Invoke a ProfileAdapter tool action (trust-gated for dynamic execution)
     Tool(tools::ToolArgs),
 }
@@ -173,6 +180,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Component { command } => components::cmd_component(&store, command),
         Commands::Stack { command } => stacks::cmd_stack(&store, command),
         Commands::Db { command } => db::cmd_db(&store, command),
+        Commands::Http { command } => http::cmd_http(&store, command),
         Commands::Tool(args) => tools::cmd_tool(&store, args),
         Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
