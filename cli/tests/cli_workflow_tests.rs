@@ -1246,3 +1246,61 @@ fn cli_project_ui_check_lucy_resolves_look_compare_and_errors_when_missing() {
     assert_eq!(parsed["project"]["ui_check_cmd"]["timeout_secs"], 120);
 }
 
+
+#[test]
+fn recon_triage_only_reports_binding_without_committing_state() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "https://app.example.invalid",
+                "--kind",
+                "web",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "sandbox-only",
+                "--json",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (c, out, err) = run_full(dir.path(), &["recon", "--triage-only", "--json"]);
+    assert_eq!(c, 0, "stdout: {out}\nstderr: {err}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["triage"]["subprofile"], "web");
+    assert_eq!(parsed["binding"]["profile"], "web");
+    assert_eq!(parsed["binding"]["subprofile"], "web");
+    assert_eq!(parsed["binding"]["auto_bound"], true);
+
+    // Nothing is committed: no recon report, no pause, project stays generic.
+    assert!(!dir.path().join(".recast").join("recon.json").exists());
+    let (_, st) = run(dir.path(), &["status", "--json"]);
+    let st: Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(st["state"]["recon_completed"], false);
+    assert!(st["state"]["pause"].is_null());
+    assert_eq!(st["project"]["subprofile"], "generic");
+
+    // Triage-only and --input are mutually exclusive.
+    let draft = dir.path().join("draft.json");
+    fs::write(&draft, r#"{"schema_version":1}"#).unwrap();
+    let (c, _, _) = run_full(
+        dir.path(),
+        &["recon", "--triage-only", "--input", draft.to_str().unwrap()],
+    );
+    assert_eq!(c, 2);
+
+    // The real Recon still runs afterwards and binds the same Subprofile.
+    let (c, out, err) = run_full(dir.path(), &["recon", "--skip-bridges", "--json"]);
+    assert_eq!(c, 0, "stdout: {out}\nstderr: {err}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["recon"]["triage"]["subprofile"], "web");
+}

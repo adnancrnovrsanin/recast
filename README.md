@@ -2,6 +2,8 @@
 
 Recast drives evidence-led software replacement and targeted analysis starting from an existing `Target` rather than clean source code. One Rust binary owns workspace state, workflow transitions, triage, archive inspection (`.jar`/`.class`, `.asar`), `Claim` gates, `Parity Check` execution, and host hook dispatch. Python bridges in `bridges/` and external CLI tools handle Ghidra, Frida, `rea`, `ilspycmd`, `cfr`, `pycdc`, UI tree inspection, Playwright CDP, mitmproxy, and `tshark` packet inspection.
 
+To run a migration, read [docs/USAGE.md](docs/USAGE.md). The rest of this README covers building, installing, and testing Recast.
+
 ## License
 
 Recast is licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
@@ -128,6 +130,7 @@ node --test .opencode-plugin/index.test.mjs
 
 ## Documentation
 
+- [docs/USAGE.md](docs/USAGE.md): how to run a migration or a study from your AI host, what `/recast` asks, and where you approve.
 - [CONTEXT.md](CONTEXT.md): canonical domain vocabulary shared across the CLI, schemas, hooks, and skills.
 - [docs/specs/recast-stage1.md](docs/specs/recast-stage1.md): as-built Stage 1 architecture, schemas, CLI commands, and gate rules.
 - [docs/specs/recast-stage2.md](docs/specs/recast-stage2.md): as-built Stage 2 desktop adapters, triage priority, shared `ui_tree`/`tshark`/`rea` modules, and subprofile-scoped `doctor`/`setup`.

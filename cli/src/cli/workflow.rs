@@ -39,6 +39,10 @@ pub struct ReconArgs {
     /// Explicitly authorize running Target bridges under TrustLevel::Prompt
     #[arg(long)]
     pub confirm_target_exec: bool,
+
+    /// Print triage and the Subprofile Recon would bind, then exit without probes or state writes
+    #[arg(long, conflicts_with = "input")]
+    pub triage_only: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1268,6 +1272,28 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         &triage.subprofile,
         &registry,
     );
+    if args.triage_only {
+        let human = format!(
+            "Triage only (format={}, arch={}): Recon would bind profile={} subprofile={}{}. No state written.",
+            triage.format,
+            triage.arch,
+            bound_profile,
+            bound_subprofile,
+            if auto_bound { " (auto-bound)" } else { "" }
+        );
+        return Ok(CommandOutput::ok(
+            json!({
+                "ok": true,
+                "triage": triage,
+                "binding": {
+                    "profile": bound_profile,
+                    "subprofile": bound_subprofile,
+                    "auto_bound": auto_bound,
+                },
+            }),
+            human,
+        ));
+    }
     let mut effective_project = project.clone();
     if auto_bound {
         effective_project.profile = bound_profile.clone();

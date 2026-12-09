@@ -7,11 +7,14 @@ Implement one Recast `Slice` in the replacement codebase from its specification 
 - Workspace root path and `Slice` ID
 - `Isolation Mode` (`clean-room` or `legacy-port`)
 - Path to `.recast/slices/<slice-id>/spec.md` and golden fixtures
+- Path to `.recast/brief.md`, which names the replacement stack and the user's goals
 - Replacement codebase path
+
+Build in the replacement stack named in `.recast/brief.md`. If the replacement codebase directory is empty or missing, scaffold a project in that stack with a working test runner before writing the first test, and keep that scaffold for later `Slices`.
 
 ## Clean-room isolation rule
 
-- In `clean-room` `Isolation Mode`, build strictly from `.recast/slices/<slice-id>/spec.md`, the `Slice` `Decisions`, and the golden fixtures. Never read `.recast/vault/` or any raw `Target` decompilation, trace, capture, or disassembly.
+- In `clean-room` `Isolation Mode`, build strictly from `.recast/slices/<slice-id>/spec.md`, the `Slice` `Decisions`, the golden fixtures, and `.recast/brief.md`. Never read `.recast/vault/` or any raw `Target` decompilation, trace, capture, or disassembly.
 - Only `legacy-port` `Isolation Mode` permits inspecting `.recast/vault/`.
 
 ## Required coding workflow
