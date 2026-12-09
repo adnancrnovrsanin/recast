@@ -1,6 +1,5 @@
 //! Sequential Exchange replay: one cookie jar, captures, substitutions, and origin rewriting.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
@@ -73,11 +72,10 @@ impl Unresolved {
 
 struct Ctx<'a> {
     captures: BTreeMap<String, String>,
-    secrets: &'a dyn SecretSource,
     recorded: &'a BTreeMap<String, String>,
     live: &'a BTreeMap<String, String>,
-    /// Every secret resolved so far (name to value), so responses can be scrubbed of echoes.
-    used_secrets: RefCell<BTreeMap<String, String>>,
+    /// Every secret the fixture uses (name to value), resolved before the first request.
+    secret_values: &'a BTreeMap<String, String>,
 }
 
 fn placeholder() -> &'static Regex {
@@ -110,11 +108,7 @@ impl Ctx<'_> {
             out.push_str(&s[last..whole.start()]);
             let name = &m[1];
             let value = match name.strip_prefix("secret:") {
-                Some(secret) => {
-                    let value = self.secrets.get(secret).ok_or_else(|| Unresolved::Secret(secret.to_string()))?;
-                    self.used_secrets.borrow_mut().insert(secret.to_string(), value.clone());
-                    value
-                }
+                Some(secret) => self.secret_values.get(secret).cloned().ok_or_else(|| Unresolved::Secret(secret.to_string()))?,
                 None => self.captures.get(name).cloned().ok_or_else(|| Unresolved::Capture(name.to_string()))?,
             };
             out.push_str(&value);
@@ -141,45 +135,75 @@ impl Ctx<'_> {
     }
 }
 
-impl Ctx<'_> {
-    /// Replace every occurrence of each resolved secret value (raw, JSON-escaped, or
-    /// percent-encoded) with `${secret:NAME}`.
-    fn scrub(&self, text: &str) -> String {
-        let used = self.used_secrets.borrow();
-        let mut order: Vec<(&String, &String)> = used.iter().filter(|(_, v)| !v.is_empty()).collect();
-        order.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-        let mut out = text.to_string();
-        for (name, value) in order {
+/// Replaces secret values with `${secret:NAME}` in everything that reaches an output sink
+/// (mismatches, transcripts, reports). It works on decoded text and JSON string leaves and keys,
+/// so escape styles (`\/`, an accented letter, `&`) cannot hide an echo.
+pub struct Scrubber {
+    /// Longest needle first.
+    forms: Vec<(String, String)>,
+}
+
+impl Scrubber {
+    pub fn new(secrets: &BTreeMap<String, String>) -> Self {
+        let mut forms = Vec::new();
+        for (name, value) in secrets.iter().filter(|(_, v)| !v.is_empty()) {
             let marker = format!("${{secret:{name}}}");
-            let json_escaped = Value::String(value.clone()).to_string();
-            let forms = [value.clone(), json_escaped[1..json_escaped.len() - 1].to_string(), percent_encode(value)];
-            for form in forms.iter().filter(|f| !f.is_empty()) {
-                out = out.replace(form.as_str(), &marker);
+            forms.push((value.clone(), marker.clone()));
+            // A Latin-1 body decoded lossily shows the secret's bytes as U+FFFD.
+            if value.chars().all(|c| (c as u32) < 256) {
+                let latin1: Vec<u8> = value.chars().map(|c| c as u8).collect();
+                let lossy = String::from_utf8_lossy(&latin1).into_owned();
+                if lossy != *value {
+                    forms.push((lossy, marker));
+                }
+            }
+        }
+        forms.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
+        Self { forms }
+    }
+
+    pub fn scrub_text(&self, text: &str) -> String {
+        self.forms.iter().fold(text.to_string(), |acc, (needle, marker)| acc.replace(needle.as_str(), marker))
+    }
+
+    pub fn scrub_value(&self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(self.scrub_text(s)),
+            Value::Array(a) => Value::Array(a.iter().map(|x| self.scrub_value(x)).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (self.scrub_text(k), self.scrub_value(x))).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn scrub_mismatch(&self, mut m: Mismatch) -> Mismatch {
+        m.location = self.scrub_text(&m.location);
+        m.expected = self.scrub_value(&m.expected);
+        m.actual = self.scrub_value(&m.actual);
+        m
+    }
+
+    /// A response safe to transcribe and report. Hashes of non-text bodies are untouched.
+    fn scrub_response(&self, actual: &ActualResponse) -> ActualResponse {
+        let mut out = actual.clone();
+        for v in out.headers.values_mut() {
+            *v = self.scrub_text(v);
+        }
+        if let Ok(text) = std::str::from_utf8(&actual.body) {
+            let is_json = actual.headers.get("content-type").is_some_and(|t| t.to_ascii_lowercase().contains("json"));
+            let parsed = if is_json { serde_json::from_str::<Value>(text).ok() } else { None };
+            let scrubbed = match parsed {
+                Some(v) => {
+                    let clean = self.scrub_value(&v);
+                    if clean == v { None } else { Some(clean.to_string()) }
+                }
+                None => Some(self.scrub_text(text)).filter(|t| t != text),
+            };
+            if let Some(t) = scrubbed {
+                out.body = t.into_bytes();
             }
         }
         out
     }
-
-    fn scrub_response(&self, actual: &mut ActualResponse) {
-        if self.used_secrets.borrow().is_empty() {
-            return;
-        }
-        for v in actual.headers.values_mut() {
-            *v = self.scrub(v);
-        }
-        if let Ok(text) = std::str::from_utf8(&actual.body) {
-            let scrubbed = self.scrub(text);
-            if scrubbed != text {
-                actual.body = scrubbed.into_bytes();
-            }
-        }
-    }
-}
-
-fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
 }
 
 fn strings_of_value<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
@@ -207,13 +231,20 @@ fn request_strings(ex: &Exchange) -> Vec<&str> {
 
 /// Before any request: every `${name}` must be a capture declared by an earlier Exchange and every
 /// `${secret:NAME}` must resolve.
-fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Result<()> {
+fn resolve_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Result<BTreeMap<String, String>> {
     let mut declared = BTreeSet::new();
+    let mut values = BTreeMap::new();
     for ex in &file.exchanges {
         for text in request_strings(ex) {
             for m in placeholder().captures_iter(text) {
                 let unresolved = match m[1].strip_prefix("secret:") {
-                    Some(secret) => secrets.get(secret).is_none().then(|| Unresolved::Secret(secret.to_string())),
+                    Some(secret) => match secrets.get(secret) {
+                        Some(value) => {
+                            values.insert(secret.to_string(), value);
+                            None
+                        }
+                        None => Some(Unresolved::Secret(secret.to_string())),
+                    },
                     None => (!declared.contains(&m[1])).then(|| Unresolved::Capture(m[1].to_string())),
                 };
                 if let Some(u) = unresolved {
@@ -223,7 +254,13 @@ fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Result<(
         }
         declared.extend(ex.captures.iter().map(|c| c.name.to_string()));
     }
-    Ok(())
+    Ok(values)
+}
+
+/// Static fixture check, run before anything has side effects: every `${name}` is a capture
+/// declared by an earlier Exchange and every `${secret:NAME}` resolves.
+pub fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Result<()> {
+    resolve_references(file, secrets).map(|_| ())
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -377,12 +414,13 @@ pub fn replay(file: &ExchangeFile, opts: &ReplayOptions, secrets: &dyn SecretSou
             });
         }
     }
-    check_references(file, secrets)?;
+    let secret_values = resolve_references(file, secrets)?;
+    let scrubber = Scrubber::new(&secret_values);
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(opts.request_timeout_secs))
         .build();
-    let mut ctx = Ctx { captures: BTreeMap::new(), secrets, recorded: &file.recorded_origins, live: &opts.origins, used_secrets: RefCell::new(BTreeMap::new()) };
+    let mut ctx = Ctx { captures: BTreeMap::new(), recorded: &file.recorded_origins, live: &opts.origins, secret_values: &secret_values };
     let mut results = Vec::new();
     for ex in &file.exchanges {
         let result = |mismatches, transport_error, actual| ExchangeResult { id: ex.id.clone(), mismatches, transport_error, actual };
@@ -439,11 +477,11 @@ pub fn replay(file: &ExchangeFile, opts: &ReplayOptions, secrets: &dyn SecretSou
                         }
                     }
                 }
-                // Captures come from the raw response; everything that is compared or reported is scrubbed.
-                ctx.scrub_response(&mut actual);
+                // Compare the raw response; scrub only what leaves this function.
                 let mut mismatches = compare_exchange(ex, &actual);
                 mismatches.extend(missing);
-                results.push(result(mismatches, None, Some(actual)));
+                let mismatches = mismatches.into_iter().map(|m| scrubber.scrub_mismatch(m)).collect();
+                results.push(result(mismatches, None, Some(scrubber.scrub_response(&actual))));
             }
         }
     }

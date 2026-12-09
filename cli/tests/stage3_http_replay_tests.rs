@@ -87,20 +87,26 @@ impl ScriptedServer {
                 let Some((method, path, rec)) = read_request(&mut stream) else { continue };
                 seen2.lock().unwrap().push(rec);
                 let key = format!("{method} {path}");
-                let response = match script.iter().find(|(k, ..)| *k == key) {
+                let response: Vec<u8> = match script.iter().find(|(k, ..)| *k == key) {
                     Some((_, status, body, headers)) => {
-                        let mut out = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                        // `LATIN1:` bodies are sent as one byte per char (not valid UTF-8 above U+007F).
+                        let body_bytes: Vec<u8> = match body.strip_prefix("LATIN1:") {
+                            Some(text) => text.chars().map(|c| c as u8).collect(),
+                            None => body.as_bytes().to_vec(),
+                        };
+                        let mut out = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n", body_bytes.len());
                         if body.starts_with('{') {
                             out.push_str("Content-Type: application/json\r\n");
                         }
                         for (k, v) in headers {
                             out.push_str(&format!("{k}: {}\r\n", v.replace("LOCATION_SELF", &url2)));
                         }
-                        format!("{out}\r\n{body}")
+                        out.push_str("\r\n");
+                        [out.into_bytes(), body_bytes].concat()
                     }
-                    None => "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    None => b"HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                 };
-                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&response);
             }
         });
         Self { url, addr, stop, seen, handle: Some(handle) }
@@ -439,7 +445,7 @@ fn echoed_secrets_never_reach_reports_json_or_transcripts() {
     let tmp = workspace("trusted", "candidate", &srv.url(), 0);
     let ex = json!({"schema_version": 1, "exchanges": [{
         "id": "echo",
-        "request": {"method": "GET", "path": "/echo", "headers": {"X-Key": "${secret:ECHO_KEY}"}},
+        "request": {"method": "GET", "path": "/echo", "query": [["k", "${secret:ECHO_KEY}"]]},
         "expect": {"status": 200, "headers": {"x-echo": "other"}, "body": {"json": {"echo": "different", "note": "x"}}}
     }]});
     fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
@@ -551,4 +557,100 @@ fn candidate_unhealthy_reset_exits_1_and_reports_the_unhealthy_log() {
     let logs = r["logs"].as_str().unwrap_or_else(|| panic!("{r}"));
     assert!(logs.starts_with(".recast/vault/stacks/") && logs.ends_with("candidate-unhealthy.log"), "{logs}");
     assert!(tmp.path().join(logs).exists());
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// Runs one Exchange expecting `expect` against a server answering `body`, with the secret `value`,
+/// and asserts the value is in none of the outputs.
+fn assert_echo_hidden(value: &str, body: &'static str, headers: Vec<(&'static str, &'static str)>, expect: Value) {
+    let srv = ScriptedServer::start(vec![("GET /echo", 200, body, headers)]);
+    let tmp = workspace("trusted", "candidate", &srv.url(), 0);
+    let ex = json!({"schema_version": 1, "exchanges": [{
+        "id": "echo",
+        "request": {"method": "GET", "path": "/echo", "query": [["k", "${secret:ECHO_KEY}"]]},
+        "expect": expect
+    }]});
+    fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
+    let envs = [("RECAST_SECRET_ECHO_KEY", value)];
+    let report = tmp.path().join("report.json");
+    let (code, out, err) = recast_env(
+        tmp.path(),
+        &["--json", "http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--report", report.to_str().unwrap()],
+        &envs,
+    );
+    assert_eq!(code, 1, "{out}{err}");
+    let (tcode, tout, terr) =
+        recast_env(tmp.path(), &["http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--emit-transcript"], &envs);
+    assert_eq!(tcode, 0, "{terr}");
+    let file_text = fs::read_to_string(&report).unwrap();
+    for text in [&out, &err, &file_text, &tout, &terr] {
+        assert!(!text.contains(value), "secret leaked: {text}");
+    }
+    assert!(file_text.contains("${secret:ECHO_KEY}"), "{file_text}");
+    let r: Value = serde_json::from_str(&file_text).unwrap();
+    assert!(r["exchanges"][0]["transport_error"].is_null(), "the request must reach the server: {r}");
+}
+
+#[test]
+fn escaped_echoes_of_secrets_stay_out_of_every_output() {
+    let json_expect = json!({"status": 200, "body": {"json": {"echo": "different"}}});
+    let backslash = '\\';
+    let e = char::from(0xE9u8);
+    // PHP escapes the slash.
+    assert_echo_hidden("pa/ss", leak(format!("{{\"echo\":\"pa{backslash}/ss\"}}")), vec![], json_expect.clone());
+    // Go escapes `&` as a unicode escape.
+    assert_echo_hidden("a&b", leak(format!("{{\"echo\":\"a{backslash}u0026b\"}}")), vec![], json_expect.clone());
+    // ASCII-only unicode escapes of a non-ASCII secret.
+    assert_echo_hidden(&format!("caf{e}"), leak(format!("{{\"echo\":\"caf{backslash}u00e9\"}}")), vec![], json_expect.clone());
+    // A Latin-1 (not UTF-8) text body.
+    assert_echo_hidden(
+        &format!("caf{e}"),
+        leak(format!("LATIN1:token=caf{e}")),
+        vec![("content-type", "text/plain")],
+        json!({"status": 200, "body": {"text": "token=other"}}),
+    );
+    // A secret as an object key.
+    assert_echo_hidden("key-secret-7", r#"{"key-secret-7":1}"#, vec![], json_expect);
+}
+
+#[test]
+fn a_short_secret_does_not_change_the_parity_verdict() {
+    let srv = ScriptedServer::start(vec![("GET /r", 200, r#"{"n":1,"id":"a1"}"#, vec![])]);
+    let tmp = workspace("trusted", "candidate", &srv.url(), 0);
+    let ex = json!({"schema_version": 1, "exchanges": [{
+        "id": "short",
+        "request": {"method": "GET", "path": "/r", "headers": {"X-Key": "${secret:SHORT}"}},
+        "expect": {"status": 200, "body": {"json": {"n": 1, "id": "a1"}}}
+    }]});
+    fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
+    let (code, ..) = recast_env(
+        tmp.path(),
+        &["http", "replay", "--exchanges", "ex.json", "--side", "candidate"],
+        &[("RECAST_SECRET_SHORT", "1")],
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn an_invalid_fixture_exits_2_before_any_reset() {
+    let tmp = workspace("trusted", "candidate", "http://127.0.0.1:9", 0);
+    let bin = env!("CARGO_BIN_EXE_recast").to_string();
+    edit_project(tmp.path(), |p| {
+        let c = &mut p["stacks"]["candidate"];
+        c["start"] = json!([bin, "--help"]);
+        c["health_url"] = json!("http://127.0.0.1:9/");
+        c["wait_timeout_secs"] = json!(1);
+    });
+    let ex = json!({"schema_version": 1, "exchanges": [
+        {"id": "x", "request": {"method": "GET", "path": "/a", "headers": {"X": "${nope}"}}, "expect": {"status": 200}}
+    ]});
+    fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
+    let (code, out, _) = recast(tmp.path(), &["--json", "http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--reset"]);
+    assert_eq!(code, 2);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "exchange_unresolved");
+    assert!(!tmp.path().join(".recast/vault/stacks").exists(), "no reset ran");
+    assert!(!tmp.path().join(".recast/stacks/candidate.log").exists(), "no Stack was started");
 }

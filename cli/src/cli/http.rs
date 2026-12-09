@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::http_parity::model::{load_exchange_file, ExchangeFile, Matcher};
-use crate::http_parity::replay::{format_transcript, replay, transcript_lines, ExchangeResult, ReplayOptions};
+use crate::http_parity::replay::{check_references, format_transcript, replay, transcript_lines, ExchangeResult, ReplayOptions};
 use crate::http_parity::secrets::WorkspaceSecrets;
 use crate::schema::project::TrustLevel;
 use crate::schema::stack::StackSide;
@@ -168,6 +168,8 @@ fn cmd_replay(store: &StateStore, args: ReplayArgs) -> Result<CommandOutput> {
     if args.reset && side.is_none() {
         return Err(RecastError::SchemaInvalid { message: "--reset needs --side".to_string() });
     }
+    // An invalid fixture must never reset a Stack or send a request.
+    check_references(&file, &WorkspaceSecrets::new(store.root()))?;
     let project = store.load_project().ok();
     let trust = project.as_ref().map_or(TrustLevel::Prompt, |p| p.target.trust);
     let confirmation = confirmation_from_process(args.confirm_target_exec);
