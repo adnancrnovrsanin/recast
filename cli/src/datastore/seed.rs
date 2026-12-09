@@ -35,7 +35,8 @@ fn schema_invalid(message: String) -> RecastError {
 }
 
 /// A filter is one SQL boolean expression: no statement separators, comments, client
-/// meta-commands (backslash), line breaks, or `UNION` (which could read fields the secret gate never saw).
+/// meta-commands (backslash), line breaks, `UNION`/`SELECT` (which could read fields the secret gate never saw),
+/// and unbalanced parentheses (which could close the `WHERE (...)` wrapper).
 fn forbidden_filter_token(filter: &str) -> Option<&'static str> {
     for (token, label) in [
         (";", "';'"),
@@ -50,15 +51,46 @@ fn forbidden_filter_token(filter: &str) -> Option<&'static str> {
             return Some(label);
         }
     }
+    if filter.contains('#') {
+        return Some("'#'");
+    }
     let lower = filter.to_ascii_lowercase();
+    if has_word(&lower, "union") {
+        return Some("the word UNION");
+    }
+    if has_word(&lower, "select") {
+        return Some("the word SELECT (subqueries)");
+    }
+    if !parentheses_balanced(filter) {
+        return Some("unbalanced parentheses or an unterminated string literal");
+    }
+    None
+}
+
+fn has_word(lower: &str, word: &str) -> bool {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    lower
-        .match_indices("union")
-        .any(|(i, w)| {
-            !lower[..i].chars().next_back().is_some_and(is_word)
-                && !lower[i + w.len()..].chars().next().is_some_and(is_word)
-        })
-        .then_some("the word UNION")
+    lower.match_indices(word).any(|(i, w)| {
+        !lower[..i].chars().next_back().is_some_and(is_word) && !lower[i + w.len()..].chars().next().is_some_and(is_word)
+    })
+}
+
+/// Parentheses outside single-quoted literals must nest and close (an escaped `''` toggles the
+/// literal twice); an unterminated literal fails. This keeps the filter inside its `WHERE (...)`.
+fn parentheses_balanced(filter: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_literal = false;
+    for c in filter.chars() {
+        match c {
+            '\'' => in_literal = !in_literal,
+            '(' if !in_literal => depth += 1,
+            ')' if !in_literal => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0 && !in_literal
 }
 
 fn validate(entities: &[String], limit: usize, filters: &BTreeMap<String, String>) -> Result<()> {

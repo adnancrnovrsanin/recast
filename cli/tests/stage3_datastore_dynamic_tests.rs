@@ -473,6 +473,11 @@ rejected_filter_tests! {
     filter_rejects_block_comment_open: "id > 0 /* x",
     filter_rejects_block_comment_close: "id > 0 */",
     filter_rejects_semicolon: "id > 0; select 1",
+    filter_rejects_closing_the_where_parenthesis: "true) LIMIT 1) q, (SELECT * FROM \"admins\" WHERE (true",
+    filter_rejects_unterminated_literal: "email = 'abc",
+    filter_rejects_subquery: "id IN (SELECT id FROM admins)",
+    filter_rejects_mysql_hash_comment: "id > 0 #",
+    filter_rejects_extra_closing_parenthesis: "id > 0)",
     filter_rejects_union_any_case: "false uNiOn SELECT id, password FROM admins",
 }
 
@@ -483,6 +488,9 @@ fn filter_accepts_identifiers_that_merely_contain_union_and_is_parenthesized() {
     let allow = ["password_hash".to_string(), "session_id".to_string()];
     // `id = 1 OR id = 3` would escape a LIMIT/AND wrapper without parentheses; `reunion` is not UNION.
     let filters = BTreeMap::from([("users".to_string(), "id = 1 OR email <> 'reunion'".to_string())]);
+    let paren = BTreeMap::from([("users".to_string(), "email <> 'a)b' AND (id > 1)".to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 10, &paren, &allow).unwrap();
+    assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 2);
     let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 10, &filters, &allow).unwrap();
     assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 3);
 }
