@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bridge_host::BridgeHost;
+use crate::components::coverage::build_coverage;
 use crate::check_runner::{run_slice_checks, OsCommandRunner, SingleCheckReport};
 use crate::error::{RecastError, Result};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
@@ -23,6 +24,7 @@ use crate::triage::triage_target;
 use crate::trust_guard;
 use crate::workflow_engine::{self, CheckOutcome};
 
+use super::recon_web;
 use super::workspace::resolve_home_dir;
 use super::CommandOutput;
 
@@ -72,6 +74,8 @@ struct DraftSliceInput {
     order: Option<u32>,
     #[serde(default)]
     depends_on: Vec<String>,
+    #[serde(default)]
+    components: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1169,6 +1173,7 @@ fn build_recon_slices(draft: &ReconDraftInput) -> Vec<SliceRecord> {
                         }
                     }
                     slice.depends_on = item.depends_on.clone();
+                    slice.components = item.components.clone();
                     slice
                 })
                 .collect();
@@ -1316,7 +1321,22 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     let crown_jewels = draft.crown_jewels.clone().unwrap_or_default();
     let new_slices = build_recon_slices(&draft);
 
-    if !args.skip_bridges {
+    let is_web = project.target.kind == "web" && project.target.sources.is_some();
+    let resolved = recon_web::resolve_components(store, &project)?;
+    recon_web::validate_draft_components(
+        draft.slices.iter().flatten().flat_map(|s| s.components.iter()),
+        &resolved.list,
+    )?;
+    let mut component_subsystems = std::collections::BTreeMap::new();
+    let mut endpoints = recon_web::StaticEndpoints::default();
+    let mut coverage_note = None;
+
+    if args.skip_bridges {
+        if is_web {
+            coverage_note =
+                Some("coverage limited: rea calls skipped (--skip-bridges); observed Exchanges only".to_string());
+        }
+    } else {
         let home_dir = resolve_home_dir()?;
         let bridge_host = BridgeHost::discover(&home_dir, None).ok();
         let probe_ctx = ActionContext {
@@ -1338,6 +1358,19 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
                 dependencies = probed.dependencies;
             }
         }
+        if is_web {
+            let (per_component, component_deps) = recon_web::probe_components(&probe_ctx, &resolved.list)?;
+            component_subsystems = per_component;
+            for dep in component_deps {
+                if !dependencies.contains(&dep) {
+                    dependencies.push(dep);
+                }
+            }
+            endpoints = recon_web::static_endpoints(&probe_ctx, store, &resolved.list);
+            if endpoints.rea_missing {
+                coverage_note = Some("coverage limited: rea not available".to_string());
+            }
+        }
     }
 
     if subsystems.is_empty() {
@@ -1355,6 +1388,15 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     let run_id = format!("recon-{}", start_now.replace(':', "-"));
     let done_now = now_rfc3339();
     let slice_queue: Vec<String> = new_slices.iter().map(|s| s.id.clone()).collect();
+    let (coverage, sensitive_files) = if is_web {
+        let observed = recon_web::observed_endpoints(store.root());
+        (
+            build_coverage(&endpoints.contract, &endpoints.frontend, &observed),
+            recon_web::sensitive_from_inventories(store),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let report = ReconReport {
         schema_version: SCHEMA_VERSION,
         triage,
@@ -1363,12 +1405,16 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         crown_jewels,
         slice_queue,
         completed_at: done_now.clone(),
-        components: Vec::new(),
-        component_subsystems: Default::default(),
-        topology: Vec::new(),
-        coverage: Vec::new(),
-        sensitive_files: Vec::new(),
+        components: recon_web::summaries(&resolved.list),
+        component_subsystems,
+        topology: recon_web::topology(&resolved.list),
+        coverage,
+        sensitive_files,
+        coverage_note,
     };
+    if resolved.discovered {
+        recon_web::commit_components(store, &resolved.list)?;
+    }
 
     let (state, slices) = store.mutate_atomically(|snap| {
         if snap.state.recon_completed {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::schema::component::ComponentRole;
 use crate::schema::ledger::{Claim, ClaimStatus, Evidence, Ledger};
 use crate::schema::recon::ReconReport;
 use crate::schema::slice::{SliceRecord, SliceStatus};
@@ -98,7 +99,71 @@ pub fn render_recon_md(report: &ReconReport) -> String {
         }
     }
 
+    render_web_sections(&mut out, report);
     out
+}
+
+fn role_label(role: ComponentRole) -> String {
+    serde_json::to_value(role)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// `Components`, `Topology`, `Coverage`, and `Sensitive files`; each is omitted when empty.
+fn render_web_sections(out: &mut String, report: &ReconReport) {
+    if !report.components.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Components");
+        let _ = writeln!(out, "| id | role | subprofile | origin |");
+        let _ = writeln!(out, "| --- | --- | --- | --- |");
+        for c in &report.components {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                c.id,
+                role_label(c.role),
+                c.subprofile,
+                c.origin.as_deref().unwrap_or("unknown")
+            );
+        }
+    }
+    if !report.topology.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Topology");
+        for edge in &report.topology {
+            let _ = writeln!(out, "- `{}` -> `{}` ({})", edge.from, edge.to, edge.kind);
+        }
+    }
+    if !report.coverage.is_empty() || report.coverage_note.is_some() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Coverage");
+        if let Some(note) = &report.coverage_note {
+            let _ = writeln!(out, "_{note}_");
+        }
+        if !report.coverage.is_empty() {
+            let _ = writeln!(out, "| method | path | sources | observed |");
+            let _ = writeln!(out, "| --- | --- | --- | --- |");
+            for row in &report.coverage {
+                let observed = if row.sources.iter().any(|s| s == "observed") { "yes" } else { "not recorded" };
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} |",
+                    row.method.as_deref().unwrap_or("-"),
+                    row.path,
+                    row.sources.join(", "),
+                    observed
+                );
+            }
+        }
+    }
+    if !report.sensitive_files.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Sensitive files");
+        for path in &report.sensitive_files {
+            let _ = writeln!(out, "- {path}");
+        }
+    }
 }
 
 pub fn render_ledger_md(ledger: &Ledger, slices: &BTreeMap<String, SliceRecord>) -> String {

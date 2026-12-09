@@ -44,7 +44,7 @@ fn init_atomic_mutation_vault_ingest_and_deterministic_markdown() {
             dependencies: vec!["bcrypt.dll".into()],
             crown_jewels: vec![CrownJewel { id: "cj-1".into(), name: "PPK v3".into(), location: "0x401000".into(), risk: "high".into() }],
             slice_queue: vec!["s1".into()], completed_at: "2026-12-08T00:00:00Z".into(),
-            components: vec![], component_subsystems: Default::default(), topology: vec![], coverage: vec![], sensitive_files: vec![],
+            components: vec![], component_subsystems: Default::default(), topology: vec![], coverage: vec![], sensitive_files: vec![], coverage_note: None,
         });
         Ok(())
     }).unwrap();

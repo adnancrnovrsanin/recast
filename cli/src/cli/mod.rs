@@ -1,6 +1,7 @@
 pub mod components;
 pub mod db;
 pub mod http;
+pub mod recon_web;
 pub mod stacks;
 pub mod tools;
 pub mod workflow;

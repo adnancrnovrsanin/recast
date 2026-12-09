@@ -37,6 +37,8 @@ pub struct ReconComponentSummary {
     pub id: String,
     pub role: ComponentRole,
     pub subprofile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,4 +76,7 @@ pub struct ReconReport {
     pub coverage: Vec<CoverageRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensitive_files: Vec<String>,
+    /// Why `coverage` is limited (for example `rea` missing), shown in `recon.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_note: Option<String>,
 }
