@@ -1,7 +1,10 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde_json::{json, Map, Value};
 
 use crate::bridge_host::VaultArtifactRef;
-use crate::check_runner::CommandRequest;
+use crate::check_runner::{CommandOutput, CommandRequest};
 use crate::error::{RecastError, Result};
 use crate::schema::recon::SubsystemSummary;
 
@@ -25,11 +28,11 @@ fn resolve_rea_bin(ctx: &ActionContext<'_>) -> Result<String> {
     Ok(bin.to_string_lossy().into_owned())
 }
 
-fn run_rea_json(
+fn run_rea_raw(
     ctx: &ActionContext<'_>,
     args: Vec<String>,
     timeout_secs: u64,
-) -> Result<(String, Value)> {
+) -> Result<CommandOutput> {
     let program = resolve_rea_bin(ctx)?;
     let req = CommandRequest {
         program,
@@ -52,6 +55,15 @@ fn run_rea_json(
             message: format!("rea exited with {}: {}", out.exit_code, detail),
         });
     }
+    Ok(out)
+}
+
+fn run_rea_json(
+    ctx: &ActionContext<'_>,
+    args: Vec<String>,
+    timeout_secs: u64,
+) -> Result<(String, Value)> {
+    let out = run_rea_raw(ctx, args, timeout_secs)?;
     let parsed: Value =
         serde_json::from_str(out.stdout.trim()).map_err(|err| RecastError::ToolError {
             tool: "rea".to_string(),
@@ -279,4 +291,200 @@ pub fn probe_rea_recon(ctx: &ActionContext<'_>) -> ReconProbeOutput {
         return ReconProbeOutput::default();
     };
     parse_rea_recon_output(&parsed)
+}
+
+const REA_MIN_VERSION: (u32, u32, u32) = (7, 0, 0);
+
+fn tool_error(message: String) -> RecastError {
+    RecastError::ToolError {
+        tool: "rea".to_string(),
+        message,
+    }
+}
+
+/// Parse `rea --version` output (`7.0.0`) into `(major, minor, patch)`.
+pub fn rea_version(ctx: &ActionContext<'_>) -> Result<(u32, u32, u32)> {
+    let out = run_rea_raw(ctx, vec!["--version".to_string()], 15)?;
+    let unrecognized = || {
+        tool_error(format!(
+            "unrecognized rea --version output: {}",
+            out.stdout.trim()
+        ))
+    };
+    let token = out
+        .stdout
+        .split_whitespace()
+        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .ok_or_else(unrecognized)?;
+    let core = token.split(['-', '+']).next().unwrap_or(token);
+    let mut parts = core.split('.').map(|p| p.parse::<u32>());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) => Ok((a, b, c)),
+        _ => Err(unrecognized()),
+    }
+}
+
+/// Fail with a `ToolError` unless `rea` is at least 7.0.0.
+pub fn require_rea_7(ctx: &ActionContext<'_>) -> Result<()> {
+    let found = rea_version(ctx)?;
+    if found < REA_MIN_VERSION {
+        return Err(tool_error(format!(
+            "rea 7.0.0 or later required (found {}.{}.{})",
+            found.0, found.1, found.2
+        )));
+    }
+    Ok(())
+}
+
+/// `<vault>/rea/<label>-<unix_nanos>.json`: parent created, file guaranteed absent (`rea` never overwrites).
+pub fn rea_evidence_path(ctx: &ActionContext<'_>, label: &str) -> Result<PathBuf> {
+    let dir = ctx.vault_dir.join("rea");
+    std::fs::create_dir_all(&dir)?;
+    let mut nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    loop {
+        let candidate = dir.join(format!("{label}-{nanos}.json"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+        nanos += 1;
+    }
+}
+
+/// From `bundle["records"]`, the record whose `operation` equals `operation`, else the only record.
+pub fn select_record(bundle: &Value, operation: &str) -> Option<Value> {
+    let records = bundle.get("records")?.as_array()?;
+    records
+        .iter()
+        .find(|r| r.get("operation").and_then(Value::as_str) == Some(operation))
+        .or_else(|| if records.len() == 1 { records.first() } else { None })
+        .cloned()
+}
+
+fn path_arg(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn read_json_file(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| tool_error(format!("cannot read {}: {err}", path.display())))?;
+    serde_json::from_str(&text)
+        .map_err(|err| tool_error(format!("failed parsing {}: {err}", path.display())))
+}
+
+fn project_fields(items: Option<&Value>, keys: &[&str]) -> Vec<Value> {
+    items
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    let mut obj = Map::new();
+                    for key in keys {
+                        obj.insert(
+                            (*key).to_string(),
+                            item.get(*key).cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                    Value::Object(obj)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `rea inspect-api-contract <path> --json` reduced to `{operations, source}`.
+pub fn api_contract_inspect(ctx: &ActionContext<'_>, path: &Path) -> Result<Value> {
+    require_rea_7(ctx)?;
+    let args = vec![
+        "inspect-api-contract".to_string(),
+        path_arg(path),
+        "--json".to_string(),
+    ];
+    let (_raw, parsed) = run_rea_json(ctx, args, 120)?;
+    let operations = project_fields(
+        parsed.pointer("/normalized_result/operations"),
+        &["method", "path"],
+    );
+    Ok(json!({"operations": operations, "source": path_arg(path)}))
+}
+
+/// `rea analyze-javascript-application`, with the evidence bundle written into the Vault.
+pub fn rea_js_analyze(ctx: &ActionContext<'_>, dir: &Path, complete: bool) -> Result<Value> {
+    require_rea_7(ctx)?;
+    let evidence = rea_evidence_path(ctx, "js")?;
+    let mode = if complete { "complete" } else { "structure-only" };
+    let args = vec![
+        "analyze-javascript-application".to_string(),
+        path_arg(dir),
+        "--semantic-analysis".to_string(),
+        mode.to_string(),
+        "--detail".to_string(),
+        "summary".to_string(),
+        "--evidence_output".to_string(),
+        path_arg(&evidence),
+        "--json".to_string(),
+    ];
+    let (_raw, parsed) = run_rea_json(ctx, args, 600)?;
+    Ok(json!({
+        "evidence_vault_path": path_arg(&evidence),
+        "summary": parsed.get("summary").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// `rea inspect-web-network-capture <har> har`, with the evidence bundle written into the Vault.
+pub fn rea_har_inspect(ctx: &ActionContext<'_>, har: &Path) -> Result<Value> {
+    require_rea_7(ctx)?;
+    let evidence = rea_evidence_path(ctx, "har")?;
+    let args = vec![
+        "inspect-web-network-capture".to_string(),
+        path_arg(har),
+        "har".to_string(),
+        "--detail".to_string(),
+        "summary".to_string(),
+        "--evidence_output".to_string(),
+        path_arg(&evidence),
+        "--json".to_string(),
+    ];
+    run_rea_json(ctx, args, 300)?;
+    Ok(json!({"evidence_vault_path": path_arg(&evidence)}))
+}
+
+/// `rea compare-static-and-observed-endpoints` over a JS bundle and a HAR bundle.
+pub fn rea_endpoints_compare(
+    ctx: &ActionContext<'_>,
+    js_bundle: &Path,
+    har_bundle: &Path,
+    origin: &str,
+) -> Result<Value> {
+    require_rea_7(ctx)?;
+    let js = read_json_file(js_bundle)?;
+    let har = read_json_file(har_bundle)?;
+    let input = json!({
+        "application": select_record(&js, "analyze_javascript_application"),
+        "capture": select_record(&har, "inspect_web_network_capture"),
+        "origin": origin,
+    });
+    let input_path = rea_evidence_path(ctx, "compare-input")?;
+    std::fs::write(&input_path, serde_json::to_vec_pretty(&input)?)?;
+    let evidence = rea_evidence_path(ctx, "compare")?;
+    let args = vec![
+        "compare-static-and-observed-endpoints".to_string(),
+        path_arg(&input_path),
+        "--detail".to_string(),
+        "summary".to_string(),
+        "--evidence_output".to_string(),
+        path_arg(&evidence),
+        "--json".to_string(),
+    ];
+    run_rea_json(ctx, args, 300)?;
+    let bundle = read_json_file(&evidence)?;
+    let normalized = select_record(&bundle, "compare_static_and_observed_endpoints")
+        .and_then(|r| r.get("normalized_result").cloned())
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "static_endpoints": project_fields(normalized.get("static_endpoints"), &["method", "path", "status"]),
+        "observed": project_fields(normalized.get("observed_groups"), &["method", "path_template", "status"]),
+    }))
 }

@@ -1,0 +1,1 @@
+{"normalized_result":{"operations":[{"method":"GET","path":"/orders"},{"method":"POST","path":"/orders"},{"method":"GET","path":"/orders/{id}"}]}}

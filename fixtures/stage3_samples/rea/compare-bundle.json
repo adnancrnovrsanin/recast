@@ -1,0 +1,1 @@
+{"records":[{"operation":"compare_static_and_observed_endpoints","normalized_result":{"static_endpoints":[{"method":null,"path":"/api/orders","status":"matched"},{"method":null,"path":"/api/products","status":"not-observed-in-capture"}],"observed_groups":[{"method":"GET","path_template":"/api/orders","status":"matched"}]}}]}
