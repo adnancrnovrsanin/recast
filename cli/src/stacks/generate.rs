@@ -58,16 +58,40 @@ pub fn project_name(workspace_root: &Path, side: StackSide) -> String {
     format!("recast-{letter}-{}", &id[..6])
 }
 
-/// Returns `preferred` when `127.0.0.1:<preferred>` is free to bind, else an OS-chosen free port.
+fn bindable(addr: &str, port: u16) -> bool {
+    match TcpListener::bind((addr, port)) {
+        Ok(listener) => {
+            drop(listener);
+            true
+        }
+        Err(err) => {
+            !matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
+        }
+    }
+}
+
+/// A port is free only when it binds on loopback and on every interface (and IPv6, where
+/// available), so a port someone else holds on `0.0.0.0` is never reused.
+fn port_free(port: u16) -> bool {
+    bindable("127.0.0.1", port) && bindable("0.0.0.0", port) && bindable("::", port)
+}
+
+/// Returns `preferred` when it is free on all interfaces, else an OS-chosen port that is.
 pub fn free_port(preferred: Option<u16>) -> Result<u16> {
     if let Some(port) = preferred.filter(|p| *p != 0) {
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
+        if port_free(port) {
             return Ok(port);
         }
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
+    for _ in 0..ALLOC_RETRIES {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        if port_free(port) {
+            return Ok(port);
+        }
+    }
+    Err(RecastError::StackPortConflict { message: "no free host port found".to_string() })
 }
 
 fn normalize(path: &str) -> String {
@@ -112,6 +136,35 @@ fn url_port(url: &str) -> Option<u16> {
             _ => None,
         },
     }
+}
+
+fn refuse_shared_namespaces(model: &ComposeModel) -> Result<()> {
+    let shared = |value: &str| value == "host" || value.starts_with("container:");
+    let mut found = Vec::new();
+    for (name, service) in &model.services {
+        let fields = [
+            ("network_mode", service.network_mode.as_deref()),
+            ("pid", service.pid.as_deref()),
+            ("ipc", service.ipc.as_deref()),
+        ];
+        for (field, value) in fields {
+            if let Some(value) = value.filter(|v| shared(v)) {
+                found.push(format!("{name}.{field}: {value}"));
+            }
+        }
+        for source in service.volumes_from.iter().filter(|v| v.starts_with("container:")) {
+            found.push(format!("{name}.volumes_from: {source}"));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(RecastError::GateBlocked {
+        message: format!(
+            "a managed Target Stack must not share the host or the user's containers: {}",
+            found.join(", ")
+        ),
+    })
 }
 
 fn refuse_external_resources(model: &ComposeModel) -> Result<()> {
@@ -199,6 +252,7 @@ pub fn generate_target_override(
     alloc: &mut dyn FnMut(Option<u16>) -> Result<u16>,
 ) -> Result<GeneratedOverride> {
     refuse_external_resources(input.model)?;
+    refuse_shared_namespaces(input.model)?;
     let app_port = input.target_url.and_then(url_port);
     let mut ports = PortAllocator { previous: input.previous_ports, alloc, used: BTreeSet::new() };
     let mut origins = BTreeMap::new();
@@ -210,6 +264,10 @@ pub fn generate_target_override(
 
     for (name, service) in &input.model.services {
         let mut entries: BTreeMap<String, Node> = BTreeMap::new();
+        if service.build_context.is_some() {
+            // `up --build` must not retag the user's local image.
+            entries.insert("image".to_string(), Node::ResetNull);
+        }
         if service.container_name.is_some() {
             entries.insert("container_name".to_string(), Node::ResetNull);
         }
@@ -263,8 +321,18 @@ pub fn generate_target_override(
 
     let mut root = BTreeMap::new();
     root.insert("services".to_string(), Node::Map(services));
+    // Owned top-level volumes and networks drop any explicit `name:` so the managed project
+    // gets its own `<project>_<key>` resources instead of the user's.
+    let unnamed = || Node::map([("name", Node::ResetNull)]);
+    for volume in &input.model.named_volumes {
+        bind_volumes.insert(volume.clone(), unnamed());
+    }
     if !bind_volumes.is_empty() {
         root.insert("volumes".to_string(), Node::Map(bind_volumes));
+    }
+    if !input.model.owned_networks.is_empty() {
+        let networks = input.model.owned_networks.iter().map(|n| (n.clone(), unnamed())).collect();
+        root.insert("networks".to_string(), Node::Map(networks));
     }
     Ok(GeneratedOverride {
         yaml: yaml::render(HEADER, &root),

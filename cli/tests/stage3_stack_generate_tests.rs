@@ -105,6 +105,80 @@ fn external_network_is_refused_with_its_services() {
 }
 
 #[test]
+fn owned_volumes_and_networks_drop_explicit_names_and_built_images_are_reset() {
+    let m = model_without_external();
+    assert_eq!(m.owned_networks, ["default"]);
+    let gen = generate(&m, &[], None);
+    assert!(gen.yaml.contains("  dbdata:\n    name: !reset null\n"), "{}", gen.yaml);
+    assert!(gen.yaml.contains("networks:\n  default:\n    name: !reset null\n"), "{}", gen.yaml);
+    assert!(!gen.yaml.contains("shared"));
+    assert!(gen.yaml.contains("  api:\n    image: !reset null\n"), "build service loses the user's image tag");
+    assert!(!gen.yaml.contains("  web:\n    image: !reset"), "image-only service keeps its image");
+}
+
+fn refusal_for(edit: impl FnOnce(&mut recast::docker_io::compose_model::ComposeService)) -> String {
+    let mut m = model_without_external();
+    edit(m.services.get_mut("web").unwrap());
+    let err = generate_target_override(
+        &GenerateInput { model: &m, source_dirs: &[], target_url: None, previous_ports: &BTreeMap::new() },
+        &mut seq_alloc(41000),
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(err.code(), "gate_blocked");
+    err.to_string()
+}
+
+#[test]
+fn shared_namespaces_with_host_or_user_containers_are_refused() {
+    assert!(refusal_for(|s| s.network_mode = Some("host".into())).contains("web.network_mode: host"));
+    assert!(refusal_for(|s| s.network_mode = Some("container:shop-db".into()))
+        .contains("web.network_mode: container:shop-db"));
+    assert!(refusal_for(|s| s.volumes_from = vec!["container:shop-db:ro".into()])
+        .contains("web.volumes_from: container:shop-db:ro"));
+    assert!(refusal_for(|s| s.pid = Some("host".into())).contains("web.pid: host"));
+    assert!(refusal_for(|s| s.ipc = Some("container:x".into())).contains("web.ipc: container:x"));
+}
+
+#[test]
+fn service_scoped_namespaces_are_allowed() {
+    let mut m = model_without_external();
+    let web = m.services.get_mut("web").unwrap();
+    web.network_mode = Some("service:api".into());
+    web.volumes_from = vec!["api".into()];
+    web.pid = Some("service:api".into());
+    generate(&m, &[], None);
+}
+
+#[test]
+fn compose_model_projects_namespace_fields() {
+    let mut json = fixture_json();
+    json["services"]["web"]["network_mode"] = "container:shop-db".into();
+    json["services"]["web"]["volumes_from"] = serde_json::json!(["container:shop-db"]);
+    json["services"]["web"]["pid"] = "host".into();
+    let m = project_compose(&json).unwrap();
+    let web = &m.services["web"];
+    assert_eq!(web.network_mode.as_deref(), Some("container:shop-db"));
+    assert_eq!(web.volumes_from, ["container:shop-db"]);
+    assert_eq!(web.pid.as_deref(), Some("host"));
+    assert_eq!(web.ipc, None);
+}
+
+#[test]
+fn previous_port_held_on_all_interfaces_is_not_reused() {
+    let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let taken = holder.local_addr().unwrap().port();
+    let m = model_without_external();
+    let prev = BTreeMap::from([("web:80".to_string(), taken)]);
+    let gen = generate_target_override(
+        &GenerateInput { model: &m, source_dirs: &[], target_url: None, previous_ports: &prev },
+        &mut free_port,
+    )
+    .unwrap();
+    assert_ne!(gen.port_map["web:80"], taken);
+}
+
+#[test]
 fn ports_stay_stable_when_previous_port_is_free() {
     let m = model_without_external();
     let prev = BTreeMap::from([("web:80".to_string(), 45555u16)]);
@@ -291,7 +365,7 @@ fn generated_override_parses_with_real_compose() {
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::write(
         dir.join("compose.yaml"),
-        "services:\n  api:\n    image: alpine\n    container_name: shop-api\n    ports:\n      - \"3000:3000\"\n    volumes:\n      - ./data:/var/lib/app\n",
+        "services:\n  api:\n    image: alpine\n    container_name: shop-api\n    ports:\n      - \"3000:3000\"\n    volumes:\n      - ./data:/var/lib/app\n      - pgdata:/var/lib/pg\n    networks: [backend]\n  web:\n    image: shop-web:user\n    build: .\n    networks: [backend]\nvolumes:\n  pgdata:\n    name: shop_pgdata_real\nnetworks:\n  backend:\n    name: shop_backend\n",
     )
     .unwrap();
     let compose = norm(&dir.join("compose.yaml"));
@@ -307,7 +381,7 @@ fn generated_override_parses_with_real_compose() {
     let override_path = ws.join(".recast/stacks/target/override.yaml");
     let o = std::process::Command::new("docker")
         .current_dir(&ws)
-        .args(["compose", "-p", "x", "-f", &compose, "-f"])
+        .args(["compose", "-p", first.project_name.as_deref().unwrap(), "-f", &compose, "-f"])
         .arg(&override_path)
         .args(["config", "--format", "json"])
         .output()
@@ -319,4 +393,12 @@ fn generated_override_parses_with_real_compose() {
     assert_eq!(api["ports"][0]["host_ip"], "127.0.0.1");
     let volume = api["volumes"].as_array().unwrap().iter().find(|v| v["target"] == "/var/lib/app").unwrap();
     assert_eq!(volume["type"], "volume");
+
+    let managed = first.project_name.unwrap();
+    for (kind, key) in [("volumes", "pgdata"), ("networks", "backend")] {
+        let name = cfg[kind][key]["name"].as_str().unwrap();
+        assert!(name.starts_with(&managed), "{kind}.{key} resolved to the user's resource: {name}");
+    }
+    let image = cfg["services"]["web"]["image"].as_str().unwrap_or_default();
+    assert_ne!(image, "shop-web:user", "the user's local image tag is not reused");
 }

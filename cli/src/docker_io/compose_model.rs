@@ -47,6 +47,10 @@ pub struct ComposeService {
     pub env_hosts: BTreeMap<String, String>,
     pub profiles: Vec<String>,
     pub healthcheck: bool,
+    pub network_mode: Option<String>,
+    pub volumes_from: Vec<String>,
+    pub pid: Option<String>,
+    pub ipc: Option<String>,
     pub command: Vec<String>,
     pub entrypoint: Vec<String>,
     pub labels: BTreeMap<String, Option<String>>,
@@ -59,6 +63,8 @@ pub struct ComposeModel {
     /// Top-level volumes owned by the project (not `external`).
     pub named_volumes: Vec<String>,
     pub external_volumes: Vec<String>,
+    /// Top-level networks owned by the project (not `external`).
+    pub owned_networks: Vec<String>,
     pub external_networks: Vec<String>,
 }
 
@@ -295,6 +301,10 @@ fn project_labels(service: &Value) -> BTreeMap<String, Option<String>> {
         .collect()
 }
 
+fn opt_str(service: &Value, key: &str) -> Option<String> {
+    service.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
 fn project_service(service: &Value) -> ComposeService {
     let build_context = match service.get("build") {
         Some(Value::String(s)) => Some(s.clone()),
@@ -326,6 +336,10 @@ fn project_service(service: &Value) -> ComposeService {
         env_hosts,
         profiles: string_list(service.get("profiles")),
         healthcheck,
+        network_mode: opt_str(service, "network_mode"),
+        volumes_from: string_list(service.get("volumes_from")),
+        pid: opt_str(service, "pid"),
+        ipc: opt_str(service, "ipc"),
         command: redact_args(&string_list(service.get("command"))),
         entrypoint: redact_args(&string_list(service.get("entrypoint"))),
         labels: project_labels(service),
@@ -374,11 +388,12 @@ pub fn project_compose(json: &Value) -> Result<ComposeModel> {
         (owned.into_iter().collect(), external.into_iter().collect())
     };
     let (named_volumes, external_volumes) = partition("volumes");
-    let (_, external_networks) = partition("networks");
+    let (owned_networks, external_networks) = partition("networks");
     Ok(ComposeModel {
         name: root.get("name").and_then(Value::as_str).map(str::to_string),
         services,
         named_volumes,
+        owned_networks,
         external_volumes,
         external_networks,
     })
