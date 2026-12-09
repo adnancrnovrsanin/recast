@@ -296,7 +296,7 @@ fn triage_classifies_all_stage2_formats_disambiguates_class_vs_macho_and_fuses_d
         ("desktop:pyinstaller", Some("com.acme.pytool"))
     );
 
-    // 6. Registry constructors preserve stage1_default (2) and expose default_registry (6).
+    // 6. Registry constructors preserve stage1_default (2) and expose default_registry (6 Stage 2 + 9 `web:*` Components).
     assert_eq!(
         ProfileRegistry::stage1_default().subprofiles(),
         vec!["desktop:native", "web"]
@@ -309,7 +309,16 @@ fn triage_classifies_all_stage2_formats_disambiguates_class_vs_macho_and_fuses_d
             "desktop:java",
             "desktop:native",
             "desktop:pyinstaller",
-            "web"
+            "web",
+            "web:datastore",
+            "web:dotnet",
+            "web:jvm",
+            "web:native",
+            "web:node",
+            "web:proxy",
+            "web:python",
+            "web:source",
+            "web:static"
         ]
     );
 }

@@ -8,6 +8,7 @@ pub mod tshark;
 pub mod ui_tree;
 pub mod vault_io;
 pub mod web;
+pub mod web_components;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,7 +82,7 @@ impl ProfileRegistry {
         reg
     }
 
-    /// Build the Stage 2 default registry containing all six runtime adapters.
+    /// Build the default registry: the six Stage 2 runtime adapters plus the nine `web:*` Component adapters.
     pub fn default_registry() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(desktop_native::DesktopNativeAdapter));
@@ -90,6 +91,9 @@ impl ProfileRegistry {
         reg.register(Box::new(electron_asar::DesktopElectronAdapter));
         reg.register(Box::new(pyinstaller::DesktopPyinstallerAdapter));
         reg.register(Box::new(web::WebAdapter));
+        for key in web_components::WEB_COMPONENT_KEYS {
+            reg.register(Box::new(web_components::WebComponentAdapter { key }));
+        }
         reg
     }
 

@@ -617,19 +617,39 @@ pub(crate) fn cmd_evidence(store: &StateStore, command: EvidenceCommands) -> Res
     }
 }
 
-fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<CommandOutput> {
-    validate_safe_id(&args.subdir)?;
-    if let Some(ref id) = args.id {
+/// Ingest `bytes` into the Vault and record them as Evidence under an automatic `ev-N` ID.
+pub(crate) fn register_evidence_bytes(
+    store: &StateStore,
+    subdir: &str,
+    filename: &str,
+    bytes: &[u8],
+    kind: &str,
+    summary: &str,
+) -> Result<Evidence> {
+    register_evidence_with_id(store, None, subdir, filename, bytes, kind, summary)
+}
+
+fn register_evidence_with_id(
+    store: &StateStore,
+    id: Option<String>,
+    subdir: &str,
+    filename: &str,
+    bytes: &[u8],
+    kind: &str,
+    summary: &str,
+) -> Result<Evidence> {
+    validate_safe_id(subdir)?;
+    if let Some(ref id) = id {
         validate_safe_id(id)?;
     }
-    if args.kind.trim().is_empty() || args.summary.trim().is_empty() {
+    if kind.trim().is_empty() || summary.trim().is_empty() {
         return Err(RecastError::GateBlocked {
             message: "evidence add requires non-blank --kind and --summary".to_string(),
         });
     }
 
     let ledger = store.load_ledger()?;
-    let ev_id = match args.id {
+    let ev_id = match id {
         Some(id) => {
             if ledger.evidence.iter().any(|e| e.id == id) {
                 return Err(RecastError::InvalidTransition {
@@ -651,6 +671,29 @@ fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<Command
         }
     };
 
+    let (vault_path, sha256) = store.ingest_vault_bytes(subdir, filename, bytes)?;
+
+    let evidence = Evidence {
+        id: ev_id,
+        kind: kind.to_string(),
+        vault_path,
+        sha256,
+        summary: summary.to_string(),
+        created_at: now_rfc3339(),
+    };
+
+    store.mutate_atomically(|snap| {
+        if snap.ledger.evidence.iter().any(|e| e.id == evidence.id) {
+            return Err(RecastError::InvalidTransition {
+                message: format!("evidence '{}' already exists", evidence.id),
+            });
+        }
+        snap.ledger.evidence.push(evidence.clone());
+        Ok(evidence)
+    })
+}
+
+fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<CommandOutput> {
     let filename = args
         .file
         .file_name()
@@ -660,26 +703,15 @@ fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<Command
         })?
         .to_string();
     let bytes = fs::read(&args.file)?;
-    let (vault_path, sha256) = store.ingest_vault_bytes(&args.subdir, &filename, &bytes)?;
-
-    let evidence = Evidence {
-        id: ev_id.clone(),
-        kind: args.kind,
-        vault_path,
-        sha256,
-        summary: args.summary,
-        created_at: now_rfc3339(),
-    };
-
-    let stored = store.mutate_atomically(|snap| {
-        if snap.ledger.evidence.iter().any(|e| e.id == evidence.id) {
-            return Err(RecastError::InvalidTransition {
-                message: format!("evidence '{}' already exists", evidence.id),
-            });
-        }
-        snap.ledger.evidence.push(evidence.clone());
-        Ok(evidence)
-    })?;
+    let stored = register_evidence_with_id(
+        store,
+        args.id,
+        &args.subdir,
+        &filename,
+        &bytes,
+        &args.kind,
+        &args.summary,
+    )?;
 
     let human = format!("Recorded evidence '{}' at {}", stored.id, stored.vault_path);
     Ok(CommandOutput::ok(

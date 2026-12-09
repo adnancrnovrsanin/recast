@@ -181,7 +181,7 @@ fn manifest_patterns(dir: &Path) -> Vec<String> {
     out
 }
 
-fn is_skipped_dir(parent: &Path, name: &str) -> bool {
+pub(crate) fn is_skipped_dir(parent: &Path, name: &str) -> bool {
     SKIP_DIRS.contains(&name)
         || (matches!(name, "dist" | "build") && parent.join("src").is_dir())
 }

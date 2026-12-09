@@ -129,6 +129,9 @@ impl ProfileAdapter for WebAdapter {
         ctx: &ActionContext<'_>,
         _triage: &TriageResult,
     ) -> Result<ReconProbeOutput> {
+        if ctx.project.target.sources.as_ref().is_some_and(|s| s.url.is_none()) {
+            return Ok(ReconProbeOutput::default());
+        }
         let res = self.execute("web_cdp", json!({"url": ctx.project.target.location}), ctx)?;
         let title = res
             .pointer("/summary/title")

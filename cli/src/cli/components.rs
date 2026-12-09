@@ -1,17 +1,20 @@
-//! `recast component` subcommands: discover, list, show, set.
+//! `recast component` subcommands: discover, list, show, set, acquire.
 
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use crate::check_runner::OsCommandRunner;
+use crate::check_runner::{CommandRequest, CommandRunner, OsCommandRunner};
 use crate::components::discover::discover_components;
+use crate::components::inventory::source_inventory;
+use crate::components::scope::artifact_root;
 use crate::docker_io::DockerCli;
 use crate::error::{RecastError, Result};
-use crate::schema::component::{ComponentRecord, ComponentRole, ComponentsDoc, DatastoreInfo};
+use crate::schema::component::{ComponentRecord, ComponentRole, ComponentsDoc, DatastoreInfo, OriginKind};
 use crate::schema::project::TargetSources;
 use crate::schema::SCHEMA_VERSION;
 use crate::state_store::StateStore;
 
+use super::workspace::register_evidence_bytes;
 use super::CommandOutput;
 
 #[derive(Debug, Subcommand)]
@@ -27,6 +30,15 @@ pub enum ComponentCommands {
 
     /// Override a Component's role or subprofile, or mark it as a SQLite datastore
     Set(ComponentSetArgs),
+
+    /// Record a source inventory (commit, dirty flag, file hashes) for a source Component as Evidence
+    Acquire(ComponentAcquireArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ComponentAcquireArgs {
+    /// Component ID
+    pub id: String,
 }
 
 #[derive(Debug, Args)]
@@ -79,6 +91,68 @@ fn describe(c: &ComponentRecord) -> String {
     format!("{}  role={}  subprofile={}", c.id, role.as_str().unwrap_or("unknown"), c.subprofile)
 }
 
+/// Runs a `git -C <root>` query, returning trimmed stdout only when it exits `0`.
+fn git_output(runner: &dyn CommandRunner, cwd: &std::path::Path, root: &str, args: &[&str]) -> Option<String> {
+    let mut argv = vec!["-C".to_string(), root.to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let req = CommandRequest {
+        program: "git".to_string(),
+        args: argv,
+        cwd: cwd.to_path_buf(),
+        timeout_secs: 30,
+        stdin: None,
+        env: Vec::new(),
+    };
+    runner.run(&req).ok().filter(|o| o.exit_code == 0).map(|o| o.stdout.trim().to_string())
+}
+
+fn cmd_acquire(store: &StateStore, id: &str) -> Result<CommandOutput> {
+    let component = load_doc(store)?.components.into_iter().find(|c| c.id == id).ok_or_else(|| {
+        RecastError::NotFound { message: format!("component '{id}' not found") }
+    })?;
+    if !matches!(component.origin.kind, OriginKind::SourceDir | OriginKind::ComposeBuild) {
+        return Err(RecastError::GateBlocked {
+            message: format!("component '{id}': image acquisition arrives in Phase B"),
+        });
+    }
+    let root = artifact_root(&component)?;
+    let root_text = root.to_string_lossy().into_owned();
+    let runner = OsCommandRunner;
+    let commit = git_output(&runner, store.root(), &root_text, &["rev-parse", "HEAD"]).filter(|c| !c.is_empty());
+    let dirty = git_output(&runner, store.root(), &root_text, &["status", "--porcelain"]).map(|s| !s.is_empty());
+    let inventory = source_inventory(&root)?;
+    let doc = json!({
+        "component": component.id,
+        "root": root_text.replace('\\', "/"),
+        "git_commit": commit,
+        "dirty": dirty,
+        "files": inventory["files"],
+    });
+    let file_count = inventory["count"].clone();
+    let evidence = register_evidence_bytes(
+        store,
+        "components",
+        &format!("{}-inventory.json", component.id),
+        &serde_json::to_vec_pretty(&doc)?,
+        "source_inventory",
+        &format!("Source inventory of component '{}' ({file_count} files)", component.id),
+    )?;
+    let human = format!("Recorded source inventory for '{}' as evidence {}", component.id, evidence.id);
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "evidence_id": evidence.id,
+            "component": component.id,
+            "git_commit": doc["git_commit"],
+            "dirty": doc["dirty"],
+            "file_count": file_count,
+            "truncated": inventory["truncated"],
+            "vault_path": evidence.vault_path,
+        }),
+        human,
+    ))
+}
+
 pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> Result<CommandOutput> {
     match command {
         ComponentCommands::Discover => {
@@ -106,6 +180,7 @@ pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> R
             let human = format!("Discovered {} component(s).", components.len());
             Ok(CommandOutput::ok(json!({"ok": true, "count": components.len(), "components": components}), human))
         }
+        ComponentCommands::Acquire(args) => cmd_acquire(store, &args.id),
         ComponentCommands::List => {
             let components = store.load_components()?.map(|d| d.components).unwrap_or_default();
             let human = if components.is_empty() {
