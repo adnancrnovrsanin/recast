@@ -171,6 +171,16 @@ impl Invocation<'_> {
             if let Err(err) = stored {
                 message = format!("{message}; the log tail could not be stored: {err}");
             }
+            // Compose leaves the containers running; stop them so their ports are released.
+            let stopped = match self.docker.compose_down(&self.project, &self.files, self.env_file.as_deref(), false) {
+                Ok(down) if down.exit_code == 0 => Ok(()),
+                Ok(down) => Err(tool_error("compose down", &down).to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(down_err) = stopped {
+                let _ = write_runtime(env, side);
+                message = format!("{message}; the containers could not be stopped: {down_err}; run recast stack down {}", side.as_str());
+            }
             return Err(RecastError::StackUnhealthy { message });
         }
         write_runtime(env, side)?;

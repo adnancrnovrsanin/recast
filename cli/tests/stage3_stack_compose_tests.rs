@@ -193,10 +193,42 @@ fn failed_up_stores_logs_and_returns_stack_unhealthy() {
 }
 
 #[test]
+fn failed_up_stops_the_containers_without_removing_volumes() {
+    let t = compose_stack_ws(TrustLevel::Trusted, "c.yaml");
+    let runner = DockerScript::new(vec![ok("29.0.0"), fail(1, "unhealthy"), ok("logs\n"), ok("")]);
+    assert_eq!(stack_up(&t.env(&runner), StackSide::Target).unwrap_err().code(), "stack_unhealthy");
+    let calls = runner.calls();
+    let verbs: Vec<&str> = calls
+        .iter()
+        .skip(1)
+        .map(|c| c.iter().find(|a| ["up", "logs", "down"].contains(&a.as_str())).unwrap().as_str())
+        .collect();
+    assert_eq!(verbs, ["up", "logs", "down"]);
+    let down = runner.find_args("down");
+    assert!(!down.iter().any(|a| a == "--volumes" || a == "-v"));
+    assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+}
+
+#[test]
+fn failed_up_with_failed_cleanup_keeps_runtime_file_and_names_the_error() {
+    let t = compose_stack_ws(TrustLevel::Trusted, "c.yaml");
+    let runner = DockerScript::new(vec![ok("29.0.0"), fail(1, "unhealthy"), ok("logs\n"), fail(1, "daemon went away")]);
+    let err = stack_up(&t.env(&runner), StackSide::Target).unwrap_err();
+    assert_eq!(err.code(), "stack_unhealthy");
+    assert!(err.to_string().contains("daemon went away"));
+    assert!(err.to_string().contains("run recast stack down target"));
+    assert!(t.ws.join(".recast/runtime/stacks/target.json").exists());
+}
+
+#[test]
 fn compose_down_is_idempotent() {
     let t = compose_stack_ws(TrustLevel::Trusted, "c.yaml");
+    let runtime = t.ws.join(".recast/runtime/stacks/target.json");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    fs::write(&runtime, "{}").unwrap();
     let runner = DockerScript::new(vec![ok("29.0.0"), ok(""), ok("29.0.0"), ok("")]);
     stack_down(&t.env(&runner), StackSide::Target, true).unwrap();
+    assert!(!runtime.exists());
     stack_down(&t.env(&runner), StackSide::Target, true).unwrap();
     assert!(runner.find_args("down").iter().any(|a| a == "--volumes"));
 }
