@@ -119,3 +119,36 @@ fn component_set_sqlite_path_marks_a_datastore() {
     assert_eq!(v["component"]["datastore"]["engine"], "sqlite");
     assert_eq!(v["component"]["datastore"]["path"], "data/app.db");
 }
+
+#[test]
+fn rediscovery_keeps_component_set_edits() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let run = |args: &[&str]| run_in(tmp.path(), args);
+    let front = norm(&ws("split/frontend"));
+    assert_eq!(run(&["init", "--source-dir", &front]).0, 0);
+    assert_eq!(run(&["component", "discover"]).0, 0);
+    assert_eq!(run(&["component", "set", "frontend", "--role", "worker"]).0, 0);
+    assert_eq!(run(&["component", "discover"]).0, 0);
+    let (_, shown) = run(&["component", "show", "frontend", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(v["component"]["role"], "worker");
+}
+
+#[test]
+fn triage_preview_failure_keeps_triage_and_reports_error() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let compose = tmp.path().join("compose.yaml");
+    std::fs::write(&compose, "services: [not: valid
+").unwrap();
+    let run = |args: &[&str]| run_in(tmp.path(), args);
+    let compose_arg = norm(&compose);
+    assert_eq!(run(&["init", "--compose-file", &compose_arg]).0, 0);
+    let (c, out) = run(&["recon", "--triage-only", "--json"]);
+    assert_eq!(c, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v.get("triage").is_some() && v.get("binding").is_some());
+    assert!(v.get("components_preview").is_none());
+    let code = v["components_preview_error"]["code"].as_str().unwrap();
+    assert!(code == "compose_invalid" || code == "docker_unavailable", "{code}");
+    assert!(v["components_preview_error"]["message"].is_string());
+}

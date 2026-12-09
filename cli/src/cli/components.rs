@@ -92,7 +92,16 @@ pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> R
                 message: "component discover needs a web Target with sources (init --source-dir or --compose-file)"
                     .to_string(),
             })?;
-            let components = discover_for_sources(sources, store)?;
+            let mut components = discover_for_sources(sources, store)?;
+            if let Some(existing) = store.load_components()? {
+                for component in &mut components {
+                    if let Some(old) = existing.components.iter().find(|c| c.id == component.id) {
+                        component.role = old.role;
+                        component.subprofile = old.subprofile.clone();
+                        component.datastore = old.datastore.clone();
+                    }
+                }
+            }
             store.save_components(&ComponentsDoc { schema_version: SCHEMA_VERSION, components: components.clone() })?;
             let human = format!("Discovered {} component(s).", components.len());
             Ok(CommandOutput::ok(json!({"ok": true, "count": components.len(), "components": components}), human))

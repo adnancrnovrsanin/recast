@@ -1293,8 +1293,13 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         });
         let sources = project.target.sources.as_ref().filter(|_| project.target.kind == "web");
         if let Some(sources) = sources {
-            let preview = super::components::discover_for_sources(sources, store)?;
-            out["components_preview"] = json!(preview);
+            match super::components::discover_for_sources(sources, store) {
+                Ok(preview) => out["components_preview"] = json!(preview),
+                Err(err) => {
+                    out["components_preview_error"] =
+                        json!({"code": err.code(), "message": err.to_string()});
+                }
+            }
         }
         return Ok(CommandOutput::ok(out, human));
     }
