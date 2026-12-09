@@ -699,13 +699,18 @@ fn build_work(k: &Kept<'_>) -> Result<Work> {
         }
         headers.entry(lower).and_modify(|v: &mut String| *v = format!("{v}, {value}")).or_insert(value);
     }
-    let query: Vec<(String, String)> = match req.get("queryString").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-        Some(items) => items
-            .iter()
-            // Chrome keeps these percent-encoded; decode them as `parse_pairs` does the URL.
-            .filter_map(|q| Some((pct_decode(q.get("name")?.as_str()?), pct_decode(q.get("value").and_then(Value::as_str).unwrap_or("")))))
-            .collect(),
-        None => parse_pairs(&k.url_query),
+    // The URL is the one source whose encoding is known. `queryString` is only a fallback: Chrome
+    // keeps it percent-encoded, Firefox already decoded it, so decoding it again corrupts `c++`.
+    let query: Vec<(String, String)> = if !k.url_query.is_empty() {
+        parse_pairs(&k.url_query)
+    } else {
+        match req.get("queryString").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            Some(items) => items
+                .iter()
+                .filter_map(|q| Some((pct_decode(q.get("name")?.as_str()?), pct_decode(q.get("value").and_then(Value::as_str).unwrap_or("")))))
+                .collect(),
+            None => Vec::new(),
+        }
     };
 
     let resp_headers = har_headers(resp.get("headers"));
@@ -1017,7 +1022,14 @@ fn redact_partial_credential_header(name: &str, value: &mut String, scrub: &mut 
             .map(|item| match item.split_once('=') {
                 Some((cookie, v)) => {
                     let cookie = cookie.trim();
-                    format!("{cookie}={}", redact_outside_placeholders(v.trim(), &format!("COOKIE_{cookie}"), false, scrub))
+                    // Like the full-header branch: only credential-named cookies and long values
+                    // are scrubbed from other requests and responses (`lang=en` is not a secret).
+                    let mut own = Vec::new();
+                    let redacted = redact_outside_placeholders(v.trim(), &format!("COOKIE_{cookie}"), false, &mut own);
+                    if is_credential_key(cookie) || v.trim().chars().count() >= MIN_CORRELATED_CHARS {
+                        scrub.append(&mut own);
+                    }
+                    format!("{cookie}={redacted}")
                 }
                 None => redact_outside_placeholders(item, "COOKIE", false, scrub),
             })

@@ -924,3 +924,38 @@ fn id_guard_redacts_slug_parts_containing_a_scrubbed_value() {
     assert_eq!(file.exchanges[2].id, "x003-get-report-redacted-v2");
     assert_absent(&file, &rep, &["sentpw-14chars"]);
 }
+
+// ---- carried fixes: scope cookie scrubs to credential cookies, read query pairs from the URL ----
+
+#[test]
+fn short_non_credential_cookie_values_do_not_rewrite_unrelated_requests_or_responses() {
+    // n1: `consent=1; lang=en; theme=dark` sit in a partially correlated Cookie header.
+    let mut items = har_entry("GET", "/items/1?page=1&lang=en", json!([]), None, 200, "application/json", r#"{"title":"page 1","mode":"dark mode","where":"open"}"#);
+    items["request"]["queryString"] = json!([{"name": "page", "value": "1"}, {"name": "lang", "value": "en"}]);
+    let (file, _) = import_entries(vec![
+        login_returning_token("SENTtok12"),
+        har_entry(
+            "GET", "/orders", json!([{"name": "Cookie", "value": "at=SENTtok12; consent=1; lang=en; theme=dark"}]), None, 200, "application/json",
+            r#"{"lang":"en","n":"1 item","v":"v1"}"#,
+        ),
+        items,
+    ]);
+    let cookie = file.exchanges[1].request.headers.get("cookie").map(String::as_str);
+    assert_eq!(cookie, Some("at=${accesstoken}; consent=${secret:COOKIE_CONSENT}; lang=${secret:COOKIE_LANG}; theme=${secret:COOKIE_THEME}"));
+    let items = &file.exchanges[2];
+    assert_eq!(items.request.query, vec![("page".to_string(), "1".to_string()), ("lang".to_string(), "en".to_string())]);
+    let text = serde_json::to_string(&items.expect).unwrap();
+    assert!(text.contains("page 1") && text.contains("dark mode") && text.contains("open"), "{text}");
+    assert!(!text.contains("${secret"), "{text}");
+    let orders = serde_json::to_string(&file.exchanges[1].expect).unwrap();
+    assert!(!orders.contains("<masked>") && orders.contains("\"en\"") && orders.contains("1 item"), "{orders}");
+}
+
+#[test]
+fn query_pairs_come_from_the_url_not_a_second_decode_of_query_string() {
+    // n4: Firefox's `queryString` is already decoded; the URL is the source of truth.
+    let mut e = har_entry("GET", "/s?q=c%2B%2B&r=100%2541", json!([]), None, 200, "application/json", "{}");
+    e["request"]["queryString"] = json!([{"name": "q", "value": "c++"}, {"name": "r", "value": "100%41"}]);
+    let (file, _) = import_entries(vec![e]);
+    assert_eq!(file.exchanges[0].request.query, vec![("q".to_string(), "c++".to_string()), ("r".to_string(), "100%41".to_string())]);
+}
