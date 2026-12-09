@@ -7,6 +7,7 @@ pub mod diff;
 pub mod docker_io;
 pub mod error;
 pub mod hook_dispatcher;
+pub mod http_parity;
 pub mod profile_registry;
 pub mod schema;
 pub mod setup_doctor;
