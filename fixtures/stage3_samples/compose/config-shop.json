@@ -1,0 +1,56 @@
+{
+  "name": "shop",
+  "services": {
+    "web": {
+      "image": "nginx:1.27-alpine",
+      "container_name": "shop-web",
+      "depends_on": { "api": { "condition": "service_started", "required": true } },
+      "networks": { "default": null },
+      "ports": [
+        { "mode": "ingress", "target": 80, "published": "8080", "protocol": "tcp" }
+      ]
+    },
+    "api": {
+      "build": {
+        "context": "D:/code/my shop/api",
+        "args": { "NPM_TOKEN": "SENTINEL_9F3A" }
+      },
+      "command": ["node", "server.js", "--db-pass=SENTINEL_9F3A"],
+      "depends_on": { "db": { "condition": "service_started", "required": true } },
+      "environment": {
+        "DATABASE_URL": "postgres://app:SENTINEL_9F3A@db:5432/app",
+        "PAYMENTS_API_URL": "https://payments.example.com/v1",
+        "JWT_SECRET": "SENTINEL_9F3A"
+      },
+      "healthcheck": {
+        "test": ["CMD", "curl", "-H", "--token", "SENTINEL_9F3A", "http://localhost:3000/health"],
+        "interval": "30s"
+      },
+      "labels": {
+        "com.docker.compose.project": "shop",
+        "secret.note": "SENTINEL_9F3A"
+      },
+      "networks": { "default": null },
+      "profiles": [],
+      "volumes": [
+        { "type": "bind", "source": "D:/code/my shop/api", "target": "/app", "bind": { "create_host_path": true } }
+      ]
+    },
+    "db": {
+      "image": "postgres:16",
+      "networks": { "default": null },
+      "volumes": [
+        { "type": "volume", "source": "dbdata", "target": "/var/lib/postgresql/data", "volume": {} },
+        { "type": "bind", "source": "D:/data/pg-backups", "target": "/backups", "bind": { "create_host_path": true } },
+        { "type": "volume", "source": "shared", "target": "/shared", "volume": {} }
+      ]
+    }
+  },
+  "networks": {
+    "default": { "name": "shop_default", "ipam": {} }
+  },
+  "volumes": {
+    "dbdata": { "name": "shop_dbdata" },
+    "shared": { "name": "shared", "external": true }
+  }
+}

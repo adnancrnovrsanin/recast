@@ -2,6 +2,7 @@ pub mod bridge_host;
 pub mod check_runner;
 pub mod cli;
 pub mod diff;
+pub mod docker_io;
 pub mod error;
 pub mod hook_dispatcher;
 pub mod profile_registry;
