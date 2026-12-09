@@ -1329,12 +1329,11 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     )?;
     let mut component_subsystems = std::collections::BTreeMap::new();
     let mut endpoints = recon_web::StaticEndpoints::default();
-    let mut coverage_note = None;
+    let mut notes: Vec<String> = Vec::new();
 
     if args.skip_bridges {
         if is_web {
-            coverage_note =
-                Some("coverage limited: rea calls skipped (--skip-bridges); observed Exchanges only".to_string());
+            notes.push("coverage limited: rea calls skipped (--skip-bridges); observed Exchanges only".to_string());
         }
     } else {
         let home_dir = resolve_home_dir()?;
@@ -1361,15 +1360,16 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         if is_web {
             let (per_component, component_deps) = recon_web::probe_components(&probe_ctx, &resolved.list)?;
             component_subsystems = per_component;
-            for dep in component_deps {
-                if !dependencies.contains(&dep) {
-                    dependencies.push(dep);
+            // The draft's dependencies win; probed names are merged only when it supplied none.
+            if draft.dependencies.as_deref().unwrap_or_default().is_empty() {
+                for dep in component_deps {
+                    if !dependencies.contains(&dep) {
+                        dependencies.push(dep);
+                    }
                 }
             }
             endpoints = recon_web::static_endpoints(&probe_ctx, store, &resolved.list);
-            if endpoints.rea_missing {
-                coverage_note = Some("coverage limited: rea not available".to_string());
-            }
+            notes.append(&mut endpoints.notes);
         }
     }
 
@@ -1389,7 +1389,8 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
     let done_now = now_rfc3339();
     let slice_queue: Vec<String> = new_slices.iter().map(|s| s.id.clone()).collect();
     let (coverage, sensitive_files) = if is_web {
-        let observed = recon_web::observed_endpoints(store.root());
+        let (observed, observed_notes) = recon_web::observed_endpoints(store.root());
+        notes.extend(observed_notes);
         (
             build_coverage(&endpoints.contract, &endpoints.frontend, &observed),
             recon_web::sensitive_from_inventories(store),
@@ -1410,7 +1411,7 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         topology: recon_web::topology(&resolved.list),
         coverage,
         sensitive_files,
-        coverage_note,
+        coverage_note: (!notes.is_empty()).then(|| notes.join("; ")),
     };
     if resolved.discovered {
         recon_web::commit_components(store, &resolved.list)?;

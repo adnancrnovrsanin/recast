@@ -163,3 +163,31 @@ fn sensitive_file_patterns() {
     ]);
     assert_eq!(more, ["a/prod.env", "k/ca.pem", "k/store.P12", "x/MySecret.txt"]);
 }
+
+fn recon_dependencies(draft: &str) -> Vec<String> {
+    let tmp = split_workspace();
+    std::fs::write(tmp.path().join("draft.json"), draft).unwrap();
+    let empty_path = tempfile::TempDir::new().unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(tmp.path())
+        .env("PATH", empty_path.path())
+        .args(["recon", "--input", "draft.json", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let recon: Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join(".recast/recon.json")).unwrap()).unwrap();
+    recon["dependencies"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn probed_component_dependencies_fill_in_when_the_draft_has_none() {
+    let deps = recon_dependencies(r#"{"schema_version":1}"#);
+    assert!(deps.contains(&"next".to_string()), "{deps:?}");
+}
+
+#[test]
+fn draft_dependencies_win_over_probed_component_dependencies() {
+    let deps = recon_dependencies(r#"{"schema_version":1,"dependencies":["only-this"]}"#);
+    assert_eq!(deps, ["only-this"]);
+}
