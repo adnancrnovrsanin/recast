@@ -629,6 +629,19 @@ pub(crate) fn register_evidence_bytes(
     register_evidence_with_id(store, None, subdir, filename, bytes, kind, summary)
 }
 
+fn validate_evidence_args(id: Option<&str>, subdir: &str, kind: &str, summary: &str) -> Result<()> {
+    validate_safe_id(subdir)?;
+    if let Some(id) = id {
+        validate_safe_id(id)?;
+    }
+    if kind.trim().is_empty() || summary.trim().is_empty() {
+        return Err(RecastError::GateBlocked {
+            message: "evidence add requires non-blank --kind and --summary".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn register_evidence_with_id(
     store: &StateStore,
     id: Option<String>,
@@ -638,15 +651,7 @@ fn register_evidence_with_id(
     kind: &str,
     summary: &str,
 ) -> Result<Evidence> {
-    validate_safe_id(subdir)?;
-    if let Some(ref id) = id {
-        validate_safe_id(id)?;
-    }
-    if kind.trim().is_empty() || summary.trim().is_empty() {
-        return Err(RecastError::GateBlocked {
-            message: "evidence add requires non-blank --kind and --summary".to_string(),
-        });
-    }
+    validate_evidence_args(id.as_deref(), subdir, kind, summary)?;
 
     let ledger = store.load_ledger()?;
     let ev_id = match id {
@@ -694,6 +699,7 @@ fn register_evidence_with_id(
 }
 
 fn cmd_evidence_add(store: &StateStore, args: EvidenceAddArgs) -> Result<CommandOutput> {
+    validate_evidence_args(args.id.as_deref(), &args.subdir, &args.kind, &args.summary)?;
     let filename = args
         .file
         .file_name()

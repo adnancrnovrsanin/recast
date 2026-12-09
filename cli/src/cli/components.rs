@@ -93,7 +93,12 @@ fn describe(c: &ComponentRecord) -> String {
 
 /// Runs a `git -C <root>` query, returning trimmed stdout only when it exits `0`.
 fn git_output(runner: &dyn CommandRunner, cwd: &std::path::Path, root: &str, args: &[&str]) -> Option<String> {
-    let mut argv = vec!["-C".to_string(), root.to_string()];
+    // Never let a Target's `.git/config` run a command (fsmonitor) or `git status` rewrite its index.
+    let mut argv: Vec<String> = ["-c", "core.fsmonitor=false", "--no-optional-locks", "-C"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    argv.push(root.to_string());
     argv.extend(args.iter().map(|a| a.to_string()));
     let req = CommandRequest {
         program: "git".to_string(),
@@ -107,6 +112,17 @@ fn git_output(runner: &dyn CommandRunner, cwd: &std::path::Path, root: &str, arg
 }
 
 fn cmd_acquire(store: &StateStore, id: &str) -> Result<CommandOutput> {
+    let json = cmd_acquire_with_runner(store, id, &OsCommandRunner)?;
+    let human = format!(
+        "Recorded source inventory for '{}' as evidence {}",
+        json["component"].as_str().unwrap_or(id),
+        json["evidence_id"].as_str().unwrap_or("?")
+    );
+    Ok(CommandOutput::ok(json, human))
+}
+
+/// `component acquire` with an injectable runner for the `git` queries.
+pub fn cmd_acquire_with_runner(store: &StateStore, id: &str, runner: &dyn CommandRunner) -> Result<serde_json::Value> {
     let component = load_doc(store)?.components.into_iter().find(|c| c.id == id).ok_or_else(|| {
         RecastError::NotFound { message: format!("component '{id}' not found") }
     })?;
@@ -117,9 +133,8 @@ fn cmd_acquire(store: &StateStore, id: &str) -> Result<CommandOutput> {
     }
     let root = artifact_root(&component)?;
     let root_text = root.to_string_lossy().into_owned();
-    let runner = OsCommandRunner;
-    let commit = git_output(&runner, store.root(), &root_text, &["rev-parse", "HEAD"]).filter(|c| !c.is_empty());
-    let dirty = git_output(&runner, store.root(), &root_text, &["status", "--porcelain"]).map(|s| !s.is_empty());
+    let commit = git_output(runner, store.root(), &root_text, &["rev-parse", "HEAD"]).filter(|c| !c.is_empty());
+    let dirty = git_output(runner, store.root(), &root_text, &["status", "--porcelain"]).map(|s| !s.is_empty());
     let inventory = source_inventory(&root)?;
     let doc = json!({
         "component": component.id,
@@ -137,20 +152,16 @@ fn cmd_acquire(store: &StateStore, id: &str) -> Result<CommandOutput> {
         "source_inventory",
         &format!("Source inventory of component '{}' ({file_count} files)", component.id),
     )?;
-    let human = format!("Recorded source inventory for '{}' as evidence {}", component.id, evidence.id);
-    Ok(CommandOutput::ok(
-        json!({
-            "ok": true,
-            "evidence_id": evidence.id,
-            "component": component.id,
-            "git_commit": doc["git_commit"],
-            "dirty": doc["dirty"],
-            "file_count": file_count,
-            "truncated": inventory["truncated"],
-            "vault_path": evidence.vault_path,
-        }),
-        human,
-    ))
+    Ok(json!({
+        "ok": true,
+        "evidence_id": evidence.id,
+        "component": component.id,
+        "git_commit": doc["git_commit"],
+        "dirty": doc["dirty"],
+        "file_count": file_count,
+        "truncated": inventory["truncated"],
+        "vault_path": evidence.vault_path,
+    }))
 }
 
 pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> Result<CommandOutput> {

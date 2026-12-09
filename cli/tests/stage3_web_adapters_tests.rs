@@ -234,3 +234,63 @@ fn web_recon_probe_skips_cdp_without_url() {
     let (c, _, e) = recast_env(b.path(), &["recon", "--json"], &[("RECAST_PYTHON", missing.to_str().unwrap())]);
     assert_eq!(c, 0, "{e}");
 }
+
+#[test]
+fn workspace_nested_in_the_source_root_is_not_exposed() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    assert_eq!(recast(dir, &["init", "--source-dir", dir.to_str().unwrap()]).0, 0);
+    StateStore::new(dir)
+        .save_components(&ComponentsDoc {
+            schema_version: 1,
+            components: vec![component("api", "web:node", OriginKind::SourceDir, Some(dir))],
+        })
+        .unwrap();
+    fs::write(dir.join("app.js"), "x").unwrap();
+    fs::write(dir.join(".recast/secrets.local.env"), "TOKEN=SENTINEL_9F3A\n").unwrap();
+    let (c, _, _) = recast(
+        dir,
+        &["tool", "web:node", "source_read", "--params", r#"{"component":"api","path":".recast/secrets.local.env"}"#],
+    );
+    assert_eq!(c, 2);
+    let (c, v) = tool(dir, "web:node", "source_inventory", r#"{"component":"api"}"#);
+    assert_eq!(c, 0);
+    let paths: Vec<&str> = v["result"]["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert!(!paths.iter().any(|p| p.starts_with(".recast")), "{paths:?}");
+    assert!(paths.contains(&"app.js"));
+}
+
+#[test]
+fn acquire_runs_git_without_fsmonitor_or_index_locks() {
+    use recast::check_runner::{CommandOutput, CommandRequest, CommandRunner};
+    use std::sync::Mutex;
+    struct Rec(Mutex<Vec<Vec<String>>>);
+    impl CommandRunner for Rec {
+        fn run(&self, req: &CommandRequest) -> recast::error::Result<CommandOutput> {
+            assert_eq!(req.program, "git");
+            self.0.lock().unwrap().push(req.args.clone());
+            Ok(CommandOutput { exit_code: 0, stdout: "abc123\n".into(), stderr: String::new() })
+        }
+    }
+    let t = web_workspace_with_component("api", "web:node");
+    let rec = Rec(Mutex::new(Vec::new()));
+    recast::cli::components::cmd_acquire_with_runner(&StateStore::new(&t.ws), "api", &rec).unwrap();
+    let calls = rec.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        assert_eq!(&call[..4], ["-c", "core.fsmonitor=false", "--no-optional-locks", "-C"]);
+    }
+    assert_eq!(calls[0][5..], ["rev-parse", "HEAD"]);
+    assert_eq!(calls[1][5..], ["status", "--porcelain"]);
+}
+
+#[test]
+fn evidence_add_validates_arguments_before_reading_the_file() {
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(recast(tmp.path(), &["init", "--target", "x"]).0, 0);
+    let (c, _, e) = recast(
+        tmp.path(),
+        &["evidence", "add", "--kind", "", "--summary", "s", "--file", "missing.txt"],
+    );
+    assert_eq!(c, 1, "{e}");
+}

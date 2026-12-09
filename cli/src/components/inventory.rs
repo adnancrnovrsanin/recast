@@ -49,7 +49,7 @@ fn walk_files(root: &Path, max_depth: usize, limit: usize) -> (Vec<PathBuf>, boo
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if kind.is_dir() {
-                if depth < max_depth && !is_skipped_dir(&dir, &name) {
+                if depth < max_depth && name != ".recast" && !is_skipped_dir(&dir, &name) {
                     subdirs.push((entry.path(), depth + 1));
                 }
             } else if kind.is_file() {
@@ -89,6 +89,7 @@ pub fn resolve_within(root: &Path, rel: &str) -> Result<PathBuf> {
     let mut clean = PathBuf::new();
     for part in Path::new(rel).components() {
         match part {
+            PathPart::Normal(seg) if seg == ".recast" => return Err(traversal()),
             PathPart::Normal(seg) => clean.push(seg),
             PathPart::CurDir => {}
             _ => return Err(traversal()),
@@ -206,6 +207,26 @@ fn requirement_name(spec: &str) -> Option<String> {
     re.find(spec.trim()).map(|m| m.as_str().to_string())
 }
 
+/// Quoted strings of a TOML array body, up to the first `]` outside quotes.
+fn quoted_until_close(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut cur = String::new();
+    for c in body.chars() {
+        match quote {
+            Some(q) if c == q => {
+                out.push(std::mem::take(&mut cur));
+                quote = None;
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == ']' => break,
+            None => {}
+        }
+    }
+    out
+}
+
 fn section_body<'a>(text: &'a str, header: &str) -> Option<&'a str> {
     let start = text.find(header)? + header.len();
     let rest = &text[start..];
@@ -231,10 +252,10 @@ pub fn python_inventory(root: &Path) -> Result<Value> {
     if let Some(text) = read_text(&root.join("pyproject.toml")) {
         sources.push("pyproject.toml".to_string());
         if let Some(project) = section_body(&text, "[project]") {
-            if let Some(m) = Regex::new(r#"(?s)(?m)^\s*dependencies\s*=\s*\[(.*?)\]"#).ok().and_then(|re| re.captures(project)) {
-                let quoted = Regex::new(r#"["']([^"']+)["']"#).unwrap();
-                for cap in quoted.captures_iter(&m[1]) {
-                    names.extend(requirement_name(&cap[1]));
+            let start = Regex::new(r"(?m)^\s*dependencies\s*=\s*\[").unwrap().find(project);
+            if let Some(start) = start {
+                for spec in quoted_until_close(&project[start.end()..]) {
+                    names.extend(requirement_name(&spec));
                 }
             }
         }
@@ -398,6 +419,20 @@ mod tests {
     }
 
     #[test]
+    fn recast_state_inside_the_source_root_is_never_listed_or_read() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), "app.js", "x");
+        write(t.path(), ".recast/secrets.local.env", "TOKEN=secret");
+        write(t.path(), ".recast/vault/a/b.txt", "v");
+        let inv = source_inventory(t.path()).unwrap();
+        let paths: Vec<&str> = inv["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["app.js"]);
+        for bad in [".recast/secrets.local.env", "./.recast/vault/a/b.txt", "sub/../.recast/x"] {
+            assert_eq!(read_excerpt(t.path(), bad, 1, 10).unwrap_err().exit_code(), 2, "{bad}");
+        }
+    }
+
+    #[test]
     fn manifests_yield_expected_entries() {
         let t = TempDir::new().unwrap();
         write(
@@ -442,6 +477,12 @@ mod tests {
         );
         let py = python_inventory(t.path()).unwrap();
         assert_eq!(py["requirements"], json!(["flask", "requests", "pydantic", "fastapi"]));
+        let single = TempDir::new().unwrap();
+        write(single.path(), "pyproject.toml", "[project]\ndependencies = [\"uvicorn[standard]>=0.2\", \"pydantic\"]\n");
+        assert_eq!(python_inventory(single.path()).unwrap()["requirements"], json!(["uvicorn", "pydantic"]));
+        let multi = TempDir::new().unwrap();
+        write(multi.path(), "pyproject.toml", "[project]\ndependencies = [\n  \"uvicorn[standard]>=0.2\",\n  \"httpx[http2]\",\n]\nversion = \"1\"\n");
+        assert_eq!(python_inventory(multi.path()).unwrap()["requirements"], json!(["uvicorn", "httpx"]));
         write(t.path(), "package.json", r#"{"name":"n","version":"1.0.0","dependencies":{"express":"4"},"scripts":{"start":"node a.js"}}"#);
         let pkg = package_inventory(t.path()).unwrap();
         assert_eq!(pkg["name"], "n");
