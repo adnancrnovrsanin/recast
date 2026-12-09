@@ -363,6 +363,15 @@ pub fn select_record(bundle: &Value, operation: &str) -> Option<Value> {
         .cloned()
 }
 
+fn require_record(bundle: &Value, operation: &str, path: &Path) -> Result<Value> {
+    select_record(bundle, operation).ok_or_else(|| {
+        tool_error(format!(
+            "no '{operation}' record found in rea bundle {}",
+            path.display()
+        ))
+    })
+}
+
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -461,9 +470,11 @@ pub fn rea_endpoints_compare(
     require_rea_7(ctx)?;
     let js = read_json_file(js_bundle)?;
     let har = read_json_file(har_bundle)?;
+    let application = require_record(&js, "analyze_javascript_application", js_bundle)?;
+    let capture = require_record(&har, "inspect_web_network_capture", har_bundle)?;
     let input = json!({
-        "application": select_record(&js, "analyze_javascript_application"),
-        "capture": select_record(&har, "inspect_web_network_capture"),
+        "application": application,
+        "capture": capture,
         "origin": origin,
     });
     let input_path = rea_evidence_path(ctx, "compare-input")?;
@@ -480,9 +491,15 @@ pub fn rea_endpoints_compare(
     ];
     run_rea_json(ctx, args, 300)?;
     let bundle = read_json_file(&evidence)?;
-    let normalized = select_record(&bundle, "compare_static_and_observed_endpoints")
-        .and_then(|r| r.get("normalized_result").cloned())
-        .unwrap_or(Value::Null);
+    let normalized = require_record(&bundle, "compare_static_and_observed_endpoints", &evidence)?
+        .get("normalized_result")
+        .cloned()
+        .ok_or_else(|| {
+            tool_error(format!(
+                "record compare_static_and_observed_endpoints in {} has no normalized_result",
+                evidence.display()
+            ))
+        })?;
     Ok(json!({
         "static_endpoints": project_fields(normalized.get("static_endpoints"), &["method", "path", "status"]),
         "observed": project_fields(normalized.get("observed_groups"), &["method", "path_template", "status"]),

@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use recast::check_runner::{CommandOutput, CommandRequest, CommandRunner};
 use recast::error::Result;
 use recast::profile_registry::rea::{
-    api_contract_inspect, rea_endpoints_compare, rea_js_analyze, select_record,
+    api_contract_inspect, rea_endpoints_compare, rea_har_inspect, rea_js_analyze, select_record,
 };
 use recast::profile_registry::ActionContext;
 use recast::schema::project::{IsolationMode, ProjectConfig, ProjectMode, TrustLevel};
@@ -215,4 +215,136 @@ fn select_record_falls_back_to_the_only_record() {
     let two = serde_json::json!({"records":[{"operation":"x"},{"operation":"y"}]});
     assert_eq!(select_record(&two, "y").unwrap()["operation"], "y");
     assert!(select_record(&two, "z").is_none());
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+#[test]
+fn js_analyze_complete_requests_complete_semantic_analysis() {
+    let (tmp, runner, probe, project) = harness(
+        "7.0.0\n",
+        vec![("{\"summary\":{}}", Some("js-bundle.json"))],
+    );
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    rea_js_analyze(&ctx, tmp.path(), true).unwrap();
+    let args = runner.last_args();
+    assert!(has_pair(&args, "--semantic-analysis", "complete"));
+    assert!(has_flag(&args, "--json"));
+    assert!(has_flag(&args, "--evidence_output"));
+}
+
+#[test]
+fn api_contract_inspect_passes_only_json_flag() {
+    let (tmp, runner, probe, project) = harness(
+        "7.0.0\n",
+        vec![(
+            include_str!("../../fixtures/stage3_samples/rea/api-contract.json"),
+            None,
+        )],
+    );
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    let spec = tmp.path().join("openapi.json");
+    api_contract_inspect(&ctx, &spec).unwrap();
+    let args = runner.last_args();
+    assert_eq!(args[0], "inspect-api-contract");
+    assert_eq!(args[1], spec.to_string_lossy());
+    assert!(has_flag(&args, "--json"));
+    assert!(!has_flag(&args, "--evidence_output"));
+    assert!(!has_flag(&args, "--detail"));
+}
+
+#[test]
+fn har_inspect_passes_har_kind_detail_and_vault_evidence() {
+    let (tmp, runner, probe, project) = harness("7.0.0\n", vec![("{}", Some("har-bundle.json"))]);
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    let har = tmp.path().join("capture.har");
+    let out = rea_har_inspect(&ctx, &har).unwrap();
+    let args = runner.last_args();
+    assert_eq!(args[0], "inspect-web-network-capture");
+    assert_eq!(args[1], har.to_string_lossy());
+    assert_eq!(args[2], "har");
+    assert!(has_flag(&args, "--json"));
+    assert!(has_pair(&args, "--detail", "summary"));
+    let ev = out["evidence_vault_path"].as_str().unwrap();
+    assert!(has_pair(&args, "--evidence_output", ev));
+    let ev = ev.replace('\\', "/");
+    assert!(ev.contains("/.recast/vault/rea/har-") && Path::new(&ev).is_file());
+}
+
+#[test]
+fn endpoints_compare_passes_detail_and_vault_evidence() {
+    let (tmp, runner, probe, project) =
+        harness("7.0.0\n", vec![("{}", Some("compare-bundle.json"))]);
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/stage3_samples/rea");
+    rea_endpoints_compare(
+        &ctx,
+        &fx.join("js-bundle.json"),
+        &fx.join("har-bundle.json"),
+        "http://127.0.0.1:3000",
+    )
+    .unwrap();
+    let args = runner.last_args();
+    assert_eq!(args[0], "compare-static-and-observed-endpoints");
+    assert!(has_flag(&args, "--json"));
+    assert!(has_pair(&args, "--detail", "summary"));
+    let ev = runner
+        .arg_after(&args, "--evidence_output")
+        .replace('\\', "/");
+    assert!(ev.contains("/.recast/vault/rea/") && Path::new(&ev).is_file());
+}
+
+#[test]
+fn endpoints_compare_rejects_input_bundle_without_matching_record() {
+    let (tmp, runner, probe, project) = harness("7.0.0\n", vec![]);
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/stage3_samples/rea");
+    let empty = tmp.path().join("empty-bundle.json");
+    fs::write(&empty, "{\"records\":[]}").unwrap();
+    let err =
+        rea_endpoints_compare(&ctx, &empty, &fx.join("har-bundle.json"), "http://x").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let msg = err.to_string();
+    assert!(msg.contains("analyze_javascript_application") && msg.contains("empty-bundle.json"));
+    assert!(runner.calls.lock().unwrap().is_empty(), "rea must not run");
+    let err =
+        rea_endpoints_compare(&ctx, &fx.join("js-bundle.json"), &empty, "http://x").unwrap_err();
+    assert!(err.to_string().contains("inspect_web_network_capture"));
+}
+
+#[test]
+fn endpoints_compare_rejects_output_without_record_or_normalized_result() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/stage3_samples/rea");
+    for (body, needle) in [
+        (
+            "{\"records\":[{\"operation\":\"a\"},{\"operation\":\"b\"}]}",
+            "no 'compare_static_and_observed_endpoints' record",
+        ),
+        (
+            "{\"records\":[{\"operation\":\"compare_static_and_observed_endpoints\"}]}",
+            "no normalized_result",
+        ),
+    ] {
+        let tmp_src = TempDir::new().unwrap();
+        let bad = tmp_src.path().join("bad.json");
+        fs::write(&bad, body).unwrap();
+        let (tmp, runner, probe, project) =
+            harness("7.0.0\n", vec![("{}", Some(bad.to_str().unwrap()))]);
+        let ctx = ctx_for(&tmp, &runner, &probe, &project);
+        let err = rea_endpoints_compare(
+            &ctx,
+            &fx.join("js-bundle.json"),
+            &fx.join("har-bundle.json"),
+            "http://x",
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains(needle), "{err}");
+    }
 }
