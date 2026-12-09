@@ -1,6 +1,7 @@
 //! Sequential Exchange replay: one cookie jar, captures, substitutions, and origin rewriting.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
 
@@ -75,6 +76,8 @@ struct Ctx<'a> {
     secrets: &'a dyn SecretSource,
     recorded: &'a BTreeMap<String, String>,
     live: &'a BTreeMap<String, String>,
+    /// Every secret resolved so far (name to value), so responses can be scrubbed of echoes.
+    used_secrets: RefCell<BTreeMap<String, String>>,
 }
 
 fn placeholder() -> &'static Regex {
@@ -107,7 +110,11 @@ impl Ctx<'_> {
             out.push_str(&s[last..whole.start()]);
             let name = &m[1];
             let value = match name.strip_prefix("secret:") {
-                Some(secret) => self.secrets.get(secret).ok_or_else(|| Unresolved::Secret(secret.to_string()))?,
+                Some(secret) => {
+                    let value = self.secrets.get(secret).ok_or_else(|| Unresolved::Secret(secret.to_string()))?;
+                    self.used_secrets.borrow_mut().insert(secret.to_string(), value.clone());
+                    value
+                }
                 None => self.captures.get(name).cloned().ok_or_else(|| Unresolved::Capture(name.to_string()))?,
             };
             out.push_str(&value);
@@ -132,6 +139,91 @@ impl Ctx<'_> {
             other => other.clone(),
         })
     }
+}
+
+impl Ctx<'_> {
+    /// Replace every occurrence of each resolved secret value (raw, JSON-escaped, or
+    /// percent-encoded) with `${secret:NAME}`.
+    fn scrub(&self, text: &str) -> String {
+        let used = self.used_secrets.borrow();
+        let mut order: Vec<(&String, &String)> = used.iter().filter(|(_, v)| !v.is_empty()).collect();
+        order.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        let mut out = text.to_string();
+        for (name, value) in order {
+            let marker = format!("${{secret:{name}}}");
+            let json_escaped = Value::String(value.clone()).to_string();
+            let forms = [value.clone(), json_escaped[1..json_escaped.len() - 1].to_string(), percent_encode(value)];
+            for form in forms.iter().filter(|f| !f.is_empty()) {
+                out = out.replace(form.as_str(), &marker);
+            }
+        }
+        out
+    }
+
+    fn scrub_response(&self, actual: &mut ActualResponse) {
+        if self.used_secrets.borrow().is_empty() {
+            return;
+        }
+        for v in actual.headers.values_mut() {
+            *v = self.scrub(v);
+        }
+        if let Ok(text) = std::str::from_utf8(&actual.body) {
+            let scrubbed = self.scrub(text);
+            if scrubbed != text {
+                actual.body = scrubbed.into_bytes();
+            }
+        }
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+fn strings_of_value<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| strings_of_value(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings_of_value(x, out)),
+        _ => {}
+    }
+}
+
+fn request_strings(ex: &Exchange) -> Vec<&str> {
+    let rq = &ex.request;
+    let mut out: Vec<&str> = vec![&rq.path];
+    out.extend(rq.query.iter().map(|(_, v)| v.as_str()));
+    out.extend(rq.headers.values().map(String::as_str));
+    match &rq.body {
+        Some(Body::Json(v)) => strings_of_value(v, &mut out),
+        Some(Body::Text(t)) => out.push(t),
+        Some(Body::Form(pairs)) => out.extend(pairs.iter().map(|(_, v)| v.as_str())),
+        _ => {}
+    }
+    out
+}
+
+/// Before any request: every `${name}` must be a capture declared by an earlier Exchange and every
+/// `${secret:NAME}` must resolve.
+fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Result<()> {
+    let mut declared = BTreeSet::new();
+    for ex in &file.exchanges {
+        for text in request_strings(ex) {
+            for m in placeholder().captures_iter(text) {
+                let unresolved = match m[1].strip_prefix("secret:") {
+                    Some(secret) => secrets.get(secret).is_none().then(|| Unresolved::Secret(secret.to_string())),
+                    None => (!declared.contains(&m[1])).then(|| Unresolved::Capture(m[1].to_string())),
+                };
+                if let Some(u) = unresolved {
+                    return Err(u.into_error(&ex.id));
+                }
+            }
+        }
+        declared.extend(ex.captures.iter().map(|c| c.name.to_string()));
+    }
+    Ok(())
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -241,6 +333,16 @@ fn send(agent: &ureq::Agent, ex: &Exchange, ctx: &Ctx, base: &str) -> Resolved<S
     Ok(Sent::Response(ActualResponse { status, headers, body }, set_cookies))
 }
 
+fn capture_location(c: &Capture) -> String {
+    let detail = match c.from {
+        CaptureFrom::Body => c.pointer.clone(),
+        CaptureFrom::Header => c.header.clone(),
+        CaptureFrom::Cookie => c.cookie.clone(),
+        CaptureFrom::Text => c.regex.clone(),
+    };
+    detail.unwrap_or_default()
+}
+
 fn capture_value(c: &Capture, actual: &ActualResponse, set_cookies: &[String]) -> Option<String> {
     match c.from {
         CaptureFrom::Body => {
@@ -275,13 +377,13 @@ pub fn replay(file: &ExchangeFile, opts: &ReplayOptions, secrets: &dyn SecretSou
             });
         }
     }
+    check_references(file, secrets)?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(opts.request_timeout_secs))
         .build();
-    let mut ctx = Ctx { captures: BTreeMap::new(), secrets, recorded: &file.recorded_origins, live: &opts.origins };
+    let mut ctx = Ctx { captures: BTreeMap::new(), secrets, recorded: &file.recorded_origins, live: &opts.origins, used_secrets: RefCell::new(BTreeMap::new()) };
     let mut results = Vec::new();
-    let mut transport_failed = false;
     for ex in &file.exchanges {
         let result = |mismatches, transport_error, actual| ExchangeResult { id: ex.id.clone(), mismatches, transport_error, actual };
         if opts.read_only && !is_safe_method(&ex.request.method) {
@@ -297,27 +399,50 @@ pub fn replay(file: &ExchangeFile, opts: &ReplayOptions, secrets: &dyn SecretSou
         }
         let sent = match send(&agent, ex, &ctx, &opts.origins[&ex.origin]) {
             Ok(s) => s,
-            // A capture that an earlier transport failure left unset is a consequence, not a fixture error.
-            Err(Unresolved::Capture(name)) if transport_failed => {
-                Sent::Transport(format!("not sent: capture `{name}` is unset after an earlier transport failure"))
+            // Declared (checked up front) but never supplied by an earlier response: a parity failure.
+            Err(Unresolved::Capture(name)) => {
+                let dependency = Mismatch {
+                    exchange: ex.id.clone(),
+                    kind: "dependency".into(),
+                    location: format!("capture:{name}"),
+                    expected: Value::String(format!("capture `{name}` set by an earlier Exchange")),
+                    actual: Value::String("capture missing; Exchange not sent".into()),
+                };
+                results.push(result(vec![dependency], None, None));
+                continue;
             }
             Err(e) => return Err(e.into_error(&ex.id)),
         };
         match sent {
             Sent::Transport(message) => {
-                transport_failed = true;
                 results.push(result(Vec::new(), Some(message), None));
             }
             Sent::Response(mut actual, set_cookies) => {
                 if let Some(location) = actual.headers.get_mut("location") {
                     *location = swap_origin(location, &opts.origins, &file.recorded_origins);
                 }
+                let mut missing = Vec::new();
                 for c in &ex.captures {
-                    if let Some(v) = capture_value(c, &actual, &set_cookies) {
-                        ctx.captures.insert(c.name.clone(), v);
+                    match capture_value(c, &actual, &set_cookies) {
+                        Some(v) => {
+                            ctx.captures.insert(c.name.clone(), v);
+                        }
+                        None => {
+                            ctx.captures.remove(&c.name);
+                            missing.push(Mismatch {
+                                exchange: ex.id.clone(),
+                                kind: "capture".into(),
+                                location: capture_location(c),
+                                expected: Value::String(format!("value for capture `{}`", c.name)),
+                                actual: Value::String("capture missing".into()),
+                            });
+                        }
                     }
                 }
-                let mismatches = compare_exchange(ex, &actual);
+                // Captures come from the raw response; everything that is compared or reported is scrubbed.
+                ctx.scrub_response(&mut actual);
+                let mut mismatches = compare_exchange(ex, &actual);
+                mismatches.extend(missing);
                 results.push(result(mismatches, None, Some(actual)));
             }
         }

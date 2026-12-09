@@ -11,7 +11,7 @@ use crate::error::{RecastError, Result};
 use crate::schema::stack::{StackConfig, StackSide};
 
 use super::health::wait_healthy;
-use super::StackEnv;
+use super::{StackEnv, UNHEALTHY_LOG_MARKER};
 
 const LOG_TAIL_LINES: usize = 50;
 
@@ -164,8 +164,9 @@ fn unhealthy(env: &StackEnv, side: StackSide, pid: u32, log: &Path, err: RecastE
             side.as_str()
         );
     }
-    if let Err(store_err) = stored {
-        message = format!("{message}; the log tail could not be stored: {store_err}");
+    match stored {
+        Ok((rel, _)) => message = format!("{message}{UNHEALTHY_LOG_MARKER}{rel}"),
+        Err(store_err) => message = format!("{message}; the log tail could not be stored: {store_err}"),
     }
     RecastError::StackUnhealthy { message }
 }

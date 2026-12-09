@@ -25,6 +25,15 @@ pub use snapshot::{snapshot_restore, snapshot_take, snapshot_take_for, SnapshotS
 use health::HealthProbe;
 use process::ProcessLauncher;
 
+/// Precedes the Vault path of the stored unhealthy log tail in a `StackUnhealthy` message.
+pub(crate) const UNHEALTHY_LOG_MARKER: &str = "; log tail stored at ";
+
+/// The Vault path of the unhealthy log tail a `StackUnhealthy` message names, when one was stored.
+pub fn unhealthy_log_path(message: &str) -> Option<String> {
+    let rest = message.split_once(UNHEALTHY_LOG_MARKER)?.1;
+    Some(rest.split(['\n', ';']).next().unwrap_or(rest).trim().to_string())
+}
+
 /// Everything a Stack operation needs, injected so tests can fake processes and HTTP.
 pub struct StackEnv<'a> {
     pub store: &'a StateStore,

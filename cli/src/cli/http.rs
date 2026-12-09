@@ -15,7 +15,7 @@ use crate::schema::project::TrustLevel;
 use crate::schema::stack::StackSide;
 use crate::stacks::health::UreqHealthProbe;
 use crate::stacks::process::OsProcessLauncher;
-use crate::stacks::{stack_logs, stack_reset, StackEnv};
+use crate::stacks::{stack_reset, unhealthy_log_path, StackEnv};
 use crate::state_store::StateStore;
 use crate::trust_guard::{self, confirmation_from_process, TrustAction};
 
@@ -172,46 +172,48 @@ fn cmd_replay(store: &StateStore, args: ReplayArgs) -> Result<CommandOutput> {
     let trust = project.as_ref().map_or(TrustLevel::Prompt, |p| p.target.trust);
     let confirmation = confirmation_from_process(args.confirm_target_exec);
 
+    let stack_env = project.as_ref().map(|project| StackEnv {
+        store,
+        project,
+        runner: &OsCommandRunner,
+        launcher: &OsProcessLauncher,
+        health: &UreqHealthProbe,
+        confirmation,
+    });
+    let gate = |target: &str| {
+        trust_guard::authorize(
+            trust,
+            &TrustAction {
+                tool: "http replay".to_string(),
+                description: "replay Exchanges against a Stack".to_string(),
+                target: target.to_string(),
+            },
+            confirmation,
+        )
+    };
     let (origins, managed) = match side {
         Some(side) => {
-            let project = project.as_ref().ok_or_else(|| RecastError::NotFound { message: "no Recast workspace".to_string() })?;
-            let config = project.stacks.get(side).ok_or_else(|| RecastError::GateBlocked {
-                message: format!("no {0} Stack configured; run recast stack set {0}", side.as_str()),
-            })?;
-            if side == StackSide::Target {
-                trust_guard::authorize(
-                    trust,
-                    &TrustAction {
-                        tool: "http replay".to_string(),
-                        description: "replay Exchanges against the Target Stack".to_string(),
-                        target: project.target.location.clone(),
-                    },
-                    confirmation,
-                )?;
-            }
+            let env = stack_env.as_ref().ok_or_else(|| RecastError::NotFound { message: "no Recast workspace".to_string() })?;
+            // Gates the Target Stack and any Candidate Stack with borrowed Components.
+            let config = crate::stacks::resolve(env, side, "http replay", true)?;
             (config.origins.clone(), config.managed)
         }
-        None => (parse_base_urls(&args.base_url)?, false),
+        None => {
+            gate(project.as_ref().map_or("", |p| p.target.location.as_str()))?;
+            (parse_base_urls(&args.base_url)?, false)
+        }
     };
     let read_only = !managed && !(args.allow_mutating && trust == TrustLevel::Trusted);
     let candidate = side == Some(StackSide::Candidate);
 
-    let mut logs = None;
     if args.reset {
         let side = side.expect("--reset needs --side");
-        let project = project.as_ref().expect("a Stack side needs a workspace");
-        let env = StackEnv {
-            store,
-            project,
-            runner: &OsCommandRunner,
-            launcher: &OsProcessLauncher,
-            health: &UreqHealthProbe,
-            confirmation,
-        };
-        match stack_reset(&env, side) {
+        let env = stack_env.as_ref().expect("a Stack side needs a workspace");
+        match stack_reset(env, side) {
             Ok(()) => {}
             Err(RecastError::StackUnhealthy { message }) if candidate && !args.emit_transcript => {
-                logs = stack_logs(&env, side).ok();
+                // The Stack code stored the unhealthy tail; a failed store is named in the message.
+                let logs = unhealthy_log_path(&message);
                 return finish(&args, build_report(&file, &[], Some(&message), logs.as_deref()), 1);
             }
             Err(e) => return Err(e),
@@ -220,7 +222,7 @@ fn cmd_replay(store: &StateStore, args: ReplayArgs) -> Result<CommandOutput> {
 
     let opts = ReplayOptions { origins, read_only, request_timeout_secs: 30 };
     let results = replay(&file, &opts, &WorkspaceSecrets::new(store.root()))?;
-    let report = build_report(&file, &results, None, logs.as_deref());
+    let report = build_report(&file, &results, None, None);
 
     let transport = results.iter().find_map(|r| r.transport_error.clone());
     if let Some(message) = transport.as_ref().filter(|_| !candidate || args.emit_transcript) {

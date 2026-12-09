@@ -296,7 +296,12 @@ fn transcript_is_lines_joined_with_one_trailing_newline() {
 // ---- CLI ----
 
 fn recast(ws: &Path, args: &[&str]) -> (i32, String, String) {
+    recast_env(ws, args, &[])
+}
+
+fn recast_env(ws: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
     let o = Command::new(env!("CARGO_BIN_EXE_recast"))
+        .envs(envs.iter().copied())
         .current_dir(ws)
         .env("HOME", ws)
         .env("USERPROFILE", ws)
@@ -418,4 +423,132 @@ fn cli_base_url_replays_read_only() {
     let (code, ..) = recast(tmp.path(), &["http", "replay", "--exchanges", "ex.json", "--base-url", &base]);
     assert_eq!(code, 1);
     assert_eq!(srv.requests().len(), before);
+}
+
+fn edit_project(ws: &Path, f: impl FnOnce(&mut Value)) {
+    let path = ws.join(".recast/project.json");
+    let mut project: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    f(&mut project);
+    fs::write(&path, serde_json::to_string_pretty(&project).unwrap()).unwrap();
+}
+
+#[test]
+fn echoed_secrets_never_reach_reports_json_or_transcripts() {
+    const SECRET: &str = "s3cret-echo-value-42";
+    let srv = ScriptedServer::start(vec![("GET /echo", 200, r#"{"echo":"s3cret-echo-value-42","note":"x"}"#, vec![("x-echo", "s3cret-echo-value-42")])]);
+    let tmp = workspace("trusted", "candidate", &srv.url(), 0);
+    let ex = json!({"schema_version": 1, "exchanges": [{
+        "id": "echo",
+        "request": {"method": "GET", "path": "/echo", "headers": {"X-Key": "${secret:ECHO_KEY}"}},
+        "expect": {"status": 200, "headers": {"x-echo": "other"}, "body": {"json": {"echo": "different", "note": "x"}}}
+    }]});
+    fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
+    let envs = [("RECAST_SECRET_ECHO_KEY", SECRET)];
+    let report = tmp.path().join("report.json");
+    let (code, out, err) = recast_env(
+        tmp.path(),
+        &["--json", "http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--report", report.to_str().unwrap()],
+        &envs,
+    );
+    assert_eq!(code, 1);
+    let file_text = fs::read_to_string(&report).unwrap();
+    for text in [&out, &err, &file_text] {
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    assert!(file_text.contains("${secret:ECHO_KEY}"), "{file_text}");
+    let (code, out, err) = recast_env(tmp.path(), &["http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--emit-transcript"], &envs);
+    assert_eq!(code, 0);
+    assert!(!out.contains(SECRET) && !err.contains(SECRET), "{out}");
+    assert!(out.contains("${secret:ECHO_KEY}"), "{out}");
+}
+
+fn login_then_order_file() -> Value {
+    json!({"schema_version": 1, "exchanges": [
+        {"id": "login", "request": {"method": "POST", "path": "/auth/login", "body": {"json": {}}},
+         "captures": [{"name": "token", "from": "body", "pointer": "/accessToken"}],
+         "expect": {"status": 200, "body": {"json": {"accessToken": "<masked>"}}},
+         "masks": [{"pointer": "/accessToken", "match": "type", "reason": "differs per login"}]},
+        {"id": "order", "request": {"method": "GET", "path": "/orders", "headers": {"Authorization": "Bearer ${token}"}},
+         "expect": {"status": 200}}
+    ]})
+}
+
+#[test]
+fn a_missing_capture_is_a_parity_failure_with_a_report() {
+    let srv = ScriptedServer::start(vec![("POST /auth/login", 401, "{}", vec![]), ("GET /orders", 200, "{}", vec![])]);
+    let tmp = workspace("trusted", "candidate", &srv.url(), 0);
+    fs::write(tmp.path().join("ex.json"), login_then_order_file().to_string()).unwrap();
+    let report = tmp.path().join("report.json");
+    let (code, ..) = recast(tmp.path(), &["http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--report", report.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let kinds = |i: usize| -> Vec<String> {
+        r["exchanges"][i]["mismatches"].as_array().unwrap().iter().map(|m| m["kind"].as_str().unwrap().to_string()).collect()
+    };
+    assert!(kinds(0).contains(&"capture".to_string()) && kinds(0).contains(&"status".to_string()), "{r}");
+    assert_eq!(r["exchanges"][0]["mismatches"].as_array().unwrap().iter().find(|m| m["kind"] == "capture").unwrap()["actual"], "capture missing");
+    assert_eq!(kinds(1), vec!["dependency".to_string()]);
+    assert_eq!(srv.requests().len(), 1, "the dependent Exchange is not sent");
+}
+
+#[test]
+fn an_undeclared_capture_name_is_exit_2_before_any_request() {
+    let srv = ScriptedServer::start(vec![("GET /r0", 200, r#"{"n":0}"#, vec![])]);
+    let tmp = workspace("trusted", "candidate", &srv.url(), 0);
+    let ex = json!({"schema_version": 1, "exchanges": [
+        {"id": "first", "request": {"method": "GET", "path": "/r0"}, "expect": {"status": 200}},
+        {"id": "second", "request": {"method": "GET", "path": "/r0", "headers": {"X": "${nope}"}}, "expect": {"status": 200}}
+    ]});
+    fs::write(tmp.path().join("ex.json"), ex.to_string()).unwrap();
+    let (code, out, _) = recast(tmp.path(), &["--json", "http", "replay", "--exchanges", "ex.json", "--side", "candidate"]);
+    assert_eq!(code, 2);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "exchange_unresolved");
+    assert!(srv.requests().is_empty());
+}
+
+#[test]
+fn base_url_replays_are_trust_gated_like_target() {
+    let srv = matching_server();
+    let tmp = workspace("sandbox-only", "candidate", "http://127.0.0.1:9", 2);
+    let base = format!("app={}", srv.url());
+    let (code, out, _) = recast(tmp.path(), &["--json", "http", "replay", "--exchanges", "ex.json", "--base-url", &base]);
+    assert_eq!(code, 2);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "trust_denied");
+    assert!(srv.requests().is_empty());
+}
+
+#[test]
+fn a_candidate_with_borrowed_components_is_trust_gated_without_reset() {
+    let srv = matching_server();
+    let tmp = workspace("prompt", "candidate", &srv.url(), 2);
+    edit_project(tmp.path(), |p| p["stacks"]["candidate"]["borrowed"] = json!(["db"]));
+    let (code, out, _) = recast(tmp.path(), &["--json", "http", "replay", "--exchanges", "ex.json", "--side", "candidate"]);
+    assert_eq!(code, 2);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "trust_denied");
+    assert!(srv.requests().is_empty());
+    let (code, ..) = recast(tmp.path(), &["http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--confirm-target-exec"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn candidate_unhealthy_reset_exits_1_and_reports_the_unhealthy_log() {
+    let tmp = workspace("trusted", "candidate", "http://127.0.0.1:9", 1);
+    let bin = env!("CARGO_BIN_EXE_recast").to_string();
+    edit_project(tmp.path(), |p| {
+        let c = &mut p["stacks"]["candidate"];
+        c["start"] = json!([bin, "--help"]);
+        c["health_url"] = json!("http://127.0.0.1:9/");
+        c["wait_timeout_secs"] = json!(1);
+    });
+    let report = tmp.path().join("report.json");
+    let (code, ..) = recast(
+        tmp.path(),
+        &["http", "replay", "--exchanges", "ex.json", "--side", "candidate", "--reset", "--report", report.to_str().unwrap()],
+    );
+    assert_eq!(code, 1);
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert!(r["stack_error"].as_str().unwrap().contains("did not become healthy"), "{r}");
+    let logs = r["logs"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(logs.starts_with(".recast/vault/stacks/") && logs.ends_with("candidate-unhealthy.log"), "{logs}");
+    assert!(tmp.path().join(logs).exists());
 }

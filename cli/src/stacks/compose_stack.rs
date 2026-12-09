@@ -11,7 +11,7 @@ use crate::docker_io::DockerCli;
 use crate::error::{RecastError, Result};
 use crate::schema::stack::{StackConfig, StackSide};
 
-use super::StackEnv;
+use super::{StackEnv, UNHEALTHY_LOG_MARKER};
 
 const UNHEALTHY_TAIL_LINES: u32 = 50;
 
@@ -168,8 +168,9 @@ impl Invocation<'_> {
                 .unwrap_or_default();
             let stored = env.store.ingest_vault_bytes("stacks", &format!("{}-unhealthy.log", side.as_str()), tail.as_bytes());
             let mut message = format!("{} Stack did not become healthy: {}", side.as_str(), out.stderr.trim());
-            if let Err(err) = stored {
-                message = format!("{message}; the log tail could not be stored: {err}");
+            match stored {
+                Ok((rel, _)) => message = format!("{message}{UNHEALTHY_LOG_MARKER}{rel}"),
+                Err(err) => message = format!("{message}; the log tail could not be stored: {err}"),
             }
             // Compose leaves the containers running; stop them so their ports are released.
             let stopped = match self.docker.compose_down(&self.project, &self.files, self.env_file.as_deref(), false) {
