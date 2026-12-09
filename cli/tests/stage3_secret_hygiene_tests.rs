@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -42,6 +42,7 @@ struct Server {
     url: String,
     addr: String,
     stop: Arc<AtomicBool>,
+    bodies: Arc<Mutex<Vec<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -51,6 +52,8 @@ impl Server {
         let addr = listener.local_addr().unwrap().to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let bodies2 = bodies.clone();
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop2.load(Ordering::SeqCst) {
@@ -58,6 +61,7 @@ impl Server {
                 }
                 let Ok(mut stream) = stream else { continue };
                 let Some((method, path, body)) = read_request(&mut stream) else { continue };
+                bodies2.lock().unwrap().push(body.clone());
                 let (status, payload) = match (method.as_str(), path.as_str()) {
                     ("POST", "/auth/login") if echo => {
                         (200, json!({"accessToken": "live-token-value-0123456789", "echo": body}))
@@ -75,7 +79,7 @@ impl Server {
                 let _ = stream.write_all(text.as_bytes());
             }
         });
-        Self { url: format!("http://{addr}"), addr, stop, handle: Some(handle) }
+        Self { url: format!("http://{addr}"), addr, stop, bodies, handle: Some(handle) }
     }
 }
 
@@ -199,7 +203,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn assert_clean(ws: &Path, when: &str) {
     let mut files = Vec::new();
-    walk(&ws.join(".recast"), &mut files);
+    walk(ws, &mut files);
     for file in files {
         let rel = file.strip_prefix(ws).unwrap().to_string_lossy().replace('\\', "/");
         if allowed(&rel) {
@@ -219,18 +223,21 @@ fn assert_quiet(step: &str, out: &(i32, String, String)) {
 
 #[test]
 fn secret_sentinel_never_lands_in_the_workspace() {
+    // The user's inputs live next to the workspace, so the whole workspace can be walked.
     let project = TempDir::new().unwrap();
-    let ws = project.path().join("shop");
+    let ws = project.path().join("ws");
+    let src = project.path().join("src");
     let outside = TempDir::new().unwrap();
-    fs::create_dir_all(ws.join("api")).unwrap();
-    fs::write(ws.join("api/package.json"), "{\"name\":\"shop-api\",\"dependencies\":{\"express\":\"4.18.0\"}}\n").unwrap();
-    fs::write(ws.join("compose.yaml"), compose_yaml()).unwrap();
-    // A secret-looking file inside the source tree: only its path may be reported.
-    fs::write(ws.join("api/.env"), format!("API_KEY={SENTINEL}\n")).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(src.join("api")).unwrap();
+    fs::write(src.join("api/package.json"), "{\"name\":\"shop-api\",\"dependencies\":{\"express\":\"4.18.0\"}}\n").unwrap();
+    fs::write(src.join("compose.yaml"), compose_yaml()).unwrap();
+    // A secret-looking file in the source tree: `component acquire` may list its path, never its content.
+    fs::write(src.join("api/.env"), format!("API_KEY={SENTINEL}\n")).unwrap();
 
     let ws_text = ws.to_string_lossy().to_string();
-    let source = ws.to_string_lossy().to_string();
-    let compose = ws.join("compose.yaml").to_string_lossy().to_string();
+    let source = src.to_string_lossy().to_string();
+    let compose = src.join("compose.yaml").to_string_lossy().to_string();
     let init = recast(
         &ws,
         &[
@@ -251,6 +258,15 @@ fn secret_sentinel_never_lands_in_the_workspace() {
         let stack = recast(&ws, &["stack", "set", "target", "--kind", "compose", "--workspace", &ws_text, "--json"], &[]);
         assert_eq!(stack.0, 0, "{}{}", stack.1, stack.2);
         assert_quiet("stack set target", &stack);
+        let listed = recast(&ws, &["component", "list", "--workspace", &ws_text, "--json"], &[]);
+        let doc: Value = serde_json::from_str(&listed.1).unwrap();
+        let mut acquired = 0;
+        for id in doc["components"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()) {
+            let out = recast(&ws, &["component", "acquire", id, "--workspace", &ws_text, "--json"], &[]);
+            assert_quiet("component acquire", &out);
+            acquired += usize::from(out.0 == 0);
+        }
+        assert!(acquired > 0, "at least one source Component must be acquired: {}", listed.1);
         let status = recast(&ws, &["status", "--workspace", &ws_text, "--json"], &[]);
         assert_quiet("status", &status);
         assert_clean(&ws, "after discover and stack set");
@@ -304,6 +320,10 @@ fn secret_sentinel_never_lands_in_the_workspace() {
         &secrets,
     );
     assert_eq!(echoed.0, 1, "an echoed body must be a mismatch: {}{}", echoed.1, echoed.2);
+    assert!(
+        echo.bodies.lock().unwrap().iter().any(|b| b.contains(SENTINEL)),
+        "the echoing app must have received the resolved secret, or the scrub check proves nothing"
+    );
     assert_quiet("http replay against an echoing app", &echoed);
     let echo_report = fs::read_to_string(ws.join(".recast/exchanges/echo-report.json")).unwrap();
     assert!(echo_report.contains("echo"), "the report must show the echoed field it scrubbed: {echo_report}");
