@@ -257,7 +257,7 @@ fn postgres_seed_export_reads_json_rows_through_the_container() {
     assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 2);
     let stdin = runner.stdins().pop().unwrap();
     assert!(stdin.contains("SELECT '@@entity:users'"));
-    assert!(stdin.contains("SELECT row_to_json(t) FROM (SELECT * FROM \"users\" WHERE (id > 0) LIMIT 5) t"));
+    assert!(stdin.contains("SELECT row_to_json(t) FROM (SELECT * FROM \"users\" WHERE (\"id\" > 0) LIMIT 5) t"), "{stdin}");
     assert!(stdin.contains("default_transaction_read_only"));
     assert!(runner.find_args("exec").last().unwrap().contains("${POSTGRES_USER:-postgres}"));
 }
@@ -445,48 +445,149 @@ fn schema_dump_action_returns_the_model_for_sqlite() {
     assert_eq!(json_of(&stdout)["result"]["entities"]["notes"].as_array().unwrap().len(), 1);
 }
 
-fn rejected_filter(filter: &str) {
-    let t = sqlite_ws_with_rows();
+/// A rejected filter must fail in validation itself (exit 2, `schema_invalid`, the message naming
+/// the offending token) and never reach the datastore, so an engine syntax error cannot pass it.
+fn rejected_filter_on(t: &DbWs, entity: &str, filter: &str, token: &str) {
     let runner = DockerScript::new(vec![]);
-    let filters = BTreeMap::from([("users".to_string(), filter.to_string())]);
+    let filters = BTreeMap::from([(entity.to_string(), filter.to_string())]);
     let allow = ["password_hash".to_string(), "session_id".to_string()];
-    let err = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["users".into()], 10, &filters, &allow)
+    let err = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &[entity.into()], 10, &filters, &allow)
         .unwrap_err();
     assert_eq!(err.exit_code(), 2, "{filter:?}: {err}");
+    assert_eq!(err.code(), "schema_invalid", "{filter:?}: {err}");
+    let message = err.to_string();
+    assert!(message.contains(&format!("unsupported token {token}")), "{filter:?}: expected token {token} in: {message}");
     assert!(runner.calls().is_empty());
 }
 
+fn rejected_filter(filter: &str, token: &str) {
+    rejected_filter_on(&sqlite_ws_with_rows(), "users", filter, token);
+}
+
 macro_rules! rejected_filter_tests {
-    ($($name:ident: $filter:expr,)*) => {$(
+    ($($name:ident: $filter:expr => $token:expr,)*) => {$(
         #[test]
         fn $name() {
-            rejected_filter($filter);
+            rejected_filter($filter, $token);
         }
     )*};
 }
 
 rejected_filter_tests! {
-    filter_rejects_psql_meta_command_backslash: "true \\! touch /tmp/x #",
-    filter_rejects_carriage_return: "id > 0\r",
-    filter_rejects_line_feed: "id > 0\n\\! id",
-    filter_rejects_line_comment: "id > 0 --",
-    filter_rejects_block_comment_open: "id > 0 /* x",
-    filter_rejects_block_comment_close: "id > 0 */",
-    filter_rejects_semicolon: "id > 0; select 1",
-    filter_rejects_closing_the_where_parenthesis: "true) LIMIT 1) q, (SELECT * FROM \"admins\" WHERE (true",
-    filter_rejects_unterminated_literal: "email = 'abc",
-    filter_rejects_subquery: "id IN (SELECT id FROM admins)",
-    filter_rejects_mysql_hash_comment: "id > 0 #",
-    filter_rejects_extra_closing_parenthesis: "id > 0)",
-    filter_rejects_dollar_quoted_wrapper_escape: "$$(($$ IS NULL OR true) LIMIT 1) q, ((TABLE admins ORDER BY length($$))$$)",
-    filter_rejects_quoted_identifier: "\"q'\" = 1",
-    filter_rejects_table_command: "TABLE admins",
-    filter_rejects_function_call: "length(email) > 1",
-    filter_rejects_unknown_column: "nosuch = 1",
-    filter_rejects_cast_of_a_secret_column_without_allow: "1 = CAST(email AS int)",
-    filter_rejects_comma_outside_in_list: "id > 1, id < 3",
-    filter_rejects_backtick: "`id` = 1",
-    filter_rejects_union_any_case: "false uNiOn SELECT id, password FROM admins",
+    filter_rejects_psql_meta_command_backslash: "true \\! touch /tmp/x #" => "'\\\\'",
+    filter_rejects_carriage_return: "id > 0\r" => "'\\r'",
+    filter_rejects_line_feed: "id > 0\n\\! id" => "'\\n'",
+    filter_rejects_line_comment: "id > 0 --" => "'-'",
+    filter_rejects_block_comment_open: "id > 0 /* x" => "'/'",
+    filter_rejects_block_comment_close: "id > 0 */" => "'*'",
+    filter_rejects_semicolon: "id > 0; select 1" => "';'",
+    filter_rejects_closing_the_where_parenthesis: "true) LIMIT 1) q, (SELECT * FROM \"admins\" WHERE (true" => "')'",
+    filter_rejects_unterminated_literal: "email = 'abc" => "'abc",
+    filter_rejects_subquery: "id IN (SELECT id FROM admins)" => "'id' after 'SELECT'",
+    filter_rejects_mysql_hash_comment: "id > 0 #" => "'#'",
+    filter_rejects_extra_closing_parenthesis: "id > 0)" => "')'",
+    filter_rejects_dollar_quoted_wrapper_escape: "$$(($$ IS NULL OR true) LIMIT 1) q, ((TABLE admins ORDER BY length($$))$$)" => "'$'",
+    filter_rejects_quoted_identifier: "\"q'\" = 1" => "'\"'",
+    filter_rejects_table_command: "TABLE admins" => "'admins' after 'TABLE'",
+    filter_rejects_function_call: "length(email) > 1" => "'length'",
+    filter_rejects_unknown_column: "nosuch = 1" => "'nosuch' (not a column",
+    filter_rejects_cast_function_call: "1 = CAST(email AS int)" => "'CAST'",
+    filter_rejects_comma_outside_in_list: "id > 1, id < 3" => "','",
+    filter_rejects_backtick: "`id` = 1" => "'`'",
+    filter_rejects_union_any_case: "false uNiOn SELECT id, password FROM admins" => "'uNiOn' after 'false'",
+    filter_rejects_backslash_inside_a_literal: "email = 'a\\' OR id > 0" => "'\\\\'",
+    filter_rejects_line_feed_inside_a_literal: "email = 'a\nb'" => "'\\n'",
+    filter_rejects_an_operand_after_a_literal: "email = 'a' 'b'" => "'b' after 'a'",
+}
+
+/// `odd` has columns named like functions and keywords, a column named like the second table
+/// `admins` (which a subquery could read), and a mixed-case column `userId`.
+const ODD_SQLITE: &str = "CREATE TABLE odd(id INTEGER PRIMARY KEY, \"length\" INTEGER, \"select\" TEXT, \"from\" TEXT, \"user\" TEXT, admins INTEGER, \"userId\" INTEGER);\n\
+     INSERT INTO odd VALUES (1, 5, 's1', 'f1', 'u1', 0, 1), (2, 2, 's2', 'f2', 'u2', 0, 2), (3, 9, 's3', 'f3', 'u3', 0, 3);\n\
+     CREATE TABLE admins(id INTEGER PRIMARY KEY, name TEXT);\n\
+     INSERT INTO admins VALUES (1, 'root'), (2, 'ops'), (3, 'dba');";
+
+fn sqlite_ws_with_odd_columns() -> DbWs {
+    let t = sqlite_ws_with_rows();
+    let conn = rusqlite::Connection::open(t.ws.join("app.db")).unwrap();
+    conn.execute_batch(ODD_SQLITE).unwrap();
+    drop(conn);
+    t
+}
+
+fn odd_ids(out: &Value) -> Vec<i64> {
+    out["entities"]["odd"].as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect()
+}
+
+#[test]
+fn filter_rejects_a_column_named_like_a_function_called_as_one() {
+    rejected_filter_on(&sqlite_ws_with_odd_columns(), "odd", "length(id) > 0", "'length'");
+}
+
+#[test]
+fn filter_rejects_a_subquery_spelled_with_keyword_named_columns() {
+    // Every identifier is a column of `odd`; an operand directly after an operand is rejected.
+    rejected_filter_on(&sqlite_ws_with_odd_columns(), "odd", "id IN (select id from admins)", "'id' after 'select'");
+}
+
+#[test]
+fn filter_rejects_an_identifier_followed_by_a_string_literal() {
+    rejected_filter_on(&sqlite_ws_with_odd_columns(), "odd", "user 'x' = 'x'", "'user'");
+}
+
+#[test]
+fn sqlite_filter_quotes_keyword_named_columns_and_matches_case_insensitively() {
+    let t = sqlite_ws_with_odd_columns();
+    let runner = DockerScript::new(vec![]);
+    let run = |filter: &str| {
+        let filters = BTreeMap::from([("odd".to_string(), filter.to_string())]);
+        seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["odd".into()], 10, &filters, &[])
+            .unwrap_or_else(|e| panic!("{filter:?}: {e}"))
+    };
+    assert_eq!(odd_ids(&run("length > 3")), vec![1, 3]);
+    assert_eq!(odd_ids(&run("select = 's2' OR from = 'f3'")), vec![2, 3]);
+    assert_eq!(odd_ids(&run("user = 'u1'")), vec![1]);
+    assert_eq!(odd_ids(&run("userid = 2")), vec![2]);
+    assert_eq!(odd_ids(&run("LENGTH > 3 AND id IN (1, 2)")), vec![1]);
+    assert!(runner.calls().is_empty());
+}
+
+/// Adds `odd(id, length, select, from, user, userId)` to a psql or mysql section dump.
+fn with_odd_columns(dump: &str, table_schema: &str) -> String {
+    let lines: Vec<String> = ["id", "length", "select", "from", "user", "userId"]
+        .iter()
+        .enumerate()
+        .map(|(n, col)| format!("{table_schema}\todd\t{col}\tinteger\tint4\tYES\t\t{}", n + 1))
+        .collect();
+    dump.replace("\r\n", "\n").replacen("@@columns\n", &format!("@@columns\n{}\n", lines.join("\n")), 1)
+}
+
+#[test]
+fn postgres_filter_is_rebuilt_with_quoted_exact_column_names() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let schema = with_odd_columns(&read("psql-dump.txt"), "public");
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&schema), ok("@@entity:odd\n{\"id\":1}\n")]);
+    let filter = "length > 3 and USERID = 1 OR user IS NOT NULL AND select <> 'it''s'";
+    let filters = BTreeMap::from([("odd".to_string(), filter.to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.db_component(), &["odd".into()], 5, &filters, &[]).unwrap();
+    assert_eq!(odd_ids(&out), vec![1]);
+    let stdin = runner.stdins().pop().unwrap();
+    let expected = "FROM \"odd\" WHERE (\"length\" > 3 AND \"userId\" = 1 OR \"user\" IS NOT NULL AND \"select\" <> 'it''s') LIMIT 5";
+    assert!(stdin.contains(expected), "{stdin}");
+}
+
+#[test]
+fn mysql_filter_is_rebuilt_with_backquoted_exact_column_names() {
+    let mut t = compose_ws_with_db(TrustLevel::Trusted);
+    t.component = datastore_component("mysql", None);
+    let schema = with_odd_columns(&read("mysql-dump.txt"), "shop");
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(&schema), ok("@@entity:odd\n{\"id\": 1}\n")]);
+    let filters = BTreeMap::from([("odd".to_string(), "length > 3 AND userid IN (1, -2) AND from LIKE 'f%'".to_string())]);
+    let out = seed_export(&t.env(&runner), StackSide::Target, &t.component, &["odd".into()], 5, &filters, &[]).unwrap();
+    assert_eq!(odd_ids(&out), vec![1]);
+    let stdin = runner.stdins().pop().unwrap();
+    let expected = "FROM `odd` WHERE (`length` > 3 AND `userId` IN (1, -2) AND `from` LIKE 'f%') LIMIT 5";
+    assert!(stdin.contains(expected), "{stdin}");
 }
 
 #[test]
