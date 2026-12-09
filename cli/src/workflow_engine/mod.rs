@@ -8,7 +8,7 @@ use crate::schema::slice::{
 };
 use crate::schema::state::{ActiveRun, PauseKind, PauseState, ResumeStrategy, RuntimeState};
 use crate::schema::validate_safe_id;
-use crate::spec_linter::lint_spec;
+use crate::spec_linter::{lint_source_paths, lint_spec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOutcome {
@@ -340,7 +340,10 @@ pub fn advance_slice(
                         "clean-room build for slice '{slice_id}' requires spec.md"
                     ),
                 })?;
-                let violations = lint_spec(md, ".recast/vault");
+                let mut violations = lint_spec(md, ".recast/vault");
+                if let Some(sources) = &project.target.sources {
+                    violations.extend(lint_source_paths(md, &sources.source_dirs, &[]));
+                }
                 if !violations.is_empty() {
                     let details: Vec<String> = violations
                         .iter()

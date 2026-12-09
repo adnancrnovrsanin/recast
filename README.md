@@ -33,6 +33,7 @@ recast doctor --profile desktop:java --json
 recast doctor --profile desktop:electron --json
 recast doctor --profile desktop:pyinstaller --json
 recast doctor --profile web --json
+recast doctor --profile web:stack --json
 recast setup --profile all --dry-run
 recast setup --profile all --install-lucy
 recast setup --profile desktop:java --cfr-jar C:\tools\cfr-0.152.jar --lucy-dir C:\work\lucy
@@ -52,7 +53,11 @@ Recast `Recon` triages PE/CLR, ELF, Mach-O, `.jar`/`.class`, `.asar`, PyInstalle
 | `desktop:java` | `jar_list`, `jar_manifest`, `jar_extract`, `cfr_decompile` | Pure-Rust JAR inspection plus `cfr` or `--cfr-jar` |
 | `desktop:electron` | `asar_list`, `asar_read`, `asar_extract`, `electron_cdp` | Pure-Rust ASAR inspection plus Electron CDP |
 | `desktop:pyinstaller` | `pyinstaller_list`, `pyinstaller_extract`, `pyinstaller_inspect_pyc` | Python CArchive/PYZ bridge with `pycdc` or `dis` fallback |
-| `web` | `web_cdp`, `web_proxy_parse_har`, `web_proxy_record` | Playwright CDP and mitmproxy HAR captures |
+| `web` | `web_cdp`, `web_proxy_parse_har`, `web_proxy_record`, `har_record`, `har_to_exchanges`, `rea_har_inspect` | Playwright CDP, headed HAR recording, and mitmproxy HAR captures |
+| `web:static`, `web:source`, `web:proxy` | `source_inventory`, `source_read`, `api_contract_inspect` | Per-`Component` analysis of a web `Target`'s source |
+| `web:node` | the three above plus `package_inventory`, `rea_js_analyze`, `rea_endpoints_compare` | Needs `rea` 7.0.0 or newer |
+| `web:python`, `web:jvm`, `web:dotnet`, `web:native` | the three above plus `python_inventory` or `build_inventory` | Source reads; image decompilation arrives in a later phase |
+| `web:datastore` | `schema_from_declarative`, `sqlite_schema`, `schema_dump`, `seed_export` | Prisma, Rails, Flyway, SQLite files, and live Postgres or MySQL dumps |
 
 Shared actions across `Subprofiles`:
 
@@ -60,6 +65,23 @@ Shared actions across `Subprofiles`:
 - `tshark` (`tshark_inspect`, `tshark_follow_stream`, `tshark_capture`) across all five `desktop:*` `Subprofiles` and `web`.
 
 Pure-text sample fixtures for local checks live under [fixtures/stage2_samples/](fixtures/stage2_samples/) with zero committed binaries.
+
+## Web Targets with source
+
+For a web `Target` with source directories or Docker Compose files, `recast init` accepts `--source-dir` (repeatable), `--compose-file` (repeatable), and `--compose-env-file`, and `--target` becomes optional. The commands below cover discovery, running the `Target`, recording its behavior, and checking the `Candidate`. Each takes `--workspace <PATH>` and `--json`.
+
+| Command | Purpose |
+|---------|---------|
+| `recast component discover\|list\|show\|set\|acquire` | Find `Components` (Compose services and source app roots), adjust role or `Subprofile`, and record a hashed source inventory as `Evidence` |
+| `recast doctor --components` | Check the tools the discovered `Components` need; `--profile web:stack` and `--profile all` require Docker and Compose 2.24.4 or newer |
+| `recast stack set\|up\|reset\|down\|status\|logs\|seed` | Configure and run the managed `Target` and `Candidate` `Stacks` (Compose or `command`) |
+| `recast stack snapshot\|restore` | Capture and load datastore Snapshots under `.recast/cache/snapshots/` |
+| `recast db schema\|schema-diff\|check-add\|seed-export` | Dump and compare the neutral schema, add schema `Parity Checks`, and export `seed.json` |
+| `recast http record\|import-har\|probe\|replay\|check-add` | Record a session, import a HAR into redacted `Exchanges`, probe volatility, replay, and add HTTP `Parity Checks` |
+
+Replay secrets come from `RECAST_SECRET_<NAME>` or `.recast/secrets.local.env`. `RECAST_CONFIRM_TARGET_EXEC=1` works like `--confirm-target-exec`. In `clean-room`, `recast slice build` rejects a `spec.md` that names a source directory or an acquired source file path. See [docs/USAGE.md](docs/USAGE.md#web-apps-with-source) for the workflow and the data warnings.
+
+Pure-text fixtures for these commands live under [fixtures/stage3_samples/](fixtures/stage3_samples/).
 
 ## Install in your AI host
 
@@ -134,5 +156,5 @@ node --test .opencode-plugin/index.test.mjs
 - [CONTEXT.md](CONTEXT.md): canonical domain vocabulary shared across the CLI, schemas, hooks, and skills.
 - [docs/specs/recast-stage1.md](docs/specs/recast-stage1.md): as-built Stage 1 architecture, schemas, CLI commands, and gate rules.
 - [docs/specs/recast-stage2.md](docs/specs/recast-stage2.md): as-built Stage 2 desktop adapters, triage priority, shared `ui_tree`/`tshark`/`rea` modules, and subprofile-scoped `doctor`/`setup`.
-- [docs/adr/](docs/adr/): accepted architecture decision records (`0001` single-authority Rust hooks, `0002` loopback PyGhidra daemon, `0003` file-based `ui_check_cmd` contract).
+- [docs/adr/](docs/adr/): accepted architecture decision records (`0001` single-authority Rust hooks, `0002` loopback PyGhidra daemon, `0003` file-based `ui_check_cmd` contract, `0005` Exchange-based HTTP `Parity Checks`, `0006` `web:*` `Subprofiles`, `0007` managed `Stacks` and Snapshots).
 - [docs/pilot-stage1-report.md](docs/pilot-stage1-report.md): Phase 1B pilot execution report for PuTTYgen and OWASP Juice Shop.

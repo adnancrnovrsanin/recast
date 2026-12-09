@@ -119,3 +119,75 @@ fn validates_all_four_host_manifests_hooks_and_skills() {
         assert!(study_md.contains(term), "recast-study skill missing {term}");
     }
 }
+
+fn read(rel: &str) -> String {
+    fs::read_to_string(root().join(rel)).unwrap()
+}
+
+#[test]
+fn stage3_skill_and_docs_mention_web_flow() {
+    let skill = read("skills/recast/SKILL.md");
+    for term in [
+        "--source-dir",
+        "recast component discover",
+        "recast stack set target",
+        "recast http record",
+        "recast http check-add",
+        "recast db check-add",
+        "legacy-port",
+    ] {
+        assert!(skill.contains(term), "SKILL.md missing {term}");
+    }
+    let builder = read("skills/recast/references/builder-brief.md");
+    assert!(
+        builder.contains("stack set candidate") && builder.contains("seed.json") && builder.contains("source_dirs"),
+        "builder brief missing the Candidate Stack, seed, or source directory rule"
+    );
+    let context = read("CONTEXT.md");
+    for term in ["**Component**", "**Stack**", "**Snapshot**", "**Candidate**", "**Exchange**", "**Mask**"] {
+        assert!(context.contains(term), "CONTEXT.md missing {term}");
+    }
+    for adr in ["0005", "0006", "0007"] {
+        assert!(
+            fs::read_dir(root().join("docs/adr"))
+                .unwrap()
+                .any(|e| e.unwrap().file_name().to_string_lossy().starts_with(adr)),
+            "missing ADR {adr}"
+        );
+    }
+    assert!(read("docs/USAGE.md").contains("recast http record"));
+}
+
+#[test]
+fn stage3_docs_describe_the_built_behavior() {
+    let analyst = read("skills/recast/references/analyst-brief.md");
+    for term in ["har_record", "\"<masked>\"", "text_contains", "seed-export", "web:node", "rea_har_inspect"] {
+        assert!(analyst.contains(term), "analyst brief missing {term}");
+    }
+    let draft = read("skills/recast/references/recon-draft.md");
+    assert!(draft.contains("\"components\""), "recon draft must show the Slice components field");
+    let skill = read("skills/recast/SKILL.md");
+    for term in ["doctor --components", "component acquire", "stack set candidate", "db seed-export"] {
+        assert!(skill.contains(term), "SKILL.md missing {term}");
+    }
+    let usage = read("docs/USAGE.md");
+    for term in ["--consent-data", "--seed-cmd", "Docker", "entitled"] {
+        assert!(usage.contains(term), "USAGE.md missing {term}");
+    }
+    let readme = read("README.md");
+    for term in ["web:node", "recast stack", "recast http", "recast db", "0007"] {
+        assert!(readme.contains(term), "README.md missing {term}");
+    }
+    let adr5 = read("docs/adr/0005-exchange-http-parity-checks.md");
+    for term in ["status: accepted", "Considered options", "Consequences", "<masked>", "baseline stability", "arbitrary-precision"] {
+        assert!(adr5.contains(term), "ADR 0005 missing {term}");
+    }
+    let adr6 = read("docs/adr/0006-web-subprofiles-compose-stage2-modules.md");
+    for term in ["status: accepted", "Considered options", "Consequences", "web:node"] {
+        assert!(adr6.contains(term), "ADR 0006 missing {term}");
+    }
+    let adr7 = read("docs/adr/0007-managed-stacks-and-snapshots.md");
+    for term in ["status: accepted", "Considered options", "Consequences", "--seed-cmd", "override.yaml", ".recast/cache/snapshots"] {
+        assert!(adr7.contains(term), "ADR 0007 missing {term}");
+    }
+}

@@ -2,6 +2,8 @@
 
 Recast rebuilds an existing app (a Windows `.exe`, a .NET or Java app, an Electron or PyInstaller bundle, or a web app) in a stack you choose. Your AI host does the analysis and the coding. Recast keeps the record: what the original does, what you decided to keep, change, or drop, and which checks prove the new app behaves the same.
 
+Use Recast only on software you are entitled to inspect. Recast does not enforce this.
+
 The work runs in `Slices`, one feature at a time. Every `Slice` ends with a `Parity Check` that runs against the original and the replacement. Recast stops at a few points to ask you, and nothing moves past those points without your approval.
 
 ## Set up once per machine
@@ -27,12 +29,13 @@ You do not need every analysis tool up front. On the first run, `/recast` detect
 | Electron (`desktop:electron`) | Python, Lucy | Node, Playwright, `tshark` |
 | PyInstaller (`desktop:pyinstaller`) | Python, Lucy | `pycdc`, `tshark` |
 | Web app (`web`) | Python, Lucy, Node, npm | Playwright, `mitmdump`, `tshark` |
+| Web app with source or Compose files (`web:*` per `Component`) | Python, Lucy, Node, npm, Docker with Compose 2.24.4 or newer (for a managed `Stack`), `rea` 7.0.0 or newer (Node `Components`) | Playwright (headed recording), `psql` or `mysql` (host database access), `mitmdump`, `tshark` |
 
 ## Start a migration
 
 Make an empty folder outside the `recast` repository, open your AI host there, and run `/recast`. It asks six questions in one message:
 
-1. **Target.** Path to the app file or folder, or the web app URL.
+1. **Target.** Path to the app file or folder, or the web app URL. For a web app, `/recast` also asks which of these you have: the running URL, source folders, a Docker Compose file. See [Web apps with source](#web-apps-with-source).
 2. **Isolation Mode.** Both modes decompile and trace the original. They differ in what the Builder may read.
    - `clean-room`: the Builder sees only a technology-neutral spec and test fixtures. Pick this when the new app must stay independent of the original's code, for licensing or to get a clean architecture.
    - `legacy-port`: the Builder may also read the raw decompilation. Pick this when you own the original or want the closest possible port.
@@ -54,6 +57,33 @@ Answers land in `.recast/brief.md`. Edit that file any time; the next step reads
 | Build | Writes the code with tests in your stack | Nothing |
 | Check | Runs the `Parity Checks`; on failure, sends the `Slice` back to Build or Study | Nothing, unless it fails four times in a row (**Escalation** pause) |
 | **Pause: milestones** | Stops after the first verified `Slice` and at each group boundary | Look at the result in the replacement codebase, then approve |
+
+## Web apps with source
+
+If you have the source folders or a Compose file, Recast studies each part of the app separately and checks the replacement by replaying recorded HTTP requests. Tell `/recast` what you have, and it runs `recast init` with the matching flags:
+
+| You have | `init` flags |
+|----------|--------------|
+| The URL, source, and a Compose file | `--target http://127.0.0.1:3000 --source-dir D:\code\shop --compose-file D:\code\shop\compose.yaml` |
+| The URL and source, no Compose file | `--target http://127.0.0.1:5173 --source-dir D:\code\shop-web --source-dir D:\code\shop-api`, then `recast stack set target --kind command ...` with the command that starts the app |
+
+Any source flag implies `--kind web`. When you supply your own source, `/recast` recommends `legacy-port`, so the Builder may read it, and you can still pick `clean-room`. In `clean-room`, the Builder never reads your source folders, and `recast slice build` rejects a spec that names one of them or one of their files.
+
+Running Compose projects, image archives, and public-URL-only analysis are not available yet.
+
+**Prerequisites.** Docker with Compose 2.24.4 or newer for a managed Compose `Stack` (`recast doctor --profile web:stack` checks it, and `--profile all` now requires it). A headed Chromium through Playwright for `recast http record`. `rea` 7.0.0 or newer for Node `Components`. `recast doctor --components` lists what your `Components` need.
+
+**What you do.**
+
+1. **Review the generated `Stack`.** Recast never runs your own deployment for testing. `recast stack set target` writes `.recast/stacks/target/override.yaml` on top of your Compose files: it removes fixed container names, moves published ports to free loopback ports, swaps data bind mounts for named volumes, and refuses `external: true` volumes and networks. Read the file, the port map, and the list of external dependencies (environment names that point outside the `Stack`). Each external dependency needs your explicit `--ack-external NAME` before the first `stack up`. A seed command, if the app needs data, is set with `--seed-component <service> --seed-cmd <arg> ...`, repeating `--seed-cmd` once per argument.
+2. **Confirm starting the original.** `recast stack up target`, `http record`, `http probe`, and replays against the original run its code. Under `prompt`, confirm each, or set `RECAST_CONFIRM_TARGET_EXEC=1` for the session. Under `sandbox-only` they are refused. `recast stack status` and `recast stack down` never ask.
+3. **Record a session.** `recast http record --side target` opens a browser on the original. Use the app the way a user would, covering the features you want kept, then close the window. Recast imports the recording into redacted requests and responses under `.recast/exchanges/`. For non-browser clients, `--mode proxy --duration-secs 300` starts one reverse proxy per origin for that long and prints the ports to point your client at.
+4. **Supply replay credentials.** Logins that were recorded are replayed from `RECAST_SECRET_<NAME>` environment variables or from `.recast/secrets.local.env`. The import report names each secret it needs. The Builder never reads that file.
+5. **Approve the plan.** After Recon, `.recast/recon.md` lists the `Components`, how they connect, which endpoints no recording exercised, and source files that look sensitive. Record more sessions for missing endpoints during Study.
+
+**Data warning.** Raw HAR recordings in `.recast/vault/` are unredacted and hold real tokens. Snapshots in `.recast/cache/snapshots/` can hold personal data. Both stay local: `init` writes a `.recast/.gitignore` for `vault/`, `cache/`, and `secrets.local.env`, and you should not share those folders. A Snapshot taken from a `Stack` that Recast did not create needs `--consent-data`. Fixtures, reports, and seed files are redacted, and Recast does not print environment values or database connection strings.
+
+**Known limits in this release.** Host-connection Postgres and MySQL Snapshots are not supported for `command` `Stacks` (use `--reset recreate`), and a SQLite datastore on the replacement needs a Compose `Stack`. `recast db seed-export --where` accepts only simple conditions on the entity's own columns. `recast component acquire --include-env-values` is not available.
 
 ## Come back later
 

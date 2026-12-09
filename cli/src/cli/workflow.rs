@@ -11,6 +11,8 @@ use crate::check_runner::{run_slice_checks, OsCommandRunner, SingleCheckReport};
 use crate::error::{RecastError, Result};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
 use crate::schema::ledger::{Claim, ClaimStatus};
+use crate::schema::project::IsolationMode;
+use crate::spec_linter::{lint_source_paths, LintViolation};
 use crate::schema::recon::{CrownJewel, ReconReport, SubsystemSummary};
 use crate::schema::slice::{
     CheckKind, CheckSpec, Decision, DecisionKind, RouteTarget, SliceRecord, SliceStatus,
@@ -600,7 +602,7 @@ fn cmd_slice_build(store: &StateStore, slice_id: &str) -> Result<CommandOutput> 
 
     let now = now_rfc3339();
     let (slice, state) = store.mutate_atomically(|snap| {
-        workflow_engine::advance_slice(
+        let advanced = workflow_engine::advance_slice(
             &snap.project,
             &snap.ledger,
             &mut snap.state,
@@ -609,7 +611,33 @@ fn cmd_slice_build(store: &StateStore, slice_id: &str) -> Result<CommandOutput> 
             SliceStatus::Build,
             spec_md.as_deref(),
             &now,
-        )?;
+        );
+        // An error here leaves nothing persisted: the snapshot is written only when this closure succeeds.
+        let inventory_violations = match (&advanced, spec_md.as_deref()) {
+            (Ok(()) | Err(RecastError::LintFailed { .. }), Some(md))
+                if snap.project.isolation_mode == IsolationMode::CleanRoom =>
+            {
+                inventory_path_violations(store, &snap.ledger, md)?
+            }
+            _ => Vec::new(),
+        };
+        let inventory_details = inventory_violations
+            .iter()
+            .map(|v| format!("line {} [{}]: {}", v.line, v.rule, v.snippet))
+            .collect::<Vec<_>>()
+            .join("; ");
+        match advanced {
+            Err(RecastError::LintFailed { message }) if !inventory_details.is_empty() => {
+                return Err(RecastError::LintFailed {
+                    message: format!("{message}; {inventory_details}"),
+                });
+            }
+            Err(err) => return Err(err),
+            Ok(()) if !inventory_details.is_empty() => {
+                return Err(RecastError::LintFailed { message: inventory_details });
+            }
+            Ok(()) => {}
+        }
         let updated = snap
             .slices
             .get(slice_id)
@@ -629,6 +657,37 @@ fn cmd_slice_build(store: &StateStore, slice_id: &str) -> Result<CommandOutput> 
         }),
         human,
     ))
+}
+
+/// `source_file_path` violations for a clean-room spec, from every `source_inventory` Evidence.
+/// An inventory that cannot be read fails closed: skipping it would let source paths through.
+fn inventory_path_violations(
+    store: &StateStore,
+    ledger: &crate::schema::ledger::Ledger,
+    spec_markdown: &str,
+) -> Result<Vec<LintViolation>> {
+    let mut paths: Vec<String> = Vec::new();
+    for evidence in ledger.evidence.iter().filter(|e| e.kind == "source_inventory") {
+        let unreadable = |reason: String| RecastError::SchemaInvalid {
+            message: format!("source_inventory Evidence '{}' is unreadable: {reason}", evidence.id),
+        };
+        let file = store.validate_vault_path(&evidence.vault_path)?;
+        let text = fs::read_to_string(&file).map_err(|err| unreadable(err.to_string()))?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&text).map_err(|err| unreadable(err.to_string()))?;
+        paths.extend(
+            doc["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["path"].as_str())
+                .map(str::to_string),
+        );
+    }
+    Ok(lint_source_paths(spec_markdown, &[], &paths)
+        .into_iter()
+        .filter(|v| v.rule == "source_file_path")
+        .collect())
 }
 
 fn parse_viewport(raw: &str) -> Result<Viewport> {

@@ -35,6 +35,88 @@ fn disassembly_dump_re() -> &'static Regex {
     })
 }
 
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+/// True when `needle` occurs in `haystack` with a non-path character (or the line end) after it,
+/// and, when `check_before` is set, also before it.
+fn bounded_match(haystack: &str, needle: &str, ignore_case: bool, check_before: bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let (hay, ndl) = if ignore_case {
+        (haystack.to_lowercase(), needle.to_lowercase())
+    } else {
+        (haystack.to_string(), needle.to_string())
+    };
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&ndl) {
+        let start = from + pos;
+        let end = start + ndl.len();
+        let before_ok = !check_before || !hay[..start].chars().next_back().is_some_and(is_path_char);
+        let after_ok = !hay[end..].chars().next().is_some_and(is_path_char);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Lint clean-room specification Markdown for source locations.
+///
+/// `source_dir_path` flags a line that holds an absolute source directory prefix (`/` and `\`
+/// spellings are equal; case is ignored for Windows drive paths and on Windows).
+/// `source_file_path` flags a line that holds a source file path of two or more segments from the
+/// acquire inventory. A path only counts when it ends at a path boundary, so `D:/code/shop2` does
+/// not match `D:/code/shop`. Empty prefixes and a bare `/` are skipped.
+pub fn lint_source_paths(
+    markdown: &str,
+    absolute_prefixes: &[String],
+    inventory_paths: &[String],
+) -> Vec<LintViolation> {
+    let prefixes: Vec<(String, bool)> = absolute_prefixes
+        .iter()
+        .map(|p| p.replace('\\', "/").trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let drive = p.as_bytes().get(1) == Some(&b':');
+            (p, cfg!(windows) || drive)
+        })
+        .collect();
+    let files: Vec<String> = inventory_paths
+        .iter()
+        .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
+        .filter(|p| p.split('/').filter(|s| !s.is_empty()).count() >= 2)
+        .collect();
+
+    let mut violations = Vec::new();
+    for (idx, raw_line) in markdown.lines().enumerate() {
+        let line = idx + 1;
+        let normalized = raw_line.replace('\\', "/");
+        let snippet = raw_line.trim().to_string();
+        if prefixes
+            .iter()
+            .any(|(prefix, ignore_case)| bounded_match(&normalized, prefix, *ignore_case, false))
+        {
+            violations.push(LintViolation {
+                rule: "source_dir_path".to_string(),
+                line,
+                snippet: snippet.clone(),
+            });
+        }
+        if files.iter().any(|file| bounded_match(&normalized, file, false, true)) {
+            violations.push(LintViolation {
+                rule: "source_file_path".to_string(),
+                line,
+                snippet,
+            });
+        }
+    }
+    violations
+}
+
 /// Lint specification Markdown for clean-room isolation violations.
 pub fn lint_spec(markdown: &str, vault_rel_path: &str) -> Vec<LintViolation> {
     let norm = vault_rel_path.trim_end_matches(['/', '\\']);

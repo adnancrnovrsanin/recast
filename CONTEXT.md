@@ -7,7 +7,7 @@ Recast drives iterative software replacement and targeted analysis starting from
 ### Target and configuration
 
 **Target**:
-The existing software being studied or replaced, identified by a local binary or bundle path or by a web application URL.
+The existing software being studied or replaced, identified by a local binary or bundle path, or by a web application described through any of a URL, source directories, Compose files, a running Compose project, or container images.
 _Avoid_: Legacy app, old system, source app
 
 **Profile**:
@@ -15,8 +15,20 @@ The top-level technology family of a Target (`desktop`, `web`, or later `game`) 
 _Avoid_: Mode, preset, plugin type
 
 **Subprofile**:
-The concrete runtime variant inside a Profile (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, or `web` variants) selected during triage to activate only relevant adapters.
+The concrete runtime variant inside a Profile (`desktop:native`, `desktop:dotnet`, `desktop:java`, `desktop:electron`, `desktop:pyinstaller`, `web`, or the web variants `web:static`, `web:node`, `web:python`, `web:jvm`, `web:dotnet`, `web:native`, `web:source`, `web:datastore`, `web:proxy`) selected during triage to activate only relevant adapters. For web Targets, each Component binds its own Subprofile.
 _Avoid_: Flavor, backend type
+
+**Component**:
+One separately running process or datastore behind a web Target, such as a frontend, an API, a background worker, a database, a cache, or a reverse proxy, studied with its own Subprofile.
+_Avoid_: Service, container, module, microservice, subsystem
+
+**Stack**:
+A runnable instance of the Target or the Candidate, made of one or more Components, that Recast starts, resets, and stops to observe behavior and run Parity Checks. A Stack is managed when Recast created it and unmanaged when it already existed.
+_Avoid_: Environment, deployment, cluster
+
+**Snapshot**:
+A captured data state of a Target Stack's datastores, used to start a managed Target Stack from realistic data and to reset it quickly.
+_Avoid_: Backup, dump, seed
 
 **Project Mode**:
 Whether a workspace runs a full multi-slice replacement loop driven by Recast (`migration`) or a single targeted investigation invoked from Lucy (`study`).
@@ -35,6 +47,18 @@ _Avoid_: Safety flag, permission mode
 **Recon**:
 The shallow opening pass that identifies Target technology, maps subsystems, dependencies, and Crown Jewels, and produces the ordered Slice Queue without full decompilation.
 _Avoid_: Full scan, discovery, deep analysis
+
+**Candidate**:
+The replacement implementation that Builder produces and Parity Checks compare against the Target.
+_Avoid_: New app, clone, port, rewrite
+
+**Exchange**:
+One recorded HTTP request and its expected response, redacted and normalized, replayed in order against the Candidate (and against the Target to detect baseline drift).
+_Avoid_: Request, call, test case, HAR entry
+
+**Mask**:
+A declared, reasoned rule that replaces exact comparison of one volatile value in an Exchange with a weaker check, such as matching type, pattern, or set membership.
+_Avoid_: Ignore rule, exclusion, wildcard
 
 **Crown Jewel**:
 A proprietary algorithm, formula, state machine, or binary or wire format inside the Target whose exact behavior must be extracted into a neutral specification and golden input-output vectors.
