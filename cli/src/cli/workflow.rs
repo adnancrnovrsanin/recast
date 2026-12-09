@@ -1353,6 +1353,11 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
         crown_jewels,
         slice_queue,
         completed_at: done_now.clone(),
+        components: Vec::new(),
+        component_subsystems: Default::default(),
+        topology: Vec::new(),
+        coverage: Vec::new(),
+        sensitive_files: Vec::new(),
     };
 
     let (state, slices) = store.mutate_atomically(|snap| {

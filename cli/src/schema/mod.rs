@@ -1,7 +1,9 @@
+pub mod component;
 pub mod ledger;
 pub mod project;
 pub mod recon;
 pub mod slice;
+pub mod stack;
 pub mod state;
 pub mod study;
 pub mod ui_check;

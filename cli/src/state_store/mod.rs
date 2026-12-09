@@ -10,6 +10,7 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::error::{RecastError, Result};
+use crate::schema::component::ComponentsDoc;
 use crate::schema::ledger::Ledger;
 use crate::schema::project::ProjectConfig;
 use crate::schema::recon::ReconReport;
@@ -95,7 +96,36 @@ impl StateStore {
         self.write_json_atomic(&self.ledger_path(), &ledger)?;
         self.write_json_atomic(&self.state_path(), &state)?;
         self.write_text_atomic(&self.ledger_md_path(), &render_ledger_md(&ledger, &slices))?;
+        self.write_text_atomic(
+            &self.recast_dir().join(".gitignore"),
+            "vault/
+cache/
+secrets.local.env
+",
+        )?;
         Ok(())
+    }
+
+    pub fn components_path(&self) -> PathBuf {
+        self.recast_dir().join("components.json")
+    }
+
+    pub fn load_components(&self) -> Result<Option<ComponentsDoc>> {
+        self.require_workspace()?;
+        let path = self.components_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let doc: ComponentsDoc = self.read_json_checked(&path, "components.json")?;
+        validate_components_doc(&doc)?;
+        Ok(Some(doc))
+    }
+
+    pub fn save_components(&self, doc: &ComponentsDoc) -> Result<()> {
+        self.require_workspace()?;
+        validate_components_doc(doc)?;
+        let _lock = self.acquire_lock()?;
+        self.write_json_atomic(&self.components_path(), doc)
     }
 
     pub fn load_project(&self) -> Result<ProjectConfig> {
@@ -456,6 +486,20 @@ impl StateStore {
     fn study_path(&self, study_id: &str) -> PathBuf {
         self.studies_dir().join(format!("{study_id}.json"))
     }
+}
+
+fn validate_components_doc(doc: &ComponentsDoc) -> Result<()> {
+    validate_schema_version(doc.schema_version, "components.json")?;
+    let mut seen = BTreeSet::new();
+    for component in &doc.components {
+        validate_safe_id(&component.id)?;
+        if !seen.insert(component.id.as_str()) {
+            return Err(RecastError::SchemaInvalid {
+                message: format!("duplicate component id '{}' in components.json", component.id),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_vault_filename(filename: &str) -> Result<String> {

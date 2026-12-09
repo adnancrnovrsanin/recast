@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::stack::StacksConfig;
 use super::SCHEMA_VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,26 @@ pub enum TrustLevel {
     SandboxOnly,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetSources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compose_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_env_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_archives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_context: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetConfig {
     pub kind: String,
@@ -31,6 +52,8 @@ pub struct TargetConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub trust: TrustLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<TargetSources>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +80,8 @@ pub struct ProjectConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_check_cmd: Option<UiCheckCmdConfig>,
     pub milestones: MilestonesConfig,
+    #[serde(default, skip_serializing_if = "StacksConfig::is_empty")]
+    pub stacks: StacksConfig,
 }
 
 impl ProjectConfig {
@@ -78,6 +103,7 @@ impl ProjectConfig {
                 location: target_location.into(),
                 sha256: None,
                 trust,
+                sources: None,
             },
             profile: profile.into(),
             subprofile: subprofile.into(),
@@ -87,6 +113,7 @@ impl ProjectConfig {
                 after_first_slice: true,
                 group_boundaries: true,
             },
+            stacks: StacksConfig::default(),
         }
     }
 }

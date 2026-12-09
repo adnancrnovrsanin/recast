@@ -219,6 +219,7 @@ mod tests {
             location: "http://127.0.0.1:3000".into(),
             sha256: None,
             trust: TrustLevel::Prompt,
+            sources: None,
         };
         let r_web = triage_target(&web, &DiecOkRunner(String::new()), dir.path()).unwrap();
         assert_eq!((r_web.format.as_str(), r_web.subprofile.as_str()), ("web", "web"));
@@ -243,6 +244,7 @@ mod tests {
             location: "app.exe".into(),
             sha256: None,
             trust: TrustLevel::Prompt,
+            sources: None,
         };
         let r_diec = triage_target(&t_clr, &DiecOkRunner(diec_json.into()), dir.path()).unwrap();
         assert_eq!(r_diec.tool, "diec");

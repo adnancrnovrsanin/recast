@@ -62,6 +62,7 @@ fn target_for(path: &Path) -> TargetConfig {
         location: path.to_string_lossy().into(),
         sha256: None,
         trust: TrustLevel::Prompt,
+        sources: None,
     }
 }
 

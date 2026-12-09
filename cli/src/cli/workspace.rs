@@ -9,7 +9,7 @@ use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::schema::ledger::{ClaimStatus, Evidence};
 use crate::schema::project::{
-    IsolationMode, ProjectConfig, ProjectMode, TrustLevel, UiCheckCmdConfig,
+    IsolationMode, ProjectConfig, ProjectMode, TargetSources, TrustLevel, UiCheckCmdConfig,
 };
 use crate::schema::slice::SliceRecord;
 use crate::schema::state::ResumeStrategy;
@@ -91,13 +91,25 @@ impl From<ResumeStrategyArg> for ResumeStrategy {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Target binary, repository, or artifact path/identifier
+    /// Target binary, repository, artifact path, or http(s) URL (optional with a source flag)
     #[arg(long)]
-    pub target: String,
+    pub target: Option<String>,
 
-    /// Target kind (e.g., binary, repo, dll)
-    #[arg(long, default_value = "binary")]
-    pub kind: String,
+    /// Target kind (e.g., binary, repo, dll, web); defaults to web with a source flag or URL
+    #[arg(long)]
+    pub kind: Option<String>,
+
+    /// Web source directory (repeatable)
+    #[arg(long)]
+    pub source_dir: Vec<String>,
+
+    /// Docker Compose file (repeatable)
+    #[arg(long)]
+    pub compose_file: Vec<String>,
+
+    /// Docker Compose env file
+    #[arg(long)]
+    pub compose_env_file: Option<String>,
 
     /// Project mode
     #[arg(long, value_enum, default_value_t = ProjectModeArg::Migration)]
@@ -415,27 +427,106 @@ struct LedgerSummary {
     refuted: usize,
 }
 
+/// Canonicalizes an existing path and returns it with `/` separators and no `\?\` prefix.
+fn canonical_existing(flag: &str, raw: &str, want_dir: bool) -> Result<String> {
+    let path = PathBuf::from(raw);
+    let ok = if want_dir { path.is_dir() } else { path.is_file() };
+    if !ok {
+        return Err(RecastError::SchemaInvalid {
+            message: format!(
+                "{flag} {raw} does not exist or is not a {}",
+                if want_dir { "directory" } else { "file" }
+            ),
+        });
+    }
+    let canon = fs::canonicalize(&path).map_err(|err| RecastError::SchemaInvalid {
+        message: format!("{flag} {raw} cannot be resolved: {err}"),
+    })?;
+    let text = canon.to_string_lossy().replace('\\', "/");
+    Ok(text.strip_prefix("//?/").map(str::to_string).unwrap_or(text))
+}
+
+fn is_http_url(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
 pub(crate) fn cmd_init(store: &StateStore, args: InitArgs) -> Result<CommandOutput> {
-    if args.target.trim().is_empty() {
+    let target = args.target.map(|t| t.trim().to_string());
+    if target.as_deref() == Some("") {
         return Err(RecastError::GateBlocked {
             message: "init --target must not be blank".to_string(),
         });
     }
-    if args.kind.trim().is_empty() {
+    if args.kind.as_deref().is_some_and(|k| k.trim().is_empty()) {
         return Err(RecastError::GateBlocked {
             message: "init --kind must not be blank".to_string(),
         });
     }
+    let has_source = !args.source_dir.is_empty() || !args.compose_file.is_empty();
+    if target.is_none() && !has_source {
+        return Err(RecastError::GateBlocked {
+            message: "init needs --target, --source-dir, or --compose-file".to_string(),
+        });
+    }
+    let url_target = target.as_deref().is_some_and(is_http_url);
+    let kind = match args.kind {
+        Some(kind) => {
+            if has_source && kind != "web" {
+                return Err(RecastError::SchemaInvalid {
+                    message: format!(
+                        "--source-dir and --compose-file imply --kind web, not '{kind}'"
+                    ),
+                });
+            }
+            kind
+        }
+        None if has_source || url_target => "web".to_string(),
+        None => "binary".to_string(),
+    };
+
+    let source_dirs = args
+        .source_dir
+        .iter()
+        .map(|d| canonical_existing("--source-dir", d, true))
+        .collect::<Result<Vec<_>>>()?;
+    let compose_files = args
+        .compose_file
+        .iter()
+        .map(|f| canonical_existing("--compose-file", f, false))
+        .collect::<Result<Vec<_>>>()?;
+    let compose_env_file = args
+        .compose_env_file
+        .as_deref()
+        .map(|f| canonical_existing("--compose-env-file", f, false))
+        .transpose()?;
+
+    let location = target
+        .clone()
+        .or_else(|| compose_files.first().cloned())
+        .or_else(|| source_dirs.first().cloned())
+        .unwrap_or_default();
     let subprofile = args.subprofile.unwrap_or_else(|| args.profile.clone());
-    let project = ProjectConfig::new(
+    let mut project = ProjectConfig::new(
         args.mode.into(),
         args.isolation.into(),
         args.trust.into(),
         args.profile,
         subprofile,
-        args.kind,
-        args.target,
+        kind.clone(),
+        location,
     );
+    if kind == "web" {
+        let sources = TargetSources {
+            url: target.filter(|t| is_http_url(t)),
+            source_dirs,
+            compose_files,
+            compose_env_file,
+            ..TargetSources::default()
+        };
+        if sources != TargetSources::default() {
+            project.target.sources = Some(sources);
+        }
+    }
     store.init_workspace(project.clone())?;
     let human = format!(
         "Initialized recast workspace at {} (mode={:?}, isolation={:?}, trust={:?})",

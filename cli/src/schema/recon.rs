@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use super::component::ComponentRole;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriageResult {
@@ -28,6 +32,29 @@ pub struct CrownJewel {
     pub risk: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconComponentSummary {
+    pub id: String,
+    pub role: ComponentRole,
+    pub subprofile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconReport {
     pub schema_version: u32,
@@ -37,4 +64,14 @@ pub struct ReconReport {
     pub crown_jewels: Vec<CrownJewel>,
     pub slice_queue: Vec<String>,
     pub completed_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ReconComponentSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_subsystems: BTreeMap<String, Vec<SubsystemSummary>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topology: Vec<TopologyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<CoverageRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_files: Vec<String>,
 }

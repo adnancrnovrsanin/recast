@@ -43,7 +43,7 @@ impl ToolProbe for EnvPlatformProbe {
 #[test]
 fn binary_triage_fallback_handles_elf_pe_macho_and_macos_app_bundle() {
     let dir = TempDir::new().unwrap();
-    let target = |p: &std::path::Path| TargetConfig { kind: "binary".into(), location: p.to_string_lossy().into(), sha256: None, trust: TrustLevel::Prompt };
+    let target = |p: &std::path::Path| TargetConfig { kind: "binary".into(), location: p.to_string_lossy().into(), sha256: None, trust: TrustLevel::Prompt, sources: None };
 
     let mut elf = vec![0u8; 64]; elf[0..4].copy_from_slice(b"\x7fELF"); elf[4] = 2; elf[5] = 1; elf[18] = 0x3e;
     let p_elf = dir.path().join("a.elf"); fs::write(&p_elf, &elf).unwrap();
