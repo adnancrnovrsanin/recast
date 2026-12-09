@@ -143,7 +143,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Evidence { command } => workspace::cmd_evidence(&store, command),
         Commands::Pause { command } => workspace::cmd_pause(&store, command),
         Commands::Study { command } => workspace::cmd_study(&store, command),
-        Commands::Doctor(args) => workspace::cmd_doctor(args),
+        Commands::Doctor(args) => workspace::cmd_doctor(&store, args),
         Commands::Setup(args) => workspace::cmd_setup(&store, args),
         Commands::Diff { command } => tools::cmd_diff(command),
         Commands::Recon(args) => workflow::cmd_recon(&store, args),

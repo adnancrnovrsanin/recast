@@ -699,7 +699,7 @@ fn doctor_scopes_required_tools_per_subprofile_and_preserves_aggregates() {
     assert_eq!(req("desktop:pyinstaller"), vec!["python", "lucy"]);
     assert_eq!(req("web"), vec!["python", "lucy", "node", "npm"]);
     assert_eq!(req("desktop"), vec!["python", "lucy", "diec"]);
-    assert_eq!(req("all"), vec!["python", "lucy", "diec", "node", "npm"]);
+    assert_eq!(req("all"), vec!["python", "lucy", "diec", "node", "npm", "docker", "compose"]);
 
     assert_eq!(all_names("desktop:native"), vec!["python", "lucy", "diec", "ghidra", "jdk", "rea", "tshark"]);
     assert_eq!(all_names("desktop:dotnet"), vec!["python", "lucy", "ilspycmd", "dotnet", "tshark"]);
@@ -713,7 +713,7 @@ fn doctor_scopes_required_tools_per_subprofile_and_preserves_aggregates() {
     );
     assert_eq!(
         all_names("all"),
-        vec!["python", "lucy", "diec", "node", "npm", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "playwright", "mitmdump", "pycdc", "tshark"]
+        vec!["python", "lucy", "diec", "node", "npm", "ghidra", "jdk", "rea", "dotnet", "ilspycmd", "cfr", "playwright", "mitmdump", "pycdc", "tshark", "docker", "docker_daemon", "compose"]
     );
 
     // Without Lucy installed, even desktop:electron / desktop:pyinstaller fail doctor.

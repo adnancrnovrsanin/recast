@@ -7,7 +7,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::check_runner::{CommandRequest, CommandRunner};
+use crate::docker_io::parse_compose_version;
 use crate::error::{RecastError, Result};
+use crate::schema::component::{ComponentRecord, OriginKind};
 use crate::schema::SCHEMA_VERSION;
 use config::{load_user_config, save_user_config};
 
@@ -315,9 +317,22 @@ enum ProfileScope {
     DesktopElectron,
     DesktopPyinstaller,
     Web,
+    WebStatic,
+    WebNode,
+    WebPython,
+    WebJvm,
+    WebDotnet,
+    WebNative,
+    WebSource,
+    WebDatastore,
+    WebProxy,
+    WebStack,
     Desktop,
     All,
 }
+
+const COMPOSE_MIN_VERSION: (u32, u32, u32) = (2, 24, 4);
+const REA_MIN_VERSION: (u32, u32, u32) = (7, 0, 0);
 
 fn parse_profile(profile: &str) -> Result<ProfileScope> {
     match profile {
@@ -327,11 +342,21 @@ fn parse_profile(profile: &str) -> Result<ProfileScope> {
         "desktop:electron" => Ok(ProfileScope::DesktopElectron),
         "desktop:pyinstaller" => Ok(ProfileScope::DesktopPyinstaller),
         "web" => Ok(ProfileScope::Web),
+        "web:static" => Ok(ProfileScope::WebStatic),
+        "web:node" => Ok(ProfileScope::WebNode),
+        "web:python" => Ok(ProfileScope::WebPython),
+        "web:jvm" => Ok(ProfileScope::WebJvm),
+        "web:dotnet" => Ok(ProfileScope::WebDotnet),
+        "web:native" => Ok(ProfileScope::WebNative),
+        "web:source" => Ok(ProfileScope::WebSource),
+        "web:datastore" => Ok(ProfileScope::WebDatastore),
+        "web:proxy" => Ok(ProfileScope::WebProxy),
+        "web:stack" => Ok(ProfileScope::WebStack),
         "desktop" => Ok(ProfileScope::Desktop),
         "all" => Ok(ProfileScope::All),
         _ => Err(RecastError::SchemaInvalid {
             message: format!(
-                "unsupported profile '{profile}'; expected desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, or all"
+                "unsupported profile '{profile}'; expected desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, web:static, web:node, web:python, web:jvm, web:dotnet, web:native, web:source, web:datastore, web:proxy, web:stack, or all"
             ),
         }),
     }
@@ -415,6 +440,11 @@ enum ToolId {
     Mitmdump,
     Pycdc,
     Tshark,
+    Docker,
+    DockerDaemon,
+    Compose,
+    Psql,
+    Mysql,
 }
 
 fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
@@ -464,6 +494,48 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
             (ToolId::Mitmdump, false),
             (ToolId::Tshark, false),
         ],
+        ProfileScope::WebNode => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Node, true),
+            (ToolId::Rea, true),
+        ],
+        ProfileScope::WebStatic | ProfileScope::WebNative => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Rea, false),
+        ],
+        ProfileScope::WebJvm => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Jdk, false),
+            (ToolId::Cfr, false),
+        ],
+        ProfileScope::WebDotnet => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Dotnet, false),
+            (ToolId::Ilspycmd, false),
+        ],
+        ProfileScope::WebDatastore => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Docker, false),
+            (ToolId::Psql, false),
+            (ToolId::Mysql, false),
+        ],
+        ProfileScope::WebStack => &[
+            (ToolId::Python, true),
+            (ToolId::Lucy, true),
+            (ToolId::Docker, true),
+            (ToolId::DockerDaemon, false),
+            (ToolId::Compose, true),
+            (ToolId::Playwright, false),
+            (ToolId::Mitmdump, false),
+        ],
+        ProfileScope::WebPython | ProfileScope::WebSource | ProfileScope::WebProxy => {
+            &[(ToolId::Python, true), (ToolId::Lucy, true)]
+        }
         ProfileScope::Desktop => &[
             (ToolId::Python, true),
             (ToolId::Lucy, true),
@@ -495,6 +567,9 @@ fn scope_catalog(scope: ProfileScope) -> &'static [(ToolId, bool)] {
             (ToolId::Mitmdump, false),
             (ToolId::Pycdc, false),
             (ToolId::Tshark, false),
+            (ToolId::Docker, true),
+            (ToolId::DockerDaemon, false),
+            (ToolId::Compose, true),
         ],
     }
 }
@@ -526,6 +601,13 @@ struct DoctorContext<'a> {
     home_dir: &'a Path,
     venv_dir: &'a Path,
     platform: &'a str,
+    /// Require `rea >= 7.0.0` for the `rea` check (`web:node` and `--components`).
+    enforce_rea_floor: bool,
+}
+
+/// First whitespace-separated token of `text` that parses as `major.minor.patch`.
+fn parse_version_token(text: &str) -> Option<(u32, u32, u32)> {
+    text.split_whitespace().find_map(parse_compose_version)
 }
 
 fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> ToolStatus {
@@ -536,6 +618,7 @@ fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> 
         home_dir,
         venv_dir,
         platform,
+        enforce_rea_floor,
     } = *ctx;
     match tool {
         ToolId::Python => check_tool(
@@ -613,18 +696,30 @@ fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> 
                 "Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string(),
             )
         }
-        ToolId::Rea => check_tool(
-            probe,
-            ToolSpec {
-                name: "rea",
-                category: "desktop",
-                required,
-                bins: &["rea"],
-                version_args: &["--version"],
-                venv_candidate: None,
-                fix: "Install rea-agents via npm: npm install -g rea-agents".to_string(),
-            },
-        ),
+        ToolId::Rea => {
+            let mut status = check_tool(
+                probe,
+                ToolSpec {
+                    name: "rea",
+                    category: "desktop",
+                    required,
+                    bins: &["rea"],
+                    version_args: &["--version"],
+                    venv_candidate: None,
+                    fix: "Install rea-agents via npm: npm install -g rea-agents".to_string(),
+                },
+            );
+            if enforce_rea_floor && status.installed {
+                let parsed = status.version.as_deref().and_then(parse_version_token);
+                if !parsed.is_some_and(|v| v >= REA_MIN_VERSION) {
+                    status.installed = false;
+                    status.fix = Some(
+                        "Update rea-agents to 7.0.0 or later: npm install -g rea-agents".to_string(),
+                    );
+                }
+            }
+            status
+        }
         ToolId::Dotnet => check_tool(
             probe,
             ToolSpec {
@@ -756,6 +851,81 @@ fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> 
                 fix: "Install pycdc (https://github.com/zrax/pycdc) or rely on Python dis/xdis fallback".to_string(),
             },
         ),
+        ToolId::Docker => check_tool(
+            probe,
+            ToolSpec {
+                name: "docker",
+                category: "stack",
+                required,
+                bins: &["docker"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: platform_pkg_fix(
+                    platform,
+                    "winget install Docker.DockerDesktop",
+                    "brew install --cask docker",
+                    "Install Docker Engine from https://docs.docker.com/engine/install/",
+                ),
+            },
+        ),
+        ToolId::DockerDaemon => {
+            let docker_path = probe.which("docker");
+            let daemon_version = docker_path.as_ref().and_then(|_| {
+                probe
+                    .version_output("docker", &["info", "--format", "{{.ServerVersion}}"])
+                    .filter(|out| out.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            });
+            status_from_path(
+                "docker_daemon",
+                "stack",
+                false,
+                daemon_version.as_ref().and(docker_path),
+                daemon_version,
+                "Start the Docker daemon (Docker Desktop or `systemctl start docker`); archive-only work does not need it".to_string(),
+            )
+        }
+        ToolId::Compose => {
+            let docker_path = probe.which("docker");
+            let output = docker_path.as_ref().and_then(|_| {
+                probe.version_output("docker", &["compose", "version", "--short"])
+            });
+            let ok = output
+                .as_deref()
+                .and_then(parse_compose_version)
+                .is_some_and(|v| v >= COMPOSE_MIN_VERSION);
+            status_from_path(
+                "compose",
+                "stack",
+                required,
+                if ok { docker_path } else { None },
+                output,
+                "Update Docker Compose to v2.24.4 or later".to_string(),
+            )
+        }
+        ToolId::Psql => check_tool(
+            probe,
+            ToolSpec {
+                name: "psql",
+                category: "datastore",
+                required,
+                bins: &["psql"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Install the PostgreSQL client (psql) via your system package manager".to_string(),
+            },
+        ),
+        ToolId::Mysql => check_tool(
+            probe,
+            ToolSpec {
+                name: "mysql",
+                category: "datastore",
+                required,
+                bins: &["mysql"],
+                version_args: &["--version"],
+                venv_candidate: None,
+                fix: "Install the MySQL client (mysql) via your system package manager".to_string(),
+            },
+        ),
         ToolId::Tshark => {
             let tshark_path = resolve_tshark_bin(probe);
             let tshark_ver = tshark_path
@@ -775,6 +945,24 @@ fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> 
 /// Inspect installed tools, `~/.recast/venv`, and `~/.recast/config.json` for `profile`.
 pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Result<DoctorReport> {
     let scope = parse_profile(profile)?;
+    doctor_report(
+        profile,
+        scope,
+        scope == ProfileScope::WebNode,
+        scope_catalog(scope),
+        probe,
+        home_dir,
+    )
+}
+
+fn doctor_report(
+    profile: &str,
+    scope: ProfileScope,
+    enforce_rea_floor: bool,
+    catalog: &[(ToolId, bool)],
+    probe: &dyn ToolProbe,
+    home_dir: &Path,
+) -> Result<DoctorReport> {
     let cfg = load_user_config(home_dir)?;
     let platform = probe.platform().to_string();
     let venv_dir = cfg
@@ -790,8 +978,9 @@ pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Resu
         home_dir,
         venv_dir: &venv_dir,
         platform: &platform,
+        enforce_rea_floor,
     };
-    let tools: Vec<ToolStatus> = scope_catalog(scope)
+    let tools: Vec<ToolStatus> = catalog
         .iter()
         .map(|&(tool, required)| check_catalog_tool(tool, required, &ctx))
         .collect();
@@ -806,6 +995,68 @@ pub fn run_doctor(profile: &str, probe: &dyn ToolProbe, home_dir: &Path) -> Resu
         venv_exists,
         tools,
     })
+}
+
+fn component_scope(subprofile: &str) -> Option<ProfileScope> {
+    match parse_profile(subprofile).ok()? {
+        scope @ (ProfileScope::WebStatic
+        | ProfileScope::WebNode
+        | ProfileScope::WebPython
+        | ProfileScope::WebJvm
+        | ProfileScope::WebDotnet
+        | ProfileScope::WebNative
+        | ProfileScope::WebSource
+        | ProfileScope::WebDatastore
+        | ProfileScope::WebProxy) => Some(scope),
+        _ => None,
+    }
+}
+
+/// Doctor for the union of the catalogs of every `Component`'s subprofile (`recast doctor --components`).
+/// Image-like origins make their decompilers required, and `web:stack` is added when a Component
+/// is built or run through Docker or `stacks_use_compose` is set.
+pub fn run_doctor_components(
+    components: &[ComponentRecord],
+    stacks_use_compose: bool,
+    probe: &dyn ToolProbe,
+    home_dir: &Path,
+) -> Result<DoctorReport> {
+    let mut catalog: Vec<(ToolId, bool)> = vec![(ToolId::Python, true), (ToolId::Lucy, true)];
+    let mut merge = |entries: &[(ToolId, bool)]| {
+        for &(tool, required) in entries {
+            match catalog.iter_mut().find(|(t, _)| *t == tool) {
+                Some(existing) => existing.1 |= required,
+                None => catalog.push((tool, required)),
+            }
+        }
+    };
+    let mut needs_stack = stacks_use_compose;
+    for component in components {
+        let Some(scope) = component_scope(&component.subprofile) else {
+            continue;
+        };
+        merge(scope_catalog(scope));
+        let binary_origin = matches!(
+            component.origin.kind,
+            OriginKind::Image | OriginKind::ImageArchive | OriginKind::Container
+        );
+        if binary_origin {
+            match scope {
+                ProfileScope::WebJvm => merge(&[(ToolId::Jdk, true), (ToolId::Cfr, true)]),
+                ProfileScope::WebDotnet => merge(&[(ToolId::Ilspycmd, true)]),
+                ProfileScope::WebNative | ProfileScope::WebStatic => merge(&[(ToolId::Rea, true)]),
+                _ => {}
+            }
+        }
+        needs_stack |= matches!(
+            component.origin.kind,
+            OriginKind::ComposeBuild | OriginKind::Image
+        );
+    }
+    if needs_stack {
+        merge(scope_catalog(ProfileScope::WebStack));
+    }
+    doctor_report("components", ProfileScope::Web, true, &catalog, probe, home_dir)
 }
 
 fn run_setup_command(
@@ -1078,7 +1329,17 @@ pub fn run_setup(
             | ProfileScope::DesktopDotnet
             | ProfileScope::DesktopJava
             | ProfileScope::DesktopPyinstaller => "[desktop]",
-            ProfileScope::Web => "[web]",
+            ProfileScope::Web
+            | ProfileScope::WebStatic
+            | ProfileScope::WebNode
+            | ProfileScope::WebPython
+            | ProfileScope::WebJvm
+            | ProfileScope::WebDotnet
+            | ProfileScope::WebNative
+            | ProfileScope::WebSource
+            | ProfileScope::WebDatastore
+            | ProfileScope::WebProxy
+            | ProfileScope::WebStack => "[web]",
             ProfileScope::DesktopElectron | ProfileScope::All => "[desktop,web]",
         };
         let editable_spec = format!("{}{}", bridges_dir.to_string_lossy(), extra);
@@ -1108,7 +1369,10 @@ pub fn run_setup(
     }
 
     let doctor = run_doctor(&opts.profile, probe, home_dir)?;
-    if matches!(scope, ProfileScope::Web | ProfileScope::All) {
+    if matches!(
+        scope,
+        ProfileScope::Web | ProfileScope::WebStack | ProfileScope::All
+    ) {
         let mitm_missing = doctor
             .tools
             .iter()
@@ -1172,7 +1436,10 @@ pub fn run_setup(
 
     if matches!(
         scope,
-        ProfileScope::Web | ProfileScope::DesktopElectron | ProfileScope::All
+        ProfileScope::Web
+            | ProfileScope::WebStack
+            | ProfileScope::DesktopElectron
+            | ProfileScope::All
     ) {
         let playwright_installed = doctor
             .tools

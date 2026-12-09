@@ -12,11 +12,13 @@ use crate::schema::project::{
     IsolationMode, ProjectConfig, ProjectMode, TargetSources, TrustLevel, UiCheckCmdConfig,
 };
 use crate::schema::slice::SliceRecord;
+use crate::schema::stack::StackKind;
 use crate::schema::state::ResumeStrategy;
 use crate::schema::study::{StudyRecord, StudyStatus};
 use crate::schema::{now_rfc3339, validate_safe_id, SCHEMA_VERSION};
 use crate::setup_doctor::{
-    resolve_lucy_look_compare, run_doctor, run_setup, OsToolProbe, SetupOptions,
+    resolve_lucy_look_compare, run_doctor, run_doctor_components, run_setup, DoctorReport, OsToolProbe,
+    SetupOptions,
 };
 use crate::state_store::StateStore;
 use crate::workflow_engine;
@@ -238,9 +240,13 @@ pub struct StudyFinishArgs {
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Target profile or subprofile scope (desktop, desktop:native, desktop:dotnet, desktop:java, desktop:electron, desktop:pyinstaller, web, or all)
+    /// Target profile or subprofile scope (desktop, desktop:*, web, web:*, web:stack, or all)
     #[arg(long, default_value = "all")]
     pub profile: String,
+
+    /// Check the union of tools needed by the workspace's Components (requires a workspace)
+    #[arg(long, conflicts_with = "profile")]
+    pub components: bool,
 }
 
 #[derive(Debug, Args)]
@@ -293,10 +299,30 @@ pub(crate) fn resolve_home_dir() -> Result<PathBuf> {
         })
 }
 
-pub(crate) fn cmd_doctor(args: DoctorArgs) -> Result<CommandOutput> {
+fn doctor_components_report(store: &StateStore, probe: &OsToolProbe, home_dir: &std::path::Path) -> Result<DoctorReport> {
+    let project = store.load_project()?;
+    let components = match store.load_components()? {
+        Some(doc) => doc.components,
+        None => match project.target.sources.as_ref() {
+            Some(sources) => super::components::discover_for_sources(sources, store)?,
+            None => Vec::new(),
+        },
+    };
+    let stacks_use_compose = [project.stacks.target.as_ref(), project.stacks.candidate.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|stack| stack.kind == StackKind::Compose);
+    run_doctor_components(&components, stacks_use_compose, probe, home_dir)
+}
+
+pub(crate) fn cmd_doctor(store: &StateStore, args: DoctorArgs) -> Result<CommandOutput> {
     let home_dir = resolve_home_dir()?;
     let probe = OsToolProbe;
-    let report = run_doctor(&args.profile, &probe, &home_dir)?;
+    let report = if args.components {
+        doctor_components_report(store, &probe, &home_dir)?
+    } else {
+        run_doctor(&args.profile, &probe, &home_dir)?
+    };
     let exit_code = if report.ok { 0 } else { 1 };
     let missing: Vec<&str> = report
         .tools
