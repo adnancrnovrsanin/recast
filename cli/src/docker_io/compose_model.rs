@@ -114,7 +114,7 @@ fn redact_urls(text: &str) -> String {
 }
 
 /// Hostname of a `scheme://[userinfo@]host[:port]/...` value, userinfo ending at the last `@`.
-fn url_host(value: &str) -> Option<String> {
+pub fn url_host(value: &str) -> Option<String> {
     let rest = &value[scheme_prefix_len(value)?..];
     let token = &rest[..token_end(rest)];
     let authority = token.rfind('@').map_or(token, |at| &token[at + 1..]);

@@ -246,6 +246,11 @@ fn base_args() -> StackSetArgs {
         seed_cmd: vec![],
         reset: None,
         borrowed: vec![],
+        cwd: None,
+        health_url: None,
+        reset_command: vec![],
+        env_file: None,
+        datastore_dsn_env: None,
         argv: vec![],
     }
 }
