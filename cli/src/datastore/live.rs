@@ -469,9 +469,20 @@ pub(crate) fn sqlite_on_compose(env: &StackEnv, side: StackSide, component: &Com
         && component.origin.kind != OriginKind::SourceDir
 }
 
+/// The host SQLite file of `component`. `datastore.path` belongs to the Target, so the Candidate
+/// side never reads or writes it on the host.
+pub(crate) fn sqlite_host_path(env: &StackEnv, side: StackSide, component: &ComponentRecord) -> Result<PathBuf> {
+    if side == StackSide::Candidate {
+        return Err(RecastError::GateBlocked {
+            message: "Candidate SQLite needs a compose Stack; the host path belongs to the Target".to_string(),
+        });
+    }
+    sqlite_path(env, component)
+}
+
 fn sqlite_file_for(env: &StackEnv, side: StackSide, component: &ComponentRecord, op: &str) -> Result<PathBuf> {
     if !sqlite_on_compose(env, side, component) {
-        return sqlite_path(env, component);
+        return sqlite_host_path(env, side, component);
     }
     let container_path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).ok_or_else(|| {
         RecastError::SchemaInvalid {

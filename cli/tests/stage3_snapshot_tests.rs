@@ -1,9 +1,10 @@
 mod common;
 
 use common::stage3::{
-    command_ws_with_sqlite, compose_ws_with_db, compose_ws_with_db_reset_restore, compose_ws_with_engine,
+    command_ws_with_db, command_ws_with_sqlite, compose_ws_with_db, compose_ws_with_db_reset_restore, compose_ws_with_engine,
     datastore_component, fail, ok, write_snapshot, DockerScript,
 };
+use recast::datastore::live::schema_dump;
 use recast::schema::component::ComponentsDoc;
 use recast::schema::project::TrustLevel;
 use recast::schema::stack::StackSide;
@@ -194,4 +195,95 @@ fn a_failed_dump_leaves_no_snapshot_behind() {
     assert_eq!(err.code(), "tool_error");
     let dir = t.ws.join(".recast/cache/snapshots");
     assert!(!dir.exists() || dir.read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn candidate_restore_never_touches_the_target_sqlite_file() {
+    let t = command_ws_with_sqlite(TrustLevel::Trusted);
+    let db = t.ws.join("app.db");
+    fs::write(&db, "target-bytes").unwrap();
+    write_snapshot(&t.ws, "s", "sqlite");
+    let runner = DockerScript::new(vec![]);
+    let err = snapshot_restore(&t.env(&runner), StackSide::Candidate, "s").unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
+    assert!(err.to_string().contains("Candidate SQLite needs a compose Stack"));
+    assert_eq!(fs::read_to_string(&db).unwrap(), "target-bytes");
+}
+
+#[test]
+fn candidate_schema_dump_on_a_command_stack_is_refused_for_sqlite() {
+    let t = command_ws_with_sqlite(TrustLevel::Trusted);
+    fs::write(t.ws.join("app.db"), "x").unwrap();
+    let runner = DockerScript::new(vec![]);
+    let err = schema_dump(&t.env(&runner), StackSide::Candidate, &t.db_component()).unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
+}
+
+#[test]
+fn restore_refuses_a_tampered_snapshot_before_any_docker_call() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    write_snapshot(&t.ws, "b", "postgres");
+    fs::write(t.ws.join(".recast/cache/snapshots/b/db.dump"), "tampered").unwrap();
+    let runner = DockerScript::new(vec![]);
+    let err = snapshot_restore(&t.env(&runner), StackSide::Target, "b").unwrap_err();
+    assert_eq!(err.code(), "schema_invalid");
+    assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn restore_refuses_an_empty_manifest() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let dir = t.ws.join(".recast/cache/snapshots/e");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), r#"{"name":"e","created_at":"x","entries":[]}"#).unwrap();
+    let runner = DockerScript::new(vec![]);
+    assert_eq!(snapshot_restore(&t.env(&runner), StackSide::Target, "e").unwrap_err().code(), "schema_invalid");
+    assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn a_bad_second_entry_is_refused_before_the_first_is_loaded() {
+    let t = compose_ws_with_db(TrustLevel::Trusted);
+    let mut second = datastore_component("postgres", None);
+    second.id = "db2".into();
+    t.store
+        .save_components(&ComponentsDoc { schema_version: 1, components: vec![t.component.clone(), second] })
+        .unwrap();
+    write_snapshot(&t.ws, "two", "postgres");
+    let dir = t.ws.join(".recast/cache/snapshots/two");
+    fs::write(dir.join("db2.dump"), "second").unwrap();
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    manifest["entries"].as_array_mut().unwrap().push(
+        serde_json::json!({"component": "db2", "engine": "postgres", "file": "db2.dump", "sha256": "bad"}),
+    );
+    fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let runner = DockerScript::new(vec![]);
+    assert_eq!(snapshot_restore(&t.env(&runner), StackSide::Target, "two").unwrap_err().code(), "schema_invalid");
+    assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn snapshot_of_an_unmanaged_stack_needs_consent_data() {
+    let mut t = compose_ws_with_db(TrustLevel::Trusted);
+    t.project.stacks.target.as_mut().unwrap().managed = false;
+    let runner = DockerScript::new(vec![]);
+    let err = snapshot_take(&t.env(&runner), "u", SnapshotSource::Stack, false).unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
+    assert!(err.to_string().contains("--consent-data"));
+    assert!(runner.calls().is_empty());
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(""), ok("")]).on_cp_write("x");
+    snapshot_take(&t.env(&runner), "u", SnapshotSource::Stack, true).unwrap();
+}
+
+#[test]
+fn host_dsn_snapshots_are_deferred_without_pointing_at_dump_files() {
+    let t = command_ws_with_db(TrustLevel::Trusted, "postgres", "APP_DSN");
+    let runner = DockerScript::new(vec![]);
+    let err = snapshot_take(&t.env(&runner), "h", SnapshotSource::Stack, false).unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
+    assert!(err.to_string().contains("reset: recreate"));
+    assert!(!err.to_string().contains("dump:"));
+    write_snapshot(&t.ws, "h2", "postgres");
+    let err = snapshot_restore(&t.env(&runner), StackSide::Target, "h2").unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
 }

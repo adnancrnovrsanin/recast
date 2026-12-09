@@ -323,10 +323,11 @@ pub fn write_snapshot(ws: &Path, name: &str, engine: &str) {
         _ => "db.db",
     };
     fs::write(dir.join(file), "snapshot-bytes").unwrap();
+    let sha256 = recast::schema::sha256_hex(b"snapshot-bytes");
     let manifest = serde_json::json!({
         "name": name,
         "created_at": "2026-12-09T00:00:00Z",
-        "entries": [{"component": "db", "engine": engine, "file": file, "sha256": "x"}],
+        "entries": [{"component": "db", "engine": engine, "file": file, "sha256": sha256}],
     });
     fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
 }

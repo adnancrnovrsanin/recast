@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::datastore::live::{engine_of, sqlite_on_compose, sqlite_path, Engine, MYSQL_PRELUDE, PG_PRELUDE};
+use crate::datastore::live::{engine_of, sqlite_host_path, sqlite_on_compose, Engine, MYSQL_PRELUDE, PG_PRELUDE};
 use crate::docker_io::DockerCli;
 use crate::error::{RecastError, Result};
 use crate::schema::component::ComponentRecord;
@@ -148,7 +148,7 @@ fn open_compose<'a>(env: &StackEnv<'a>, side: StackSide, op: StackOp) -> Result<
 fn host_only(component: &ComponentRecord, engine: Engine) -> RecastError {
     RecastError::GateBlocked {
         message: format!(
-            "component '{}': {} data on a command Stack is not supported in this phase; use --from dump:<file>",
+            "component '{}': Snapshots for host-DSN {} datastores are not supported yet; use reset: recreate",
             component.id,
             engine_name(engine)
         ),
@@ -164,7 +164,7 @@ fn dump_from_stack(
     file: &Path,
 ) -> Result<()> {
     if engine == Engine::Sqlite && !sqlite_on_compose(env, StackSide::Target, component) {
-        fs::copy(sqlite_path(env, component)?, file)?;
+        fs::copy(sqlite_host_path(env, StackSide::Target, component)?, file)?;
         return Ok(());
     }
     let compose = compose.ok_or_else(|| host_only(component, engine))?;
@@ -193,14 +193,14 @@ pub fn snapshot_take(env: &StackEnv, name: &str, from: SnapshotSource, consent_d
 /// Takes a Snapshot named `name` into `.recast/cache/snapshots/<name>/`, optionally limited to
 /// the datastore `Component` `only`.
 ///
-/// `consent_data` is the consent a Snapshot of a running or attached project needs. The managed
-/// `Stack` holds only data Recast put there and a dump file is the user's own, so neither source
-/// reads it; the CLI refuses `running:<project>` before reaching this function.
+/// `consent_data` is the consent a Snapshot of an unmanaged (attached) `Stack` needs. A managed
+/// `Stack` holds only data Recast put there and a dump file is the user's own, so neither needs
+/// it; the CLI refuses `running:<project>` before reaching this function.
 pub fn snapshot_take_for(
     env: &StackEnv,
     name: &str,
     from: SnapshotSource,
-    _consent_data: bool,
+    consent_data: bool,
     only: Option<&str>,
 ) -> Result<Value> {
     validate_safe_id(name)?;
@@ -213,7 +213,7 @@ pub fn snapshot_take_for(
     let components = datastore_components(env, only)?;
     // A name that cannot collide with a validated one (they never start with a dot).
     let staging = dest.with_file_name(format!(".{name}.partial"));
-    let result = fill_snapshot(env, &staging, name, &from, &components);
+    let result = fill_snapshot(env, &staging, name, &from, &components, consent_data);
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
         return result;
@@ -228,10 +228,17 @@ fn fill_snapshot(
     name: &str,
     from: &SnapshotSource,
     components: &[ComponentRecord],
+    consent_data: bool,
 ) -> Result<Value> {
     let compose = match from {
         SnapshotSource::Stack => {
             let config = resolve(env, StackSide::Target, "snapshot", true)?;
+            if !config.managed && !consent_data {
+                return Err(RecastError::GateBlocked {
+                    message: "the Target Stack is unmanaged (attached); taking a Snapshot needs --consent-data"
+                        .to_string(),
+                });
+            }
             match config.kind {
                 StackKind::Compose => Some(open_compose(env, StackSide::Target, StackOp::Snapshot)?),
                 StackKind::Command => None,
@@ -288,31 +295,64 @@ pub fn snapshot_restore(env: &StackEnv, side: StackSide, name: &str) -> Result<(
         return Err(RecastError::NotFound { message: format!("Snapshot '{name}' not found") });
     }
     let manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
-    let entries = manifest["entries"].as_array().cloned().unwrap_or_default();
+    let all = datastore_components(env, None)?;
+    let planned = validate_entries(env, side, name, &dir, &manifest, &all)?;
     let compose = match config.kind {
         StackKind::Compose => Some(open_compose(env, side, StackOp::Restore)?),
         StackKind::Command => None,
     };
-    let all = datastore_components(env, None)?;
-    for entry in &entries {
-        let id = entry["component"].as_str().unwrap_or_default();
-        let component = all.iter().find(|c| c.id == id).ok_or_else(|| RecastError::NotFound {
-            message: format!("Snapshot '{name}' names datastore Component '{id}', which is not in components.json"),
-        })?;
-        let engine = engine_of(component)?;
-        if entry["engine"].as_str() != Some(engine_name(engine)) {
-            return Err(RecastError::SchemaInvalid {
-                message: format!("Snapshot '{name}' holds {} data for '{id}', not {}", entry["engine"], engine_name(engine)),
-            });
-        }
-        let file = dir.join(entry["file"].as_str().unwrap_or_default());
-        validate_safe_id(entry["file"].as_str().unwrap_or_default())?;
-        if !file.is_file() {
-            return Err(RecastError::NotFound { message: format!("Snapshot '{name}' is missing {}", file.display()) });
-        }
+    for (component, engine, file) in planned {
         restore_one(env, side, compose.as_ref(), component, engine, &file)?;
     }
     Ok(())
+}
+
+/// Checks every manifest entry before anything is loaded: a Component, an engine, a file name,
+/// a file, and a SHA-256 that all match, and a place on `side` the data can go.
+fn validate_entries<'a>(
+    env: &StackEnv,
+    side: StackSide,
+    name: &str,
+    dir: &Path,
+    manifest: &Value,
+    all: &'a [ComponentRecord],
+) -> Result<Vec<(&'a ComponentRecord, Engine, PathBuf)>> {
+    let invalid = |message: String| RecastError::SchemaInvalid { message: format!("Snapshot '{name}': {message}") };
+    let entries = manifest["entries"]
+        .as_array()
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| invalid("has no entries".into()))?;
+    let on_command = env.project.stacks.get(side).is_some_and(|c| c.kind == StackKind::Command);
+    let mut planned = Vec::new();
+    for entry in entries {
+        let id = entry["component"].as_str().unwrap_or_default();
+        let component = all
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| invalid(format!("names datastore Component '{id}', which is not in components.json")))?;
+        let engine = engine_of(component)?;
+        if entry["engine"].as_str() != Some(engine_name(engine)) {
+            return Err(invalid(format!("holds {} data for '{id}', not {}", entry["engine"], engine_name(engine))));
+        }
+        let expected = file_name(component, engine);
+        if entry["file"].as_str() != Some(expected.as_str()) {
+            return Err(invalid(format!("entry for '{id}' names file {}, expected {expected}", entry["file"])));
+        }
+        let file = dir.join(&expected);
+        let bytes = fs::read(&file).map_err(|_| invalid(format!("is missing {expected}")))?;
+        if entry["sha256"].as_str() != Some(sha256_hex(&bytes).as_str()) {
+            return Err(invalid(format!("{expected} does not match its recorded sha256")));
+        }
+        if engine == Engine::Sqlite {
+            if !sqlite_on_compose(env, side, component) {
+                sqlite_host_path(env, side, component)?;
+            }
+        } else if on_command {
+            return Err(host_only(component, engine));
+        }
+        planned.push((component, engine, file));
+    }
+    Ok(planned)
 }
 
 fn restore_one(
@@ -324,7 +364,7 @@ fn restore_one(
     file: &Path,
 ) -> Result<()> {
     if engine == Engine::Sqlite && !sqlite_on_compose(env, side, component) {
-        fs::copy(file, sqlite_path(env, component)?)?;
+        fs::copy(file, sqlite_host_path(env, side, component)?)?;
         return Ok(());
     }
     let compose = compose.ok_or_else(|| host_only(component, engine))?;

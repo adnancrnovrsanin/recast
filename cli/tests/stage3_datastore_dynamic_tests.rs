@@ -332,7 +332,7 @@ fn db_schema_diff_exits_zero_on_match_and_one_with_a_report() {
     let golden_file = t.ws.join("golden.json");
     fs::write(&golden_file, &golden).unwrap();
     let args = |extra: &[&str]| -> Vec<String> {
-        let mut a: Vec<String> = ["db", "schema-diff", "--side", "candidate", "--component", "db", "--golden"]
+        let mut a: Vec<String> = ["db", "schema-diff", "--side", "target", "--component", "db", "--golden"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -340,7 +340,7 @@ fn db_schema_diff_exits_zero_on_match_and_one_with_a_report() {
         a.extend(extra.iter().map(|s| s.to_string()));
         a
     };
-    // The Candidate side has no Stack here; SQLite is static, so both sides read the same file.
+    // A host SQLite file belongs to the Target; the Candidate side is refused (see below).
     let run = |a: Vec<String>| recast(&t.ws, &a.iter().map(String::as_str).collect::<Vec<_>>());
     let (code, stdout, stderr) = run(args(&[]));
     assert_eq!(code, 0, "{stderr}");
@@ -359,6 +359,12 @@ fn db_schema_diff_exits_zero_on_match_and_one_with_a_report() {
     assert!(written.as_array().map(|a| !a.is_empty()).unwrap_or(false), "{written}");
     let (code, _, _) = run(args(&["--level", "structure"]));
     assert_eq!(code, 1, "a missing field differs at the structure level too");
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "schema-diff", "--side", "candidate", "--component", "db", "--golden", golden_file.to_str().unwrap()],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("gate_blocked"), "{stderr}");
 }
 
 #[test]
