@@ -97,6 +97,10 @@ const STUB_BODY: &[&str] = &[
     "request = json.loads(sys.stdin.read())",
     "with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as log:",
     "    log.write(json.dumps({'module': MODULE, 'action': request['action'], 'params': request['params']}) + '\\n')",
+    "fail = Path('fail_mode.txt')",
+    "if fail.is_file() and request['params'].get('mode') == 'reverse:' + fail.read_text().strip():",
+    "    print(json.dumps({'ok': False, 'error_code': 'proxy_capture_failed', 'message': 'mitmdump could not bind'}))",
+    "    sys.exit(1)",
     "data = Path(os.environ['STUB_HAR']).read_bytes()",
     "digest = hashlib.sha256(data).hexdigest()",
     "dest = Path(request['vault_dir']) / 'web_har' / (digest[:12] + '-session.har')",
@@ -338,6 +342,49 @@ fn an_unknown_origin_key_is_refused_before_any_reset() {
     assert_eq!(c, 2, "{out}");
     assert!(out.contains("nope"));
     assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_failed_proxy_does_not_discard_the_other_origins_recordings() {
+    let t = record_ws(TrustLevel::Trusted);
+    // The `api` proxy fails; the `app` proxy completes.
+    fs::write(t.ws.join("fail_mode.txt"), &t.origins[1].1).unwrap();
+    let (c, out, e) = t.recast(&["http", "record", "--side", "target", "--mode", "proxy", "--name", "f1", "--duration-secs", "1", "--json"]);
+    assert_eq!(c, 2, "{out}\n{e}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["error_code"], "tool_error");
+    assert!(json["message"].as_str().unwrap().contains("api"), "{json}");
+    let pool = t.ws.join(".recast/exchanges");
+    assert!(pool.join("f1-app.json").is_file() && pool.join("f1-app.report.json").is_file());
+    assert!(!pool.join("f1-api.json").exists());
+    assert_eq!(evidence_kinds(&t.ws).iter().filter(|k| *k == "har_capture").count(), 1);
+    let recordings = json["recordings"].as_array().unwrap();
+    assert_eq!(recordings.len(), 2);
+    let failed = recordings.iter().find(|r| r["origin"] == "api").unwrap();
+    assert!(failed["error"].as_str().unwrap().contains("could not bind"), "{failed}");
+    let done = recordings.iter().find(|r| r["origin"] == "app").unwrap();
+    assert!(done["evidence"].is_string() && done["kept"].as_u64().unwrap() > 0, "{done}");
+}
+
+#[test]
+fn browser_mode_without_app_uses_the_only_origin() {
+    let t = record_ws(TrustLevel::Trusted);
+    let url = t.origins[0].1.clone();
+    t.edit_project(|p| p["stacks"]["target"]["origins"] = json!({"web": url}));
+    let (c, out, e) = t.recast(&["http", "record", "--side", "target", "--name", "w1", "--json"]);
+    assert_eq!(c, 0, "{out}\n{e}");
+    assert_eq!(t.log()[0]["params"]["url"], json!(t.origins[0].1));
+}
+
+#[test]
+fn browser_mode_without_app_and_with_several_origins_lists_the_keys() {
+    let t = record_ws(TrustLevel::Trusted);
+    let (u0, u1) = (t.origins[0].1.clone(), t.origins[1].1.clone());
+    t.edit_project(|p| p["stacks"]["target"]["origins"] = json!({"web": u0, "api": u1}));
+    let (c, out, _) = t.recast(&["http", "record", "--side", "target", "--json"]);
+    assert_eq!(c, 2, "{out}");
+    assert!(out.contains("api, web"), "{out}");
     assert!(t.log().is_empty());
 }
 

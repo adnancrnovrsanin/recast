@@ -560,6 +560,9 @@ const BROWSER_RECORD_SECS: u64 = 3600;
 /// Runs of the probe that follows an import.
 const RECORD_PROBE_RUNS: u32 = 2;
 
+/// An origin as `(key, url)`.
+type Origin = (String, String);
+
 /// One HAR a bridge left in the `Vault`.
 struct Capture {
     /// The origin a proxy recorded; `None` for a browser session, which covers every origin.
@@ -587,6 +590,10 @@ fn record_targets(config: &StackConfig, args: &RecordArgs) -> Result<Vec<(String
     let known = || config.origins.keys().cloned().collect::<Vec<_>>().join(", ");
     let wanted = match (&args.origin_key, args.mode) {
         (Some(key), _) => Some(key.as_str()),
+        // `app`, else the only origin; with several and no `app` the lookup below fails listing the keys.
+        (None, RecordMode::Browser) if config.origins.len() == 1 && !config.origins.contains_key("app") => {
+            config.origins.keys().next().map(String::as_str)
+        }
         (None, RecordMode::Browser) => Some("app"),
         (None, RecordMode::Proxy) => None,
     };
@@ -617,7 +624,7 @@ fn capture_browser(host: &BridgeHost, store: &StateStore, url: &str) -> Result<V
 }
 
 /// One reverse proxy per origin, each on its own free port, all running at once for `duration_secs`.
-fn capture_proxies(host: &BridgeHost, store: &StateStore, targets: &[(String, String)], duration_secs: u64) -> Result<Vec<Capture>> {
+fn capture_proxies(host: &BridgeHost, store: &StateStore, targets: &[(String, String)], duration_secs: u64) -> Result<Vec<(Origin, Result<Capture>)>> {
     let mut ports: Vec<u16> = Vec::new();
     for _ in targets {
         // The port is released again before the bridge binds it, so make sure no two proxies are given the same one.
@@ -653,7 +660,8 @@ fn capture_proxies(host: &BridgeHost, store: &StateStore, targets: &[(String, St
             .collect();
         handles.into_iter().map(|h| h.join().expect("a proxy bridge thread panicked")).collect()
     });
-    targets.iter().zip(results).map(|(target, resp)| capture_from(Some(target.clone()), &resp?)).collect()
+    // One failed proxy must not discard the other origins' completed recordings.
+    Ok(targets.iter().zip(results).map(|(target, resp)| (target.clone(), resp.and_then(|r| capture_from(Some(target.clone()), &r)))).collect())
 }
 
 /// Replays the imported pool twice against the Target Stack. `Ok(None)` when there is nothing to replay.
@@ -747,16 +755,30 @@ fn cmd_record(store: &StateStore, args: RecordArgs) -> Result<CommandOutput> {
         let host = BridgeHost::discover(&resolve_home_dir()?, None)?;
         stack_reset(env, StackSide::Target)?;
 
-        let captures = match args.mode {
-            RecordMode::Browser => capture_browser(&host, store, &targets[0].1)?,
-            RecordMode::Proxy => capture_proxies(&host, store, &targets, args.duration_secs)?,
+        let outcomes: Vec<(Option<Origin>, Result<Capture>)> = match args.mode {
+            RecordMode::Browser => capture_browser(&host, store, &targets[0].1)?.into_iter().map(|c| (None, Ok(c))).collect(),
+            RecordMode::Proxy => {
+                capture_proxies(&host, store, &targets, args.duration_secs)?.into_iter().map(|(t, r)| (Some(t), r)).collect()
+            }
         };
+        let total = outcomes.len();
         let mut recordings = Vec::new();
         let mut lines = Vec::new();
-        for capture in &captures {
+        let mut failed: Vec<String> = Vec::new();
+        for (origin, outcome) in &outcomes {
+            let capture = match outcome {
+                Ok(capture) => capture,
+                Err(e) => {
+                    let key = origin.as_ref().map_or("?", |(key, _)| key.as_str());
+                    lines.push(format!("error: origin '{key}' failed: {e}"));
+                    recordings.push(json!({"origin": key, "error": e.to_string()}));
+                    failed.push(key.to_string());
+                    continue;
+                }
+            };
             // Several proxies write one pool each, each imported with only its own origin.
             let (stem, origins) = match &capture.origin {
-                Some((key, url)) if captures.len() > 1 => {
+                Some((key, url)) if total > 1 => {
                     validate_safe_id(key)?;
                     (format!("{name}-{key}"), BTreeMap::from([(key.clone(), url.clone())]))
                 }
@@ -766,6 +788,16 @@ fn cmd_record(store: &StateStore, args: RecordArgs) -> Result<CommandOutput> {
             let (json, mut human) = import_capture(env, capture, &stem, origins)?;
             recordings.push(json);
             lines.append(&mut human);
+        }
+        if !failed.is_empty() {
+            // The successful recordings are stored above; the failure is still a tool error.
+            let message = format!("recording failed for origin(s): {}", failed.join(", "));
+            lines.push(message.clone());
+            let json = json!({
+                "ok": false, "error_code": "tool_error", "exit_code": 2, "message": message,
+                "name": name, "mode": mode, "recordings": recordings,
+            });
+            return Ok(CommandOutput { exit_code: 2, json, human: lines.join("\n"), raw: None });
         }
         Ok(CommandOutput::ok(json!({"ok": true, "name": name, "mode": mode, "recordings": recordings}), lines.join("\n")))
     })
