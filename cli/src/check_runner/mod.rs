@@ -438,10 +438,11 @@ fn run_baseline_gate(
     };
     trust_guard::authorize(project.target.trust, &action, confirmation)?;
 
-    let req = match build_request(baseline_argv, workspace_root, check.timeout_secs) {
+    let mut req = match build_request(baseline_argv, workspace_root, check.timeout_secs) {
         Ok(r) => r,
         Err(err) => return Ok(Some(tool_error_report(check, String::new(), err.to_string()))),
     };
+    req.env.push((trust_guard::CONFIRM_TARGET_EXEC_ENV.to_string(), "1".to_string()));
 
     let baseline_out = match runner.run(&req) {
         Ok(out) => out,
@@ -470,6 +471,27 @@ fn run_baseline_gate(
     };
 
     if normalize_newlines(&baseline_out.stdout) != normalize_newlines(&golden) {
+        // Re-run once: only a stable difference counts as drift.
+        let second = match runner.run(&req) {
+            Ok(out) => out,
+            Err(err) => {
+                return Ok(Some(tool_error_report(check, baseline_out.stdout, err.to_string())))
+            }
+        };
+        if second.exit_code != 0 {
+            let msg = format!(
+                "baseline_command exited with {} on re-run: {}",
+                second.exit_code, second.stderr
+            );
+            return Ok(Some(tool_error_report(check, second.stdout, msg)));
+        }
+        if normalize_newlines(&baseline_out.stdout) != normalize_newlines(&second.stdout) {
+            let msg = format!(
+                "baseline_unstable: baseline_command for check '{}' produced different output on two consecutive runs",
+                check.id
+            );
+            return Ok(Some(tool_error_report(check, second.stdout, msg)));
+        }
         let stderr = if baseline_out.stderr.trim().is_empty() {
             format!(
                 "baseline output drifted from golden '{}'",

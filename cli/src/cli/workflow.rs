@@ -837,15 +837,24 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
     let run = run_slice_checks(&OsCommandRunner, &project, &slice, store.root(), confirmation)?;
 
     if run.exit_code != 0 && run.exit_code != 1 {
+        let error_code = if run
+            .reports
+            .iter()
+            .any(|r| r.stderr.starts_with("baseline_unstable:"))
+        {
+            "baseline_unstable"
+        } else {
+            "tool_error"
+        };
         let human = format_check_failure_human(
-            format!("error [tool_error]: {}", run.summary),
+            format!("error [{error_code}]: {}", run.summary),
             &run.reports,
         );
         return Ok(CommandOutput {
             exit_code: 2,
             json: json!({
                 "ok": false,
-                "error_code": "tool_error",
+                "error_code": error_code,
                 "message": run.summary,
                 "exit_code": 2,
                 "check_run": run,

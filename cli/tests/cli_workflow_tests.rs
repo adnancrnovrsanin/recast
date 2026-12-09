@@ -430,6 +430,42 @@ fn cli_global_flags_workspace_json_errors_and_check_trust_exit_codes() {
     );
     assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
 
+    // A baseline that changes between two runs is reported as baseline_unstable (exit 2).
+    fs::write(ws.path().join("baseline.golden"), "stale
+").unwrap();
+    fs::write(ws.path().join("counter.txt"), "0").unwrap();
+    store
+        .mutate_atomically(|snap| {
+            let s1 = snap.slices.get_mut("s1").unwrap();
+            s1.checks[0].baseline_command = Some(vec![
+                py.into(),
+                "-c".into(),
+                "p='counter.txt'; n=int(open(p).read())+1; open(p,'w').write(str(n)); print(n)".into(),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let (c, unstable_out) = run(
+        ws.path(),
+        &["slice", "check", "s1", "--confirm-target-exec", "--json"],
+    );
+    assert_eq!(c, 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&unstable_out).unwrap()["error_code"],
+        "baseline_unstable"
+    );
+    assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
+    fs::write(ws.path().join("baseline.golden"), "ok
+").unwrap();
+    store
+        .mutate_atomically(|snap| {
+            let s1 = snap.slices.get_mut("s1").unwrap();
+            s1.checks[0].baseline_command =
+                Some(vec![py.into(), "-c".into(), "print('ok')".into()]);
+            Ok(())
+        })
+        .unwrap();
+
     // Check command returning exit 1 (parity failure) exits 1, increments failures, and routes to Build.
     store
         .mutate_atomically(|snap| {

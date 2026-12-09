@@ -34,6 +34,7 @@ fn routes_baseline_drift_vs_candidate_failure_and_gives_exit2_precedence_and_enf
     // Baseline drift alone -> exit 1, baseline_drifted = true.
     let drifted = run_slice_checks(&FakeRunner(Mutex::new(VecDeque::from([
         Ok(CommandOutput { exit_code: 0, stdout: "changed\n".into(), stderr: String::new() }),
+        Ok(CommandOutput { exit_code: 0, stdout: "changed\n".into(), stderr: String::new() }),
     ]))), &proj, &s, dir.path(), Confirmation::None).unwrap();
     assert_eq!((drifted.exit_code, drifted.baseline_drifted), (1, true));
 
@@ -47,6 +48,7 @@ fn routes_baseline_drift_vs_candidate_failure_and_gives_exit2_precedence_and_enf
     // Mixed exit 1 + exit 2 across two checks -> overall exit 2.
     s.checks.push(check_spec("c2", None, dir.path()));
     let mixed = run_slice_checks(&FakeRunner(Mutex::new(VecDeque::from([
+        Ok(CommandOutput { exit_code: 0, stdout: "changed\n".into(), stderr: String::new() }),
         Ok(CommandOutput { exit_code: 0, stdout: "changed\n".into(), stderr: String::new() }),
         Ok(CommandOutput { exit_code: 2, stdout: String::new(), stderr: "tool crash".into() }),
     ]))), &proj, &s, dir.path(), Confirmation::None).unwrap();
@@ -335,4 +337,91 @@ sys.exit(0 if passed else 1)
         "expected capture stderr preserved: {:?}",
         err_run.reports[0].stderr
     );
+}
+
+struct Recorder {
+    outs: Mutex<VecDeque<CommandOutput>>,
+    reqs: Mutex<Vec<CommandRequest>>,
+}
+impl CommandRunner for Recorder {
+    fn run(&self, req: &CommandRequest) -> recast::error::Result<CommandOutput> {
+        self.reqs.lock().unwrap().push(req.clone());
+        Ok(self.outs.lock().unwrap().pop_front().expect("unexpected command"))
+    }
+}
+fn out(code: i32, stdout: &str) -> CommandOutput {
+    CommandOutput { exit_code: code, stdout: stdout.to_string(), stderr: String::new() }
+}
+fn slice_with_baseline(dir: &std::path::Path, golden: &str) -> SliceRecord {
+    std::fs::write(dir.join("baseline.golden"), golden).unwrap();
+    let mut slice = SliceRecord::planned("s1", "core", 1, vec![]);
+    slice.checks.push(CheckSpec {
+        id: "chk-b".into(),
+        kind: CheckKind::Parity,
+        command: vec!["cand".into()],
+        baseline_command: Some(vec!["base".into()]),
+        fixtures_dir: dir.to_string_lossy().into_owned(),
+        timeout_secs: 10,
+        ui: None,
+    });
+    slice
+}
+fn prompt_project() -> ProjectConfig {
+    ProjectConfig::new(ProjectMode::Migration, IsolationMode::LegacyPort, TrustLevel::Prompt, "web", "web", "web", "http://127.0.0.1:3000")
+}
+
+#[test]
+fn baseline_child_receives_confirmation_env() {
+    let dir = TempDir::new().unwrap();
+    let slice = slice_with_baseline(dir.path(), "same
+");
+    let r = Recorder { outs: Mutex::new(VecDeque::from([out(0, "same
+"), out(0, "")])), reqs: Mutex::new(vec![]) };
+    let run = run_slice_checks(&r, &prompt_project(), &slice, dir.path(), Confirmation::ExplicitFlag).unwrap();
+    assert_eq!(run.exit_code, 0);
+    let reqs = r.reqs.lock().unwrap();
+    assert!(reqs[0].env.contains(&("RECAST_CONFIRM_TARGET_EXEC".to_string(), "1".to_string())));
+    assert!(reqs[1].env.is_empty());
+}
+
+#[test]
+fn stable_baseline_drift_routes_to_analyst() {
+    let dir = TempDir::new().unwrap();
+    let slice = slice_with_baseline(dir.path(), "old
+");
+    let r = Recorder { outs: Mutex::new(VecDeque::from([out(0, "new
+"), out(0, "new
+")])), reqs: Mutex::new(vec![]) };
+    let run = run_slice_checks(&r, &prompt_project(), &slice, dir.path(), Confirmation::ExplicitFlag).unwrap();
+    assert_eq!(run.exit_code, 1);
+    assert!(run.baseline_drifted);
+    assert_eq!(r.reqs.lock().unwrap().len(), 2, "two baseline runs, no candidate run");
+}
+
+#[test]
+fn unstable_baseline_is_a_tool_error_without_routing() {
+    let dir = TempDir::new().unwrap();
+    let slice = slice_with_baseline(dir.path(), "old
+");
+    let r = Recorder { outs: Mutex::new(VecDeque::from([out(0, "a
+"), out(0, "b
+")])), reqs: Mutex::new(vec![]) };
+    let run = run_slice_checks(&r, &prompt_project(), &slice, dir.path(), Confirmation::ExplicitFlag).unwrap();
+    assert_eq!(run.exit_code, 2);
+    assert!(!run.baseline_drifted);
+    assert!(run.reports[0].stderr.starts_with("baseline_unstable:"));
+    assert_eq!(r.reqs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn failing_second_baseline_run_is_a_tool_error() {
+    let dir = TempDir::new().unwrap();
+    let slice = slice_with_baseline(dir.path(), "old
+");
+    let r = Recorder { outs: Mutex::new(VecDeque::from([out(0, "new
+"), out(3, "")])), reqs: Mutex::new(vec![]) };
+    let run = run_slice_checks(&r, &prompt_project(), &slice, dir.path(), Confirmation::ExplicitFlag).unwrap();
+    assert_eq!(run.exit_code, 2);
+    assert!(!run.baseline_drifted);
+    assert!(!run.reports[0].stderr.starts_with("baseline_unstable:"));
 }
