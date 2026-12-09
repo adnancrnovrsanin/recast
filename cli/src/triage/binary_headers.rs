@@ -1,5 +1,7 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -11,6 +13,7 @@ use crate::schema::recon::TriageResult;
 
 const PYINSTALLER_MEI_MAGIC: &[u8; 8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
 const PYINSTALLER_TAIL_SCAN_BYTES: usize = 65_536;
+const ELECTRON_MAIN_SCAN_BYTES: u64 = 262_144;
 const ELECTRON_RUNTIME_FILES: &[&str] = &[
     "electron.exe",
     "electron",
@@ -340,6 +343,70 @@ fn dir_has_electron_runtime_markers(root_dir: &Path, pkg_json_path: &Path) -> bo
     package_json_references_electron(pkg_json_path)
 }
 
+fn electron_import_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:require\s*\(\s*|import\s*\(\s*|from\s+)['"]electron['"]"#)
+            .expect("static electron import regex")
+    })
+}
+
+/// Resolves the `main` entry of an unpacked app the way Node does for the common cases
+/// (`main`, `main.js`, `main/index.js`, default `index.js`), refusing any path that leaves `app_dir`.
+fn resolve_package_main(app_dir: &Path, pkg_json_path: &Path) -> Option<PathBuf> {
+    let main = fs::read(pkg_json_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("main").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "index.js".to_string());
+    let rel = Path::new(&main);
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let base = app_dir.join(rel);
+    let entry = [
+        base.clone(),
+        base.with_extension("js"),
+        base.join("index.js"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
+    let canonical_root = fs::canonicalize(app_dir).ok()?;
+    let canonical_entry = fs::canonicalize(&entry).ok()?;
+    canonical_entry.starts_with(&canonical_root).then_some(entry)
+}
+
+fn main_entry_imports_electron(app_dir: &Path, pkg_json_path: &Path) -> bool {
+    let Some(entry) = resolve_package_main(app_dir, pkg_json_path) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(entry) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(ELECTRON_MAIN_SCAN_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    electron_import_regex().is_match(&String::from_utf8_lossy(&buf))
+}
+
+/// An unpacked app folder counts as Electron when its install root carries runtime files,
+/// its `package.json` declares `electron`, or its `main` entry imports `electron`.
+fn unpacked_app_is_electron(root_dir: &Path, pkg_json_path: &Path) -> bool {
+    dir_has_electron_runtime_markers(root_dir, pkg_json_path)
+        || pkg_json_path
+            .parent()
+            .is_some_and(|app_dir| main_entry_imports_electron(app_dir, pkg_json_path))
+}
+
 fn validate_asar_file(asar_path: &Path) -> Option<AsarHeaderInfo> {
     let asar_bytes = fs::read(asar_path).ok()?;
     parse_asar_header(&asar_bytes).ok()
@@ -378,8 +445,9 @@ fn inspect_electron_dir(dir: &Path) -> Option<TriageResult> {
             .join("Resources")
             .join("app")
             .join("package.json"),
+        dir.join("package.json"),
     ] {
-        if pkg_path.is_file() && dir_has_electron_runtime_markers(dir, &pkg_path) {
+        if pkg_path.is_file() && unpacked_app_is_electron(dir, &pkg_path) {
             let arch = ["electron.exe", "electron"]
                 .iter()
                 .map(|name| dir.join(name))
@@ -464,8 +532,7 @@ fn inspect_electron_file(path: &Path, bytes: &[u8]) -> Option<TriageResult> {
 
     for (root_dir, pkg_path) in unpacked_candidates {
         if pkg_path.is_file()
-            && (is_electron_binary_name(path)
-                || dir_has_electron_runtime_markers(&root_dir, &pkg_path))
+            && (is_electron_binary_name(path) || unpacked_app_is_electron(&root_dir, &pkg_path))
         {
             let (format, arch, mut details) = match native {
                 Some(n) => (n.format, n.arch, n.details),
@@ -618,7 +685,7 @@ fn inspect_macos_app_bundle(app_dir: &Path) -> Result<TriageResult> {
         return Err(RecastError::ToolError {
             tool: "rust-headers".to_string(),
             message: format!(
-                "directory '{}' is not a macOS .app bundle (missing Contents/Info.plist)",
+                "directory '{}' is not a recognized app layout: expected an Electron app (package.json importing or depending on electron, resources/app.asar, or resources/app/), a PyInstaller onedir build, or a macOS .app bundle (Contents/Info.plist)",
                 app_dir.display()
             ),
         });

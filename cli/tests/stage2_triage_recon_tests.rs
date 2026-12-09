@@ -512,3 +512,81 @@ fn resolve_recon_subprofile_promotes_generic_and_respects_draft_and_explicit_ove
     assert_eq!(rec["recon"]["subsystems"][0]["name"], "custom_sub");
     assert_eq!(rec["recon"]["dependencies"], json!(["custom.dep.jar"]));
 }
+
+#[test]
+fn triage_classifies_unpacked_electron_app_folders_by_root_package_json() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. The repository fixture: package.json at the folder root, `main` requires electron,
+    //    no electron dependency declared (the shape of an extracted app.asar).
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("fixtures")
+        .join("stage2_samples")
+        .join("electron_app");
+    let res = triage_target(&target_for(&fixture), &FailDiec, dir.path()).unwrap();
+    assert_eq!(res.subprofile, "desktop:electron");
+    assert_eq!(res.format, "electron-unpacked");
+    assert_eq!(res.compiler_or_runtime.as_deref(), Some("Electron"));
+
+    // 2. Source checkout: electron declared in devDependencies, default `main` entry.
+    let source = dir.path().join("source_checkout");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("package.json"),
+        r#"{"name":"notes","devDependencies":{"electron":"^30.0.0"}}"#,
+    )
+    .unwrap();
+    let res = triage_target(&target_for(&source), &FailDiec, dir.path()).unwrap();
+    assert_eq!(res.subprofile, "desktop:electron");
+
+    // 3. ES module entry importing electron.
+    let esm = dir.path().join("esm_app");
+    fs::create_dir_all(esm.join("dist")).unwrap();
+    fs::write(esm.join("package.json"), r#"{"name":"notes","main":"dist/main.mjs"}"#).unwrap();
+    fs::write(
+        esm.join("dist").join("main.mjs"),
+        "import { app, BrowserWindow } from 'electron';\napp.whenReady();\n",
+    )
+    .unwrap();
+    let res = triage_target(&target_for(&esm), &FailDiec, dir.path()).unwrap();
+    assert_eq!(res.subprofile, "desktop:electron");
+
+    // 4. resources/app/ without runtime marker files, recognized through its main entry.
+    let install = dir.path().join("install");
+    fs::create_dir_all(install.join("resources").join("app")).unwrap();
+    fs::write(
+        install.join("resources").join("app").join("package.json"),
+        r#"{"name":"notes","main":"main.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        install.join("resources").join("app").join("main.js"),
+        "const { app } = require(\"electron\");\n",
+    )
+    .unwrap();
+    let res = triage_target(&target_for(&install), &FailDiec, dir.path()).unwrap();
+    assert_eq!(res.subprofile, "desktop:electron");
+
+    // 5. A plain Node project stays unrecognized, and the error names the supported layouts.
+    let node = dir.path().join("node_project");
+    fs::create_dir_all(&node).unwrap();
+    fs::write(
+        node.join("package.json"),
+        r#"{"name":"api","main":"server.js","dependencies":{"express":"^4"}}"#,
+    )
+    .unwrap();
+    fs::write(node.join("server.js"), "const express = require('express');\n").unwrap();
+    let err = triage_target(&target_for(&node), &FailDiec, dir.path()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let msg = err.to_string();
+    assert!(msg.contains("Electron"), "{msg}");
+    assert!(msg.contains(".app"), "{msg}");
+
+    // 6. A `main` path escaping the folder is never read.
+    let escape = dir.path().join("escape_app");
+    fs::create_dir_all(&escape).unwrap();
+    fs::write(dir.path().join("outside.js"), "require('electron')\n").unwrap();
+    fs::write(escape.join("package.json"), r#"{"name":"x","main":"../outside.js"}"#).unwrap();
+    assert!(triage_target(&target_for(&escape), &FailDiec, dir.path()).is_err());
+}
