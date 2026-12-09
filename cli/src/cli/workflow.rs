@@ -1282,18 +1282,21 @@ pub(crate) fn cmd_recon(store: &StateStore, args: ReconArgs) -> Result<CommandOu
             bound_subprofile,
             if auto_bound { " (auto-bound)" } else { "" }
         );
-        return Ok(CommandOutput::ok(
-            json!({
-                "ok": true,
-                "triage": triage,
-                "binding": {
-                    "profile": bound_profile,
-                    "subprofile": bound_subprofile,
-                    "auto_bound": auto_bound,
-                },
-            }),
-            human,
-        ));
+        let mut out = json!({
+            "ok": true,
+            "triage": triage,
+            "binding": {
+                "profile": bound_profile,
+                "subprofile": bound_subprofile,
+                "auto_bound": auto_bound,
+            },
+        });
+        let sources = project.target.sources.as_ref().filter(|_| project.target.kind == "web");
+        if let Some(sources) = sources {
+            let preview = super::components::discover_for_sources(sources, store)?;
+            out["components_preview"] = json!(preview);
+        }
+        return Ok(CommandOutput::ok(out, human));
     }
     let mut effective_project = project.clone();
     if auto_bound {

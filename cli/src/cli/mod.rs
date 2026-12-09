@@ -1,3 +1,4 @@
+pub mod components;
 pub mod tools;
 pub mod workflow;
 pub mod workspace;
@@ -97,6 +98,12 @@ pub enum Commands {
         command: tools::GhidraCommands,
     },
 
+    /// Discover, list, show, and adjust web Components
+    Component {
+        #[command(subcommand)]
+        command: components::ComponentCommands,
+    },
+
     /// Invoke a ProfileAdapter tool action (trust-gated for dynamic execution)
     Tool(tools::ToolArgs),
 }
@@ -141,6 +148,7 @@ fn dispatch(cli: Cli) -> Result<CommandOutput> {
         Commands::Diff { command } => tools::cmd_diff(command),
         Commands::Recon(args) => workflow::cmd_recon(&store, args),
         Commands::Ghidra { command } => tools::cmd_ghidra(&store, command),
+        Commands::Component { command } => components::cmd_component(&store, command),
         Commands::Tool(args) => tools::cmd_tool(&store, args),
         Commands::Hook { .. } => unreachable!("hook subcommand is dispatched before standard CLI output"),
     }
