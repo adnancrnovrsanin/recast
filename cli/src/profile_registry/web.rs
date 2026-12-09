@@ -1,16 +1,19 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::error::{RecastError, Result};
+use crate::http_parity::import::{import_har_file, import_summary};
 use crate::schema::recon::{SubsystemSummary, TriageResult};
 use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
 use crate::triage::triage_target;
 
+use super::rea::rea_har_inspect;
 use super::tshark::{execute_tshark, is_tshark_action};
 use super::{
-    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, require_bridge_host,
-    ActionContext, ProfileAdapter, ReconProbeOutput,
+    authorize_dynamic_action, ensure_object_params, extract_timeout_secs, optional_safe_string,
+    require_bridge_host, require_safe_string, resolve_target_path, ActionContext, ProfileAdapter, ReconProbeOutput,
 };
 
 const SUPPORTED_ACTIONS: &[&str] = &[
@@ -22,7 +25,32 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "tshark_inspect",
     "tshark_follow_stream",
     "tshark_capture",
+    "har_to_exchanges",
+    "rea_har_inspect",
 ];
+
+/// `har_to_exchanges`: the `recast http import-har` parameters as JSON (`har`, `origins`, `out`,
+/// `include_static`, `include_path`). Offline: it reads a HAR and writes fixtures, so it is not
+/// trust-gated.
+fn har_to_exchanges(params: Value, ctx: &ActionContext<'_>) -> Result<Value> {
+    let map = ensure_object_params(params, "har_to_exchanges")?;
+    let har = resolve_target_path(ctx, Some(&require_safe_string(&map, "har")?));
+    let out = resolve_target_path(ctx, Some(&require_safe_string(&map, "out")?));
+    let origins: BTreeMap<String, String> = match map.get("origins") {
+        Some(Value::Object(o)) if !o.is_empty() => o
+            .iter()
+            .map(|(k, v)| match v.as_str() {
+                Some(url) if !url.is_empty() => Ok((k.clone(), url.to_string())),
+                _ => Err(RecastError::SchemaInvalid { message: format!("origin '{k}' must be a non-empty URL string") }),
+            })
+            .collect::<Result<_>>()?,
+        _ => return Err(RecastError::SchemaInvalid { message: "parameter 'origins' must be a non-empty object of key to URL".to_string() }),
+    };
+    let include_static = map.get("include_static").and_then(Value::as_bool).unwrap_or(false);
+    let include_path = optional_safe_string(&map, "include_path")?;
+    let report = import_har_file(&har, origins, include_static, include_path.as_deref(), &out)?;
+    Ok(import_summary(&report, &out))
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WebAdapter;
@@ -111,6 +139,12 @@ impl ProfileAdapter for WebAdapter {
                     timeout,
                 )?;
                 Ok(serde_json::to_value(resp)?)
+            }
+            "har_to_exchanges" => har_to_exchanges(params, ctx),
+            "rea_har_inspect" => {
+                let map = ensure_object_params(params, action)?;
+                let har = require_safe_string(&map, "har")?;
+                rea_har_inspect(ctx, &resolve_target_path(ctx, Some(&har)))
             }
             a if is_tshark_action(a) => execute_tshark(a, params, ctx),
             _ => Err(RecastError::ToolError {

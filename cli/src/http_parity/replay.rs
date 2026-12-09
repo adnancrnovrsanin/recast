@@ -376,7 +376,7 @@ pub fn check_references(file: &ExchangeFile, secrets: &dyn SecretSource) -> Resu
     resolve_references(file, secrets).map(|_| ())
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in text.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {

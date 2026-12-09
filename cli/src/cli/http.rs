@@ -1,4 +1,4 @@
-//! `recast http` subcommands: `replay`.
+//! `recast http` subcommands: `replay`, `import-har`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
+use crate::http_parity::import::{import_har_file, import_summary, report_path_for};
 use crate::http_parity::model::{load_exchange_file, ExchangeFile, Matcher};
 use crate::http_parity::replay::{check_references, format_transcript, replay, transcript_lines, ExchangeResult, ReplayOptions};
 use crate::http_parity::secrets::WorkspaceSecrets;
@@ -26,6 +27,31 @@ use super::CommandOutput;
 pub enum HttpCommands {
     /// Replay recorded Exchanges against a Stack and compare the responses
     Replay(ReplayArgs),
+    /// Import a recorded HAR into redacted, correlated Exchanges and an import report
+    ImportHar(ImportHarArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportHarArgs {
+    /// HAR file to import
+    #[arg(long, value_name = "FILE")]
+    pub har: PathBuf,
+
+    /// Origin to keep as key=url (repeatable)
+    #[arg(long, value_name = "KEY=URL", required = true)]
+    pub origin: Vec<String>,
+
+    /// Exchange fixture to write; the report goes next to it as `.report.json`
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+
+    /// Keep static assets (.js, .css, images, fonts, .map)
+    #[arg(long)]
+    pub include_static: bool,
+
+    /// Keep only request paths matching this regex
+    #[arg(long, value_name = "RE")]
+    pub include_path: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -66,15 +92,37 @@ pub struct ReplayArgs {
 pub(crate) fn cmd_http(store: &StateStore, command: HttpCommands) -> Result<CommandOutput> {
     match command {
         HttpCommands::Replay(args) => cmd_replay(store, args),
+        HttpCommands::ImportHar(args) => cmd_import_har(args),
     }
 }
 
+fn cmd_import_har(args: ImportHarArgs) -> Result<CommandOutput> {
+    let origins = parse_key_urls("--origin", &args.origin)?;
+    let report = import_har_file(&args.har, origins, args.include_static, args.include_path.as_deref(), &args.out)?;
+    let human = format!(
+        "kept {} Exchange(s), dropped {} static and {} preflight, {} secret placeholder(s), {} unresolved credential(s)
+wrote {} and {}",
+        report.kept,
+        report.dropped_static,
+        report.dropped_preflight,
+        report.placeholders.len(),
+        report.unresolved_credentials.len(),
+        args.out.display(),
+        report_path_for(&args.out).display(),
+    );
+    Ok(CommandOutput::ok(import_summary(&report, &args.out), human))
+}
+
 fn parse_base_urls(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+    parse_key_urls("--base-url", pairs)
+}
+
+fn parse_key_urls(flag: &str, pairs: &[String]) -> Result<BTreeMap<String, String>> {
     pairs
         .iter()
         .map(|pair| match pair.split_once('=') {
             Some((key, url)) if !key.is_empty() && !url.is_empty() => Ok((key.to_string(), url.to_string())),
-            _ => Err(RecastError::SchemaInvalid { message: format!("--base-url expects key=url, got '{pair}'") }),
+            _ => Err(RecastError::SchemaInvalid { message: format!("{flag} expects key=url, got '{pair}'") }),
         })
         .collect()
 }
