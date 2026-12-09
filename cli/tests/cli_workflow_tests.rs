@@ -431,8 +431,7 @@ fn cli_global_flags_workspace_json_errors_and_check_trust_exit_codes() {
     assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
 
     // A baseline that changes between two runs is reported as baseline_unstable (exit 2).
-    fs::write(ws.path().join("baseline.golden"), "stale
-").unwrap();
+    fs::write(ws.path().join("baseline.golden"), "stale\n").unwrap();
     fs::write(ws.path().join("counter.txt"), "0").unwrap();
     store
         .mutate_atomically(|snap| {
@@ -455,8 +454,7 @@ fn cli_global_flags_workspace_json_errors_and_check_trust_exit_codes() {
         "baseline_unstable"
     );
     assert_eq!(store.load_slice("s1").unwrap().consecutive_check_failures, 0);
-    fs::write(ws.path().join("baseline.golden"), "ok
-").unwrap();
+    fs::write(ws.path().join("baseline.golden"), "ok\n").unwrap();
     store
         .mutate_atomically(|snap| {
             let s1 = snap.slices.get_mut("s1").unwrap();
