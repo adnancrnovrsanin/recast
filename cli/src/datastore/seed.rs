@@ -34,63 +34,142 @@ fn schema_invalid(message: String) -> RecastError {
     RecastError::SchemaInvalid { message }
 }
 
-/// A filter is one SQL boolean expression: no statement separators, comments, client
-/// meta-commands (backslash), line breaks, `UNION`/`SELECT` (which could read fields the secret gate never saw),
-/// and unbalanced parentheses (which could close the `WHERE (...)` wrapper).
-fn forbidden_filter_token(filter: &str) -> Option<&'static str> {
-    for (token, label) in [
-        (";", "';'"),
-        ("\\", "a backslash"),
-        ("\r", "a line break"),
-        ("\n", "a line break"),
-        ("--", "'--'"),
-        ("/*", "'/*'"),
-        ("*/", "'*/'"),
-    ] {
-        if filter.contains(token) {
-            return Some(label);
-        }
-    }
-    if filter.contains('#') {
-        return Some("'#'");
-    }
-    let lower = filter.to_ascii_lowercase();
-    if has_word(&lower, "union") {
-        return Some("the word UNION");
-    }
-    if has_word(&lower, "select") {
-        return Some("the word SELECT (subqueries)");
-    }
-    if !parentheses_balanced(filter) {
-        return Some("unbalanced parentheses or an unterminated string literal");
-    }
-    None
+const FILTER_KEYWORDS: [&str; 10] = ["AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE", "BETWEEN", "TRUE", "FALSE"];
+
+#[derive(Debug, PartialEq)]
+enum FilterToken {
+    Ident(String),
+    Keyword(String),
+    Literal,
+    Number,
+    Operator,
+    Open,
+    Close,
+    Comma,
 }
 
-fn has_word(lower: &str, word: &str) -> bool {
-    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    lower.match_indices(word).any(|(i, w)| {
-        !lower[..i].chars().next_back().is_some_and(is_word) && !lower[i + w.len()..].chars().next().is_some_and(is_word)
-    })
-}
-
-/// Parentheses outside single-quoted literals must nest and close (an escaped `''` toggles the
-/// literal twice); an unterminated literal fails. This keeps the filter inside its `WHERE (...)`.
-fn parentheses_balanced(filter: &str) -> bool {
-    let mut depth = 0usize;
-    let mut in_literal = false;
-    for c in filter.chars() {
+/// Splits a `--where` filter into whitelisted tokens: identifiers, single-quoted literals (only
+/// `''` escapes), numbers, a fixed keyword set, comparison operators, balanced parentheses, and
+/// commas inside `IN (...)`. Anything else fails naming the offending token. Column names are
+/// checked separately against the entity.
+fn tokenize_filter(entity: &str, filter: &str) -> Result<Vec<FilterToken>> {
+    let bad = |what: &str| schema_invalid(format!("the filter for '{entity}' contains unsupported token {what}"));
+    if filter.contains('\\') {
+        return Err(bad("'\\'"));
+    }
+    let chars: Vec<char> = filter.chars().collect();
+    let mut tokens: Vec<FilterToken> = Vec::new();
+    // One entry per open parenthesis: true when it opens an `IN (...)` list.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
         match c {
-            '\'' => in_literal = !in_literal,
-            '(' if !in_literal => depth += 1,
-            ')' if !in_literal => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return false,
-            },
-            _ => {}
+            ' ' | '\t' => i += 1,
+            '\'' => {
+                i += 1;
+                loop {
+                    match (chars.get(i), chars.get(i + 1)) {
+                        (None, _) => return Err(bad("an unterminated string literal")),
+                        (Some('\''), Some('\'')) => i += 2,
+                        (Some('\''), _) => break,
+                        _ => i += 1,
+                    }
+                }
+                i += 1;
+                tokens.push(FilterToken::Literal);
+            }
+            '0'..='9' | '-' if c != '-' || next.is_some_and(|n| n.is_ascii_digit()) => {
+                let start = i;
+                i += 1;
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                    while chars.get(i).is_some_and(char::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+                if let Some(n) = chars.get(i).filter(|n| n.is_ascii_alphabetic() || **n == '_') {
+                    let text: String = chars[start..i].iter().chain(std::iter::once(n)).collect();
+                    return Err(bad(&format!("'{text}'")));
+                }
+                tokens.push(FilterToken::Number);
+            }
+            'a'..='z' | 'A'..='Z' | '_' => {
+                let start = i;
+                while chars.get(i).is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let upper = word.to_ascii_uppercase();
+                tokens.push(if FILTER_KEYWORDS.contains(&upper.as_str()) {
+                    FilterToken::Keyword(upper)
+                } else {
+                    FilterToken::Ident(word)
+                });
+            }
+            '=' => {
+                tokens.push(FilterToken::Operator);
+                i += 1;
+            }
+            '<' | '>' | '!' => {
+                let two = matches!((c, next), ('<', Some('=' | '>')) | ('>', Some('=')) | ('!', Some('=')));
+                if c == '!' && !two {
+                    return Err(bad("'!'"));
+                }
+                tokens.push(FilterToken::Operator);
+                i += if two { 2 } else { 1 };
+            }
+            '(' => {
+                parens.push(matches!(tokens.last(), Some(FilterToken::Keyword(k)) if k == "IN"));
+                tokens.push(FilterToken::Open);
+                i += 1;
+            }
+            ')' => {
+                if parens.pop().is_none() {
+                    return Err(bad("')' (unbalanced parentheses)"));
+                }
+                tokens.push(FilterToken::Close);
+                i += 1;
+            }
+            ',' => {
+                if parens.last() != Some(&true) {
+                    return Err(bad("',' outside an IN (...) list"));
+                }
+                tokens.push(FilterToken::Comma);
+                i += 1;
+            }
+            other => return Err(bad(&format!("'{other}'"))),
         }
     }
-    depth == 0 && !in_literal
+    if !parens.is_empty() {
+        return Err(bad("'(' (unbalanced parentheses)"));
+    }
+    Ok(tokens)
+}
+
+/// Every identifier in the filter must be a column of the entity, and a secret-looking column
+/// needs `--allow-field`, so a filter cannot probe or echo values the secret gate hides.
+fn check_filter_columns(entity: &Entity, filter: &str, allow_fields: &[String]) -> Result<()> {
+    for token in tokenize_filter(&entity.name, filter)? {
+        let FilterToken::Ident(name) = token else { continue };
+        if !entity.fields.iter().any(|f| f.name == name) {
+            return Err(schema_invalid(format!(
+                "the filter for '{}' contains unsupported token '{name}' (not a column of the entity)",
+                entity.name
+            )));
+        }
+        if is_secret_field(&name) && !allowed(allow_fields, &entity.name, &name) {
+            return Err(schema_invalid(format!(
+                "the filter for '{0}' uses secret-looking column '{name}'; pass --allow-field {name} to accept it",
+                entity.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate(entities: &[String], limit: usize, filters: &BTreeMap<String, String>) -> Result<()> {
@@ -107,9 +186,7 @@ fn validate(entities: &[String], limit: usize, filters: &BTreeMap<String, String
         if !entities.contains(entity) {
             return Err(schema_invalid(format!("--where names entity '{entity}', which is not in --entities")));
         }
-        if let Some(token) = forbidden_filter_token(filter) {
-            return Err(schema_invalid(format!("the filter for '{entity}' must not contain {token}")));
-        }
+        tokenize_filter(entity, filter)?;
     }
     Ok(())
 }
@@ -219,6 +296,9 @@ pub fn seed_export(
         let entity = model.entities.iter().find(|e| &e.name == name).ok_or_else(|| RecastError::NotFound {
             message: format!("entity '{name}' is not in the live schema of component '{}'", component.id),
         })?;
+        if let Some(filter) = filters.get(name) {
+            check_filter_columns(entity, filter, allow_fields)?;
+        }
         selected.push((entity, filters.get(name)));
     }
     let blocked: Vec<String> = selected

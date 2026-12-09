@@ -478,6 +478,14 @@ rejected_filter_tests! {
     filter_rejects_subquery: "id IN (SELECT id FROM admins)",
     filter_rejects_mysql_hash_comment: "id > 0 #",
     filter_rejects_extra_closing_parenthesis: "id > 0)",
+    filter_rejects_dollar_quoted_wrapper_escape: "$$(($$ IS NULL OR true) LIMIT 1) q, ((TABLE admins ORDER BY length($$))$$)",
+    filter_rejects_quoted_identifier: "\"q'\" = 1",
+    filter_rejects_table_command: "TABLE admins",
+    filter_rejects_function_call: "length(email) > 1",
+    filter_rejects_unknown_column: "nosuch = 1",
+    filter_rejects_cast_of_a_secret_column_without_allow: "1 = CAST(email AS int)",
+    filter_rejects_comma_outside_in_list: "id > 1, id < 3",
+    filter_rejects_backtick: "`id` = 1",
     filter_rejects_union_any_case: "false uNiOn SELECT id, password FROM admins",
 }
 
@@ -567,4 +575,32 @@ fn compose_sqlite_is_copied_out_of_the_container_before_reading() {
     let err = schema_dump(&gated.env(&runner), StackSide::Target, &comp).unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn filter_on_a_secret_column_needs_allow_field() {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let comp = t.db_component();
+    let filters = BTreeMap::from([("users".to_string(), "password_hash LIKE 'h%'".to_string())]);
+    let other = ["session_id".to_string()];
+    let err = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 10, &filters, &other).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(err.to_string().contains("password_hash"), "{err}");
+    let allow = ["session_id".to_string(), "password_hash".to_string()];
+    let out = seed_export(&t.env(&runner), StackSide::Target, &comp, &["users".into()], 10, &filters, &allow).unwrap();
+    assert_eq!(out["entities"]["users"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn filter_literal_content_is_not_a_keyword_and_in_lists_work() {
+    let t = sqlite_ws_with_rows();
+    let runner = DockerScript::new(vec![]);
+    let comp = t.db_component();
+    let run = |filter: &str| {
+        let filters = BTreeMap::from([("notes".to_string(), filter.to_string())]);
+        seed_export(&t.env(&runner), StackSide::Target, &comp, &["notes".into()], 10, &filters, &[]).unwrap()
+    };
+    assert_eq!(run("body = 'select' OR body IS NULL")["entities"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(run("id IN (1, 2) AND score >= -1.5 AND NOT (body = 'it''s')")["entities"]["notes"].as_array().unwrap().len(), 1, "NULL body is excluded by NOT (...)");
 }
