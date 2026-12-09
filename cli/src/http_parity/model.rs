@@ -293,8 +293,12 @@ fn validate_exchange(path: &Path, ex: &Exchange) -> Result<()> {
 }
 
 pub fn load_exchange_file(path: &Path) -> Result<ExchangeFile> {
-    let text = std::fs::read_to_string(path)?;
-    let file: ExchangeFile = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+    parse_exchange_file(path, &std::fs::read_to_string(path)?)
+}
+
+/// `load_exchange_file` for text already read from `path` (named in errors only).
+pub fn parse_exchange_file(path: &Path, text: &str) -> Result<ExchangeFile> {
+    let file: ExchangeFile = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     if file.schema_version != 1 {
         return Err(invalid(path, format!("unsupported schema_version {}", file.schema_version)));
     }

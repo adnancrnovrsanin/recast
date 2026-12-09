@@ -324,6 +324,24 @@ fn check_add_defaults_the_id_and_keeps_each_check_in_its_own_directory() {
 }
 
 #[test]
+fn check_add_can_refresh_a_golden_from_the_checks_own_fixture() {
+    let t = http_ws(TrustLevel::Trusted);
+    write_exchanges(&t.ws.join("pool/orders.json"), 3);
+    assert_eq!(t.recast(&["http", "check-add", "s1", "--exchanges", "pool/orders.json", "--id", "chk-http-1"]).0, 0);
+    let dir = t.ws.join(".recast/slices/s1/checks/chk-http-1");
+    let (fixture, golden) = (fs::read(dir.join("exchanges.json")).unwrap(), fs::read(dir.join("baseline.golden")).unwrap());
+    fs::write(dir.join("baseline.golden"), "stale\n").unwrap();
+    let own = ".recast/slices/s1/checks/chk-http-1/exchanges.json";
+    let (c, _, e) = t.recast(&["http", "check-add", "s1", "--exchanges", own, "--id", "chk-http-1"]);
+    assert_eq!(c, 0, "{e}");
+    let after = fs::read(dir.join("exchanges.json")).unwrap();
+    assert!(!after.is_empty());
+    assert_eq!(after, fixture);
+    assert_eq!(fs::read(dir.join("baseline.golden")).unwrap(), golden);
+    assert_eq!(t.slice().checks.len(), 1);
+}
+
+#[test]
 fn check_add_refuses_unresolved_secrets_and_weak_under_strict() {
     let t = http_ws(TrustLevel::Trusted);
     write_exchanges_with_secret(&t.ws.join("pool/a.json"), "NOT_SET_ANYWHERE");

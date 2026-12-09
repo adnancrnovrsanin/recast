@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::http_parity::import::{import_har_file, import_human, import_summary};
-use crate::http_parity::model::{load_exchange_file, ExchangeFile, Matcher};
+use crate::http_parity::model::{load_exchange_file, parse_exchange_file, ExchangeFile, Matcher};
 use crate::http_parity::probe::{volatile_across, VolatileField};
 use crate::http_parity::replay::{
     check_references, format_transcript, replay, transcript_lines, unresolved_secrets, ExchangeResult, ReplayOptions,
@@ -227,7 +227,17 @@ fn cmd_check_add(store: &StateStore, args: HttpCheckAddArgs) -> Result<CommandOu
     if let Some(id) = &args.id {
         validate_safe_id(id)?;
     }
-    let file = load_exchange_file(&args.exchanges)?;
+    // Read once: the fixture is parsed, replayed for the golden, and stored from these same bytes.
+    // (The source may be the check directory's own copy, which must not be copied onto itself.)
+    let fixture_bytes = std::fs::read(&args.exchanges)?;
+    let fixture_text = String::from_utf8(fixture_bytes.clone()).map_err(|e| RecastError::SchemaInvalid {
+        message: format!("{}: not valid UTF-8: {e}", args.exchanges.display()),
+    })?;
+    let file = parse_exchange_file(&args.exchanges, &fixture_text)?;
+    let seed_bytes = match args.exchanges.parent().map(|p| p.join("seed.json")).filter(|p| p.is_file()) {
+        Some(seed) => Some(std::fs::read(seed)?),
+        None => None,
+    };
     let secrets = WorkspaceSecrets::new(store.root());
     let missing = unresolved_secrets(&file, &secrets);
     if !missing.is_empty() {
@@ -297,9 +307,9 @@ fn cmd_check_add(store: &StateStore, args: HttpCheckAddArgs) -> Result<CommandOu
     store.mutate_atomically(|snap| {
         workflow_engine::add_slice_check(&mut snap.slices, &args.slice, spec.clone())?;
         std::fs::create_dir_all(&dir)?;
-        std::fs::copy(&args.exchanges, dir.join("exchanges.json"))?;
-        if let Some(seed) = args.exchanges.parent().map(|p| p.join("seed.json")).filter(|p| p.is_file()) {
-            std::fs::copy(seed, dir.join("seed.json"))?;
+        std::fs::write(dir.join("exchanges.json"), &fixture_bytes)?;
+        if let Some(seed) = &seed_bytes {
+            std::fs::write(dir.join("seed.json"), seed)?;
         }
         if let Some(text) = &golden {
             std::fs::write(dir.join("baseline.golden"), text)?;
