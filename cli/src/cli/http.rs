@@ -1,11 +1,12 @@
-//! `recast http` subcommands: `replay`, `import-har`, `probe`, `check-add`.
+//! `recast http` subcommands: `replay`, `import-har`, `probe`, `check-add`, `record`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
+use crate::bridge_host::{BridgeHost, BridgeResponse};
 use crate::check_runner::OsCommandRunner;
 use crate::error::{RecastError, Result};
 use crate::http_parity::import::{import_har_file, import_human, import_summary};
@@ -17,16 +18,17 @@ use crate::http_parity::replay::{
 use crate::http_parity::secrets::WorkspaceSecrets;
 use crate::schema::project::TrustLevel;
 use crate::schema::slice::{CheckKind, CheckSpec};
-use crate::schema::stack::{ResetStrategy, StackSide};
+use crate::schema::stack::{ResetStrategy, StackConfig, StackSide};
 use crate::schema::validate_safe_id;
 use crate::stacks::health::UreqHealthProbe;
 use crate::stacks::process::OsProcessLauncher;
-use crate::stacks::{stack_reset, unhealthy_log_path, StackEnv};
+use crate::stacks::{free_port, stack_reset, unhealthy_log_path, StackEnv};
 use crate::state_store::StateStore;
 use crate::trust_guard::{self, confirmation_from_process, TrustAction};
 use crate::workflow_engine;
 
 use super::stacks::{side_of, SideArg};
+use super::workspace::{register_evidence_bytes, resolve_home_dir};
 use super::CommandOutput;
 
 #[derive(Debug, Subcommand)]
@@ -39,6 +41,43 @@ pub enum HttpCommands {
     Probe(ProbeArgs),
     /// Add a Parity Check that replays Exchanges against the Candidate and the Target baseline
     CheckAdd(HttpCheckAddArgs),
+    /// Record a session against the Target Stack (browser or reverse proxy) and import it
+    Record(RecordArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum RecordMode {
+    /// A headed Chromium window recording a HAR until it is closed
+    Browser,
+    /// One reverse proxy per origin; point your client at the printed ports
+    Proxy,
+}
+
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// Stack to record against (only `target`)
+    #[arg(long, value_enum)]
+    pub side: SideArg,
+
+    #[arg(long, value_enum, default_value = "browser")]
+    pub mode: RecordMode,
+
+    /// Session name; the Exchanges go to `.recast/exchanges/<name>.json` (default `session-<yyyymmdd-hhmmss>`)
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Proxy mode: seconds every reverse proxy stays up
+    #[arg(long, default_value_t = 300)]
+    pub duration_secs: u64,
+
+    /// Origin to record (default: `app` in browser mode, every origin in proxy mode)
+    #[arg(long, value_name = "KEY")]
+    pub origin_key: Option<String>,
+
+    /// Confirm dynamic Target execution under the `prompt` Trust Level
+    #[arg(long)]
+    pub confirm_target_exec: bool,
 }
 
 #[derive(Debug, Args)]
@@ -160,6 +199,7 @@ pub(crate) fn cmd_http(store: &StateStore, command: HttpCommands) -> Result<Comm
         HttpCommands::ImportHar(args) => cmd_import_har(args),
         HttpCommands::Probe(args) => cmd_probe(store, args),
         HttpCommands::CheckAdd(args) => cmd_check_add(store, args),
+        HttpCommands::Record(args) => cmd_record(store, args),
     }
 }
 
@@ -188,6 +228,13 @@ fn replay_on_target(env: &StackEnv, file: &ExchangeFile) -> Result<Vec<ExchangeR
     }
 }
 
+/// Replays `file` `runs` times, each against a freshly reset Target Stack, and lists what differed.
+fn probe_runs(env: &StackEnv, file: &ExchangeFile, runs: u32) -> Result<Vec<VolatileField>> {
+    let results = (0..runs).map(|_| replay_on_target(env, file)).collect::<Result<Vec<_>>>()?;
+    let slices: Vec<&[ExchangeResult]> = results.iter().map(Vec::as_slice).collect();
+    Ok(volatile_across(&slices))
+}
+
 fn cmd_probe(store: &StateStore, args: ProbeArgs) -> Result<CommandOutput> {
     if args.runs < 2 {
         return Err(RecastError::SchemaInvalid { message: "--runs must be at least 2".to_string() });
@@ -197,11 +244,7 @@ fn cmd_probe(store: &StateStore, args: ProbeArgs) -> Result<CommandOutput> {
     }
     let file = load_exchange_file(&args.exchanges)?;
     check_references(&file, &WorkspaceSecrets::new(store.root()))?;
-    let runs = with_env(store, args.confirm_target_exec, |env| {
-        (0..args.runs).map(|_| replay_on_target(env, &file)).collect::<Result<Vec<_>>>()
-    })?;
-    let slices: Vec<&[ExchangeResult]> = runs.iter().map(Vec::as_slice).collect();
-    let volatile = volatile_across(&slices);
+    let volatile = with_env(store, args.confirm_target_exec, |env| probe_runs(env, &file, args.runs))?;
     let human = if volatile.is_empty() {
         format!("No differences across {} runs.", args.runs)
     } else {
@@ -510,4 +553,220 @@ fn cmd_replay(store: &StateStore, args: ReplayArgs) -> Result<CommandOutput> {
     }
     let failed = transport.is_some() || results.iter().any(|r| !r.mismatches.is_empty());
     finish(&args, report, i32::from(failed))
+}
+
+/// Seconds a browser session may stay open before the bridge closes it and flushes the HAR.
+const BROWSER_RECORD_SECS: u64 = 3600;
+/// Runs of the probe that follows an import.
+const RECORD_PROBE_RUNS: u32 = 2;
+
+/// One HAR a bridge left in the `Vault`.
+struct Capture {
+    /// The origin a proxy recorded; `None` for a browser session, which covers every origin.
+    origin: Option<(String, String)>,
+    har_vault_path: String,
+    entry_count: u64,
+    timed_out: bool,
+}
+
+fn capture_from(origin: Option<(String, String)>, resp: &BridgeResponse) -> Result<Capture> {
+    let har_vault_path = resp.summary["har_vault_path"].as_str().map(str::to_string).ok_or_else(|| RecastError::ToolError {
+        tool: "http record".to_string(),
+        message: "the bridge did not report a har_vault_path".to_string(),
+    })?;
+    Ok(Capture {
+        origin,
+        har_vault_path,
+        entry_count: resp.summary["entry_count"].as_u64().unwrap_or(0),
+        timed_out: resp.summary["timed_out"].as_bool().unwrap_or(false),
+    })
+}
+
+/// The `(key, url)` pairs to record: `--origin-key`, else `app` (browser) or every origin (proxy).
+fn record_targets(config: &StackConfig, args: &RecordArgs) -> Result<Vec<(String, String)>> {
+    let known = || config.origins.keys().cloned().collect::<Vec<_>>().join(", ");
+    let wanted = match (&args.origin_key, args.mode) {
+        (Some(key), _) => Some(key.as_str()),
+        (None, RecordMode::Browser) => Some("app"),
+        (None, RecordMode::Proxy) => None,
+    };
+    match wanted {
+        Some(key) => {
+            let url = config.origins.get(key).ok_or_else(|| RecastError::SchemaInvalid {
+                message: format!("origin '{key}' is not an origin of the target Stack (known: {}); pass --origin-key", known()),
+            })?;
+            Ok(vec![(key.to_string(), url.clone())])
+        }
+        None if config.origins.is_empty() => {
+            Err(RecastError::SchemaInvalid { message: "the target Stack has no origins to record".to_string() })
+        }
+        None => Ok(config.origins.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+    }
+}
+
+fn capture_browser(host: &BridgeHost, store: &StateStore, url: &str) -> Result<Vec<Capture>> {
+    let resp = host.invoke_one_shot(
+        &OsCommandRunner,
+        "recast_bridges.web_cdp",
+        "har_record",
+        json!({"url": url, "timeout_secs": BROWSER_RECORD_SECS, "headless": false}),
+        &store.vault_dir(),
+        BROWSER_RECORD_SECS + 60,
+    )?;
+    Ok(vec![capture_from(None, &resp)?])
+}
+
+/// One reverse proxy per origin, each on its own free port, all running at once for `duration_secs`.
+fn capture_proxies(host: &BridgeHost, store: &StateStore, targets: &[(String, String)], duration_secs: u64) -> Result<Vec<Capture>> {
+    let mut ports: Vec<u16> = Vec::new();
+    for _ in targets {
+        // The port is released again before the bridge binds it, so make sure no two proxies are given the same one.
+        let port = loop {
+            let port = free_port(None)?;
+            if !ports.contains(&port) {
+                break port;
+            }
+        };
+        ports.push(port);
+    }
+    for ((_, url), port) in targets.iter().zip(&ports) {
+        eprintln!("Point your client at http://127.0.0.1:{port} for {url}");
+    }
+    let vault = store.vault_dir();
+    let results: Vec<Result<BridgeResponse>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .zip(&ports)
+            .map(|((_, url), port)| {
+                let vault = &vault;
+                scope.spawn(move || {
+                    host.invoke_one_shot(
+                        &OsCommandRunner,
+                        "recast_bridges.web_proxy",
+                        "record",
+                        json!({"mode": format!("reverse:{url}"), "listen_port": port, "timeout_secs": duration_secs}),
+                        vault,
+                        duration_secs + 30,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("a proxy bridge thread panicked")).collect()
+    });
+    targets.iter().zip(results).map(|(target, resp)| capture_from(Some(target.clone()), &resp?)).collect()
+}
+
+/// Replays the imported pool twice against the Target Stack. `Ok(None)` when there is nothing to replay.
+fn probe_pool(env: &StackEnv, pool: &Path) -> Result<Option<Vec<VolatileField>>> {
+    let file = load_exchange_file(pool)?;
+    if file.exchanges.is_empty() {
+        return Ok(None);
+    }
+    check_references(&file, &WorkspaceSecrets::new(env.store.root()))?;
+    probe_runs(env, &file, RECORD_PROBE_RUNS).map(Some)
+}
+
+/// Registers the HAR as Evidence, imports it into `.recast/exchanges/<stem>.json`, then probes it.
+fn import_capture(env: &StackEnv, capture: &Capture, stem: &str, origins: BTreeMap<String, String>) -> Result<(Value, Vec<String>)> {
+    let store = env.store;
+    let har_path = store.validate_vault_path(&capture.har_vault_path)?;
+    let evidence = register_evidence_bytes(
+        store,
+        "web_har",
+        "session.har",
+        &std::fs::read(&har_path)?,
+        "har_capture",
+        &format!("HAR recording of the Target ({} entries)", capture.entry_count),
+    )?;
+    let pool_rel = format!(".recast/exchanges/{stem}.json");
+    let pool = store.root().join(&pool_rel);
+    let report = import_har_file(&har_path, origins, false, None, &pool)?;
+    let mut lines = vec![import_human(&report, &pool)];
+
+    let probe_rel = format!(".recast/exchanges/{stem}.probe.json");
+    let (volatile, probe_file, probe_error) = match probe_pool(env, &pool) {
+        Ok(Some(volatile)) => {
+            let doc = json!({"runs": RECORD_PROBE_RUNS, "volatile": volatile});
+            std::fs::write(store.root().join(&probe_rel), serde_json::to_string_pretty(&doc)?)?;
+            lines.push(if volatile.is_empty() {
+                format!("no volatile locations across {RECORD_PROBE_RUNS} runs")
+            } else {
+                volatile.iter().map(|f| format!("volatile {}: {}", f.exchange, f.location)).collect::<Vec<_>>().join("\n")
+            });
+            (volatile, Some(probe_rel), None)
+        }
+        Ok(None) => (Vec::new(), None, None),
+        // The recording is already stored; a failed probe must not lose it.
+        Err(e) => {
+            lines.push(format!("warning: probe skipped: {e}"));
+            (Vec::new(), None, Some(e.to_string()))
+        }
+    };
+    let origin = capture.origin.as_ref().map(|(key, _)| key.clone());
+    let json = json!({
+        "origin": origin,
+        "evidence": evidence.id,
+        "har": capture.har_vault_path,
+        "entry_count": capture.entry_count,
+        "timed_out": capture.timed_out,
+        "exchanges": pool_rel,
+        "report": format!(".recast/exchanges/{stem}.report.json"),
+        "probe": probe_file,
+        "probe_error": probe_error,
+        "kept": report.kept,
+        "placeholders": report.placeholders,
+        "unresolved_credentials": report.unresolved_credentials,
+        "weak": report.weak,
+        "volatile": volatile,
+    });
+    Ok((json, lines))
+}
+
+fn cmd_record(store: &StateStore, args: RecordArgs) -> Result<CommandOutput> {
+    if side_of(args.side) != StackSide::Target {
+        return Err(RecastError::SchemaInvalid { message: "http record records the Target Stack: pass --side target".to_string() });
+    }
+    if args.duration_secs == 0 {
+        return Err(RecastError::SchemaInvalid { message: "--duration-secs must be at least 1".to_string() });
+    }
+    let name = match &args.name {
+        Some(name) => {
+            validate_safe_id(name)?;
+            name.clone()
+        }
+        None => format!("session-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")),
+    };
+    let mode = match args.mode {
+        RecordMode::Browser => "browser",
+        RecordMode::Proxy => "proxy",
+    };
+    with_env(store, args.confirm_target_exec, |env| {
+        // Recording runs Target code: the gate comes before the reset and before any bridge process.
+        let config = crate::stacks::resolve(env, StackSide::Target, "http record", true)?;
+        let targets = record_targets(config, &args)?;
+        let host = BridgeHost::discover(&resolve_home_dir()?, None)?;
+        stack_reset(env, StackSide::Target)?;
+
+        let captures = match args.mode {
+            RecordMode::Browser => capture_browser(&host, store, &targets[0].1)?,
+            RecordMode::Proxy => capture_proxies(&host, store, &targets, args.duration_secs)?,
+        };
+        let mut recordings = Vec::new();
+        let mut lines = Vec::new();
+        for capture in &captures {
+            // Several proxies write one pool each, each imported with only its own origin.
+            let (stem, origins) = match &capture.origin {
+                Some((key, url)) if captures.len() > 1 => {
+                    validate_safe_id(key)?;
+                    (format!("{name}-{key}"), BTreeMap::from([(key.clone(), url.clone())]))
+                }
+                Some((key, url)) => (name.clone(), BTreeMap::from([(key.clone(), url.clone())])),
+                None => (name.clone(), config.origins.clone()),
+            };
+            let (json, mut human) = import_capture(env, capture, &stem, origins)?;
+            recordings.push(json);
+            lines.append(&mut human);
+        }
+        Ok(CommandOutput::ok(json!({"ok": true, "name": name, "mode": mode, "recordings": recordings}), lines.join("\n")))
+    })
 }

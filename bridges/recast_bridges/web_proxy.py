@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -249,6 +250,12 @@ def _resolve_mitmdump_bin(mitmdump_bin: str) -> str | None:
     return shutil.which(mitmdump_bin)
 
 
+def _allocate_free_port(host: str) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
 def record_proxy_session(
     params: dict[str, Any],
     vault_dir: Path,
@@ -263,6 +270,12 @@ def record_proxy_session(
     listen_port = int(params.get("listen_port", 8080))
     if listen_port < 0 or listen_port > 65535:
         raise BridgeError("invalid_params", "'listen_port' must be between 0 and 65535")
+    if listen_port == 0:
+        listen_port = _allocate_free_port(listen_host)
+
+    mode = str(params.get("mode") or "regular")
+    if mode != "regular" and not mode.startswith("reverse:"):
+        raise BridgeError("invalid_params", "'mode' must be 'regular' or 'reverse:<url>'")
 
     mitmdump_bin = str(params.get("mitmdump_bin") or "mitmdump")
     resolved_mitmdump = _resolve_mitmdump_bin(mitmdump_bin)
@@ -288,6 +301,8 @@ def record_proxy_session(
             "--set",
             f"hardump={har_path}",
         ]
+        if mode != "regular":
+            cmd.extend(["--mode", mode])
         exec_runner = runner if runner is not None else _default_mitmdump_runner
         timed_out = bool(exec_runner(cmd, har_path, timeout_secs))
         if not har_path.is_file():

@@ -230,3 +230,38 @@ def test_record_proxy_session_resolves_mitmdump_sibling_to_sys_executable(
     assert seen_cmds and seen_cmds[0][0] == str(fake_mitmdump)
 
 
+def test_reverse_mode_and_auto_port(tmp_path):
+    seen = {}
+
+    def runner(cmd, har_path, timeout):
+        seen["cmd"] = cmd
+        har_path.write_text('{"log":{"entries":[]}}')
+        return False
+
+    out = web_proxy.record_proxy_session(
+        {"mode": "reverse:http://127.0.0.1:41000", "listen_port": 0, "timeout_secs": 1}, tmp_path, runner=runner
+    )
+    assert "--mode" in seen["cmd"] and "reverse:http://127.0.0.1:41000" in seen["cmd"]
+    assert out["summary"]["listen_port"] > 0
+    assert seen["cmd"][seen["cmd"].index("--listen-port") + 1] == str(out["summary"]["listen_port"])
+
+
+def test_regular_mode_adds_no_mode_flag(tmp_path):
+    seen = {}
+
+    def runner(cmd, har_path, timeout):
+        seen["cmd"] = cmd
+        har_path.write_text('{"log":{"entries":[]}}')
+        return False
+
+    web_proxy.record_proxy_session({"listen_port": 8123, "timeout_secs": 1}, tmp_path, runner=runner)
+    assert "--mode" not in seen["cmd"]
+
+
+def test_unknown_mode_is_rejected(tmp_path):
+    import pytest
+    from recast_bridges.common import BridgeError
+
+    with pytest.raises(BridgeError) as exc:
+        web_proxy.record_proxy_session({"mode": "socks5", "timeout_secs": 1}, tmp_path, runner=lambda *a: False)
+    assert exc.value.error_code == "invalid_params"

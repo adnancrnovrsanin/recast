@@ -6,6 +6,10 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import pytest
+
+from recast_bridges import web_cdp
+from recast_bridges.common import BridgeError
 from recast_bridges.web_cdp import inspect_page
 
 
@@ -553,3 +557,94 @@ def test_electron_cdp_playwright_connect_and_param_validation(tmp_path: Path, mo
     with pytest.raises(BridgeError) as bad_exc:
         handle_action("electron_cdp", {}, vault)
     assert bad_exc.value.error_code == "invalid_params"
+
+
+class FakePlaywright:
+    """Stands in for `sync_playwright()`: records the context kwargs and writes the HAR on `context.close()`."""
+
+    def __init__(self, har_text: str, wait_error: Exception | None = None) -> None:
+        self.har_text = har_text
+        self.wait_error = wait_error
+        self.context_kwargs: dict = {}
+        self.visited: list[str] = []
+        self.launch_kwargs: dict = {}
+        outer = self
+
+        class Page:
+            def goto(self, url, **_kw):
+                outer.visited.append(url)
+
+            def wait_for_event(self, event, timeout=None):
+                if outer.wait_error is not None:
+                    raise outer.wait_error
+
+        class Context:
+            def __init__(self, kwargs):
+                self.kwargs = kwargs
+
+            def new_page(self):
+                return Page()
+
+            def close(self):
+                Path(self.kwargs["record_har_path"]).write_text(outer.har_text, encoding="utf-8")
+
+        class Browser:
+            def new_context(self, **kwargs):
+                outer.context_kwargs = kwargs
+                return Context(kwargs)
+
+            def close(self):
+                pass
+
+        class Chromium:
+            def launch(self, **kwargs):
+                outer.launch_kwargs = kwargs
+                return Browser()
+
+        self.chromium = Chromium()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def test_har_record_saves_har_and_reports_entries(tmp_path, monkeypatch):
+    fake = FakePlaywright(har_text='{"log":{"entries":[{"request":{}},{"request":{}}]}}')
+    monkeypatch.setattr(web_cdp, "_sync_playwright", lambda: fake)
+    out = web_cdp.handle_action("har_record", {"url": "http://127.0.0.1:41000", "timeout_secs": 1}, tmp_path)
+    assert out["summary"]["entry_count"] == 2
+    assert fake.context_kwargs["record_har_content"] == "embed"
+    assert out["summary"]["har_vault_path"].endswith("session.har")
+    assert out["summary"]["timed_out"] is False
+    assert fake.launch_kwargs == {"headless": False}
+    assert fake.visited == ["http://127.0.0.1:41000"]
+    assert out["vault_artifacts"][0]["kind"] == "har_capture"
+
+
+def test_har_record_reports_a_timeout_and_still_saves_the_har(tmp_path, monkeypatch):
+    class TimeoutError(Exception):  # Playwright's own class is also named TimeoutError
+        pass
+
+    fake = FakePlaywright(har_text='{"log":{"entries":[]}}', wait_error=TimeoutError("Timeout 1000ms exceeded"))
+    monkeypatch.setattr(web_cdp, "_sync_playwright", lambda: fake)
+    out = web_cdp.handle_action("har_record", {"url": "https://example.test/", "timeout_secs": 1, "headless": True}, tmp_path)
+    assert out["summary"]["timed_out"] is True
+    assert fake.launch_kwargs == {"headless": True}
+
+
+def test_har_record_rejects_non_http_url(tmp_path):
+    with pytest.raises(BridgeError) as exc:
+        web_cdp.handle_action("har_record", {"url": "file:///etc/passwd"}, tmp_path)
+    assert exc.value.error_code == "invalid_params"
+
+
+def test_har_record_without_playwright_is_missing_dependency(tmp_path, monkeypatch):
+    def missing():
+        raise ImportError("No module named playwright")
+
+    monkeypatch.setattr(web_cdp, "_sync_playwright", missing)
+    with pytest.raises(BridgeError) as exc:
+        web_cdp.handle_action("har_record", {"url": "http://127.0.0.1:41000"}, tmp_path)
+    assert exc.value.error_code == "missing_dependency"

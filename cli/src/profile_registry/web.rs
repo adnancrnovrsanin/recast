@@ -27,6 +27,7 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "tshark_capture",
     "har_to_exchanges",
     "rea_har_inspect",
+    "har_record",
 ];
 
 /// `har_to_exchanges`: the `recast http import-har` parameters as JSON (`har`, `origins`, `out`,
@@ -95,6 +96,31 @@ impl ProfileAdapter for WebAdapter {
                     ctx.runner,
                     "recast_bridges.web_cdp",
                     "inspect",
+                    params,
+                    ctx.vault_dir,
+                    timeout,
+                )?;
+                Ok(serde_json::to_value(resp)?)
+            }
+            "har_record" => {
+                let mut map = ensure_object_params(params, action)?;
+                if !map.contains_key("url") {
+                    map.insert("url".to_string(), Value::String(ctx.project.target.location.clone()));
+                }
+                let params = Value::Object(map);
+                authorize_dynamic_action(
+                    ctx,
+                    "har_record",
+                    "record live web traffic in a browser via web_cdp",
+                    params.get("url").and_then(|v| v.as_str()),
+                )?;
+                let bridge_host = require_bridge_host(ctx, action)?;
+                // The bridge waits up to `timeout_secs` (default one hour) for the page to close.
+                let timeout = extract_timeout_secs(&params, 3600, 60);
+                let resp = bridge_host.invoke_one_shot(
+                    ctx.runner,
+                    "recast_bridges.web_cdp",
+                    "har_record",
                     params,
                     ctx.vault_dir,
                     timeout,
@@ -274,5 +300,46 @@ mod tests {
             .unwrap();
         assert_eq!(har_res["ok"], true);
         assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn har_record_is_a_trust_gated_web_action_that_runs_the_web_cdp_bridge() {
+        let dir = TempDir::new().unwrap();
+        let host = BridgeHost { python_exe: PathBuf::from("python") };
+        let runner = RecordingRunner::new();
+        let adapter = WebAdapter;
+        assert!(adapter.supported_actions().contains(&"har_record"));
+        let project = ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::LegacyPort,
+            TrustLevel::Prompt,
+            "web",
+            "web",
+            "web",
+            "http://127.0.0.1:8080",
+        );
+        let probe = OsToolProbe;
+        let vault = dir.path().join(".recast/vault");
+        let ctx = |confirmation| ActionContext {
+            project: &project,
+            workspace_root: dir.path(),
+            vault_dir: &vault,
+            bridge_host: Some(&host),
+            runner: &runner,
+            confirmation,
+            probe: &probe,
+            home_dir: None,
+        };
+        let denied = adapter.execute("har_record", json!({}), &ctx(Confirmation::None)).unwrap_err();
+        assert_eq!(denied.exit_code(), 2);
+        assert!(runner.calls.lock().unwrap().is_empty(), "the gate runs before any process");
+
+        adapter.execute("har_record", json!({"timeout_secs": 90}), &ctx(Confirmation::ExplicitFlag)).unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls[0].args, ["-m", "recast_bridges.web_cdp"]);
+        assert_eq!(calls[0].timeout_secs, 150);
+        let payload: serde_json::Value = serde_json::from_slice(calls[0].stdin.as_ref().unwrap()).unwrap();
+        assert_eq!(payload["action"], "har_record");
+        assert_eq!(payload["params"]["url"], "http://127.0.0.1:8080");
     }
 }

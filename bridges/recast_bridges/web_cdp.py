@@ -883,9 +883,109 @@ def inspect_electron_cdp(params: dict[str, Any], vault_dir: Path) -> dict[str, A
     }
 
 
+def _sync_playwright() -> Any:
+    """The single lazy import seam for Playwright; returns the `sync_playwright()` context manager."""
+    from playwright.sync_api import sync_playwright
+
+    return sync_playwright()
+
+
+DEFAULT_HAR_RECORD_TIMEOUT_SECS = 3600.0
+
+
+def _launch_chromium(pw: Any, headless: bool) -> Any:
+    try:
+        return pw.chromium.launch(headless=headless)
+    except BridgeError:
+        raise
+    except Exception as exc:
+        msg = str(exc)
+        lower = msg.lower()
+        if any(
+            needle in lower
+            for needle in (
+                "executable doesn't exist",
+                "playwright install",
+                "browser has not been found",
+                "failed to launch",
+            )
+        ):
+            raise BridgeError(
+                "missing_dependency",
+                f"playwright chromium browser is unavailable; run 'python -m playwright install chromium': {msg}",
+            ) from exc
+        raise BridgeError("navigation_failed", f"playwright launch failed: {msg}") from exc
+
+
+def record_har_session(params: dict[str, Any], vault_dir: Path) -> dict[str, Any]:
+    """Open `url` in Chromium with HAR recording and wait for the page to close or the timeout."""
+    url = _validate_url(params.get("url"))
+    timeout_secs = _parse_positive_float(params, "timeout_secs", DEFAULT_HAR_RECORD_TIMEOUT_SECS)
+    headless = bool(params.get("headless", False))
+    try:
+        playwright_cm = _sync_playwright()
+    except ImportError as exc:
+        raise BridgeError(
+            "missing_dependency",
+            "playwright is required for har_record; install with pip install playwright",
+        ) from exc
+
+    timed_out = False
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        har_path = Path(tmp_dir) / "session.har"
+        with playwright_cm as pw:
+            browser = _launch_chromium(pw, headless)
+            try:
+                context = browser.new_context(record_har_path=str(har_path), record_har_content="embed")
+                try:
+                    page = context.new_page()
+                    page.goto(url)
+                    page.wait_for_event("close", timeout=int(timeout_secs * 1000))
+                except BridgeError:
+                    raise
+                except Exception as exc:
+                    if type(exc).__name__ == "TimeoutError":
+                        timed_out = True
+                    elif "closed" not in str(exc).lower():
+                        raise BridgeError("navigation_failed", f"har_record failed: {exc}") from exc
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+        if not har_path.is_file():
+            raise BridgeError("har_record_failed", "the browser session produced no HAR file")
+        har_bytes = har_path.read_bytes()
+
+    try:
+        har_doc = json.loads(har_bytes.decode("utf-8"))
+        entries = har_doc["log"]["entries"]
+        if not isinstance(entries, list):
+            raise TypeError("entries is not a list")
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise BridgeError("invalid_har", f"recorded HAR is not a valid HAR document: {exc}") from exc
+
+    artifact = save_vault_artifact(Path(vault_dir), "web_har", "session.har", har_bytes, "har_capture")
+    return {
+        "summary": {
+            "har_vault_path": artifact["vault_path"],
+            "entry_count": len(entries),
+            "timed_out": timed_out,
+        },
+        "vault_artifacts": [artifact],
+    }
+
+
 def handle_action(action: str, params: dict[str, Any], vault_dir: Path) -> dict[str, Any]:
     if action in {"inspect", "inspect_page", "web_cdp"}:
         return inspect_page(params, vault_dir)
+    if action == "har_record":
+        return record_har_session(params, vault_dir)
     if action == "electron_cdp":
         return inspect_electron_cdp(params, vault_dir)
     raise BridgeError("unknown_action", f"unsupported web_cdp action: {action}")
