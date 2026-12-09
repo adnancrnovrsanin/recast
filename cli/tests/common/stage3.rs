@@ -35,11 +35,28 @@ pub struct DockerScript {
     queue: Mutex<VecDeque<CommandOutput>>,
     calls: Mutex<Vec<Vec<String>>>,
     requests: Mutex<Vec<CommandRequest>>,
+    cp_text: Option<String>,
+}
+
+/// `service:/path` (a container reference) as opposed to a host path (`C:\...` has its colon at 1).
+fn is_container_ref(text: &str) -> bool {
+    text.find(':').is_some_and(|i| i != 1)
 }
 
 impl DockerScript {
     pub fn new(outputs: Vec<CommandOutput>) -> Self {
-        Self { queue: Mutex::new(outputs.into()), calls: Mutex::new(Vec::new()), requests: Mutex::new(Vec::new()) }
+        Self {
+            queue: Mutex::new(outputs.into()),
+            calls: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+            cp_text: None,
+        }
+    }
+
+    /// Makes any `cp <container>:<path> <host>` call write `text` to `<host>`.
+    pub fn on_cp_write(mut self, text: &str) -> Self {
+        self.cp_text = Some(text.to_string());
+        self
     }
 
     /// The args (without the program) of every call so far.
@@ -79,6 +96,13 @@ impl CommandRunner for DockerScript {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput> {
         self.calls.lock().unwrap().push(req.args.clone());
         self.requests.lock().unwrap().push(req.clone());
+        if let (Some(text), Some(i)) = (&self.cp_text, req.args.iter().position(|a| a == "cp")) {
+            if let (Some(from), Some(to)) = (req.args.get(i + 1), req.args.get(i + 2)) {
+                if is_container_ref(from) && !is_container_ref(to) {
+                    fs::write(to, text).unwrap();
+                }
+            }
+        }
         self.queue
             .lock()
             .unwrap()
@@ -229,10 +253,15 @@ fn db_workspace(trust: TrustLevel, component: impl FnOnce(&Path) -> ComponentRec
 
 /// A `compose` Stack whose `db` Component is Postgres; its Compose env file holds the password sentinel.
 pub fn compose_ws_with_db(trust: TrustLevel) -> DbWs {
+    compose_ws_with_engine(trust, "postgres")
+}
+
+/// Like `compose_ws_with_db`, with the `db` Component on `engine`.
+pub fn compose_ws_with_engine(trust: TrustLevel, engine: &str) -> DbWs {
     let mut stack = base_stack(StackKind::Compose);
     stack.compose_files = vec!["c.yaml".into()];
     stack.project_name = Some("recast-t-abc123".into());
-    let mut ws = db_workspace(trust, |_| datastore_component("postgres", None), Some(stack));
+    let mut ws = db_workspace(trust, |_| datastore_component(engine, None), Some(stack));
     let env_file = ws.ws.join(".recast").join("compose.env");
     fs::write(&env_file, "POSTGRES_PASSWORD=SENTINEL_9F3A\n").unwrap();
     for side in [StackSide::Target, StackSide::Candidate] {
@@ -260,4 +289,44 @@ pub fn sqlite_ws() -> DbWs {
         |ws| datastore_component("sqlite", Some(&ws.join("app.db").to_string_lossy())),
         None,
     )
+}
+
+/// `compose_ws_with_db` with `reset: restore` and the given Snapshot name on both Stacks.
+pub fn compose_ws_with_db_reset_restore(trust: TrustLevel, snapshot: Option<&str>) -> DbWs {
+    let mut ws = compose_ws_with_db(trust);
+    for config in [ws.project.stacks.target.as_mut(), ws.project.stacks.candidate.as_mut()].into_iter().flatten() {
+        config.reset = ResetStrategy::Restore;
+        config.snapshot = snapshot.map(String::from);
+    }
+    ws
+}
+
+/// A `command` Stack whose `db` Component is the real SQLite file `app.db` in the workspace.
+pub fn command_ws_with_sqlite(trust: TrustLevel) -> DbWs {
+    let mut stack = base_stack(StackKind::Command);
+    stack.start = vec!["serve".into()];
+    let mut ws = db_workspace(trust, |ws| datastore_component("sqlite", Some(&ws.join("app.db").to_string_lossy())), Some(stack));
+    ws.component.origin.kind = OriginKind::SourceDir;
+    ws.component.origin.source_dir = Some(".".into());
+    ws.component.origin.compose_service = None;
+    ws.store.save_components(&ComponentsDoc { schema_version: 1, components: vec![ws.component.clone()] }).unwrap();
+    ws
+}
+
+/// Writes `.recast/cache/snapshots/<name>/` with a manifest and a placeholder file for the `db` Component.
+pub fn write_snapshot(ws: &Path, name: &str, engine: &str) {
+    let dir = ws.join(".recast/cache/snapshots").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let file = match engine {
+        "postgres" => "db.dump",
+        "mysql" => "db.sql",
+        _ => "db.db",
+    };
+    fs::write(dir.join(file), "snapshot-bytes").unwrap();
+    let manifest = serde_json::json!({
+        "name": name,
+        "created_at": "2026-12-09T00:00:00Z",
+        "entries": [{"component": "db", "engine": engine, "file": file, "sha256": "x"}],
+    });
+    fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
 }

@@ -14,7 +14,7 @@ use crate::stacks::health::UreqHealthProbe;
 use crate::stacks::process::OsProcessLauncher;
 use crate::stacks::{
     free_port, generate_target_override, project_name, stack_down, stack_logs, stack_reset, stack_seed,
-    stack_status, stack_up, GenerateInput, StackEnv,
+    snapshot_restore, snapshot_take_for, stack_status, stack_up, GenerateInput, SnapshotSource, StackEnv,
 };
 use crate::state_store::StateStore;
 use crate::trust_guard::confirmation_from_process;
@@ -40,6 +40,47 @@ pub enum StackCommands {
     Reset(StackOpArgs),
     /// Run a Stack's seed command
     Seed(StackOpArgs),
+    /// Take a Snapshot of the Target's datastores into `.recast/cache/snapshots/`
+    Snapshot(StackSnapshotArgs),
+    /// Load a Snapshot into a Stack's datastores
+    Restore(StackRestoreArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct StackSnapshotArgs {
+    /// Snapshots are taken from the Target side only
+    #[arg(value_parser = ["target"])]
+    pub side: String,
+
+    /// Snapshot name (a safe identifier)
+    #[arg(long)]
+    pub name: String,
+
+    /// `stack`, `dump:<file>`, or `running:<project>` (arrives in Phase B)
+    #[arg(long, value_name = "SOURCE")]
+    pub from: String,
+
+    /// Limit the Snapshot to one datastore Component (needed with `dump:<file>` and several)
+    #[arg(long, value_name = "ID")]
+    pub component: Option<String>,
+
+    /// Consent to reading data from a running or attached project
+    #[arg(long)]
+    pub consent_data: bool,
+
+    /// Confirm dynamic Target execution under the `prompt` Trust Level
+    #[arg(long)]
+    pub confirm_target_exec: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StackRestoreArgs {
+    #[command(flatten)]
+    pub op: StackOpArgs,
+
+    /// Name of the Snapshot to load
+    #[arg(long, value_name = "NAME")]
+    pub snapshot: String,
 }
 
 #[derive(Debug, Args)]
@@ -119,6 +160,10 @@ pub struct StackSetArgs {
     #[arg(long, value_enum)]
     pub reset: Option<ResetArg>,
 
+    /// Snapshot `reset: restore` loads
+    #[arg(long, value_name = "NAME")]
+    pub snapshot: Option<String>,
+
     /// Borrowed Component ID (repeatable)
     #[arg(long, value_name = "ID")]
     pub borrowed: Vec<String>,
@@ -187,7 +232,7 @@ fn base_config(args: &StackSetArgs, side: StackSide, root: &std::path::Path, kin
         managed: true,
         origins: BTreeMap::new(),
         reset: strategy(args.reset),
-        snapshot: None,
+        snapshot: args.snapshot.clone(),
         seed,
         wait_timeout_secs: 180,
         compose_files: Vec::new(),
@@ -397,6 +442,19 @@ fn with_env<T>(
     f(&env, side_of(args.side))
 }
 
+fn parse_snapshot_source(from: &str) -> Result<SnapshotSource> {
+    match from.split_once(':') {
+        None if from == "stack" => Ok(SnapshotSource::Stack),
+        Some(("dump", file)) if !file.is_empty() => Ok(SnapshotSource::DumpFile(PathBuf::from(file))),
+        Some(("running", _)) => Err(RecastError::GateBlocked {
+            message: "attaching to running projects arrives in Phase B".to_string(),
+        }),
+        _ => Err(RecastError::SchemaInvalid {
+            message: format!("--from expects stack, dump:<file>, or running:<project>, got '{from}'"),
+        }),
+    }
+}
+
 fn done(side: StackSide, op: &str) -> CommandOutput {
     CommandOutput::ok(json!({"ok": true, "side": side.as_str(), "op": op}), format!("{} Stack {op}: done.", side.as_str()))
 }
@@ -436,6 +494,23 @@ pub(crate) fn cmd_stack(store: &StateStore, command: StackCommands) -> Result<Co
         StackCommands::Seed(args) => with_env(store, &args, |env, side| {
             stack_seed(env, side)?;
             Ok(done(side, "seed"))
+        }),
+        StackCommands::Snapshot(args) => {
+            let source = parse_snapshot_source(&args.from)?;
+            let op = StackOpArgs { side: SideArg::Target, confirm_target_exec: args.confirm_target_exec };
+            with_env(store, &op, |env, _| {
+                let manifest =
+                    snapshot_take_for(env, &args.name, source, args.consent_data, args.component.as_deref())?;
+                let human = format!("Snapshot '{}' stored in .recast/cache/snapshots/{}/", args.name, args.name);
+                Ok(CommandOutput::ok(json!({"ok": true, "snapshot": manifest}), human))
+            })
+        }
+        StackCommands::Restore(args) => with_env(store, &args.op, |env, side| {
+            snapshot_restore(env, side, &args.snapshot)?;
+            Ok(CommandOutput::ok(
+                json!({"ok": true, "side": side.as_str(), "op": "restore", "snapshot": args.snapshot}),
+                format!("{} Stack restored from Snapshot '{}'.", side.as_str(), args.snapshot),
+            ))
         }),
     }
 }

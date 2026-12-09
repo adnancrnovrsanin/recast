@@ -245,6 +245,7 @@ fn base_args() -> StackSetArgs {
         seed_component: None,
         seed_cmd: vec![],
         reset: None,
+        snapshot: None,
         borrowed: vec![],
         cwd: None,
         health_url: None,

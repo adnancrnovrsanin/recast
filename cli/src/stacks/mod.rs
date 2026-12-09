@@ -5,6 +5,7 @@ pub mod compose_stack;
 pub mod generate;
 pub mod health;
 pub mod process;
+pub mod snapshot;
 pub mod yaml;
 
 use serde_json::Value;
@@ -12,7 +13,7 @@ use serde_json::Value;
 use crate::check_runner::CommandRunner;
 use crate::error::{RecastError, Result};
 use crate::schema::project::ProjectConfig;
-use crate::schema::stack::{StackConfig, StackKind, StackSide};
+use crate::schema::stack::{ResetStrategy, StackConfig, StackKind, StackSide};
 use crate::state_store::StateStore;
 use crate::trust_guard::{self, Confirmation, TrustAction};
 
@@ -20,6 +21,7 @@ pub use generate::{
     free_port, generate_target_override, project_name, ExternalEnv, GenerateInput, GeneratedOverride,
 };
 pub use compose_stack::{compose_invocation, StackOp};
+pub use snapshot::{snapshot_restore, snapshot_take, snapshot_take_for, SnapshotSource};
 use health::HealthProbe;
 use process::ProcessLauncher;
 
@@ -90,6 +92,12 @@ pub fn stack_logs(env: &StackEnv, side: StackSide) -> Result<String> {
 
 pub fn stack_reset(env: &StackEnv, side: StackSide) -> Result<()> {
     let config = resolve(env, side, "reset", true)?;
+    if config.reset == ResetStrategy::Restore {
+        let name = config.snapshot.as_deref().ok_or_else(|| RecastError::GateBlocked {
+            message: "reset: restore needs --snapshot; run recast stack set ... --snapshot <name>".to_string(),
+        })?;
+        return snapshot_restore(env, side, name);
+    }
     match config.kind {
         StackKind::Command => command_stack::reset(env, side, config),
         StackKind::Compose => compose_stack::reset(env, side, config),

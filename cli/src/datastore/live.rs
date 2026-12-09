@@ -451,7 +451,7 @@ pub(crate) struct Live<'a> {
     link: Link<'a>,
 }
 
-fn sqlite_path(env: &StackEnv, component: &ComponentRecord) -> Result<PathBuf> {
+pub(crate) fn sqlite_path(env: &StackEnv, component: &ComponentRecord) -> Result<PathBuf> {
     let path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).ok_or_else(|| RecastError::SchemaInvalid {
         message: format!("component '{0}' has no SQLite path; run recast component set {0} --sqlite-path <file>", component.id),
     })?;
@@ -463,10 +463,14 @@ fn sqlite_path(env: &StackEnv, component: &ComponentRecord) -> Result<PathBuf> {
 /// path: the file is copied out through `compose_cp` (Trust-gated like any dump) into
 /// `.recast/cache/sqlite/<component>-<side>.db`. Command Stacks, source origins, and workspaces
 /// without a Stack read the host path directly.
+/// True when the SQLite file of `component` lives in a container of the Compose Stack on `side`.
+pub(crate) fn sqlite_on_compose(env: &StackEnv, side: StackSide, component: &ComponentRecord) -> bool {
+    env.project.stacks.get(side).is_some_and(|c| c.kind == StackKind::Compose)
+        && component.origin.kind != OriginKind::SourceDir
+}
+
 fn sqlite_file_for(env: &StackEnv, side: StackSide, component: &ComponentRecord, op: &str) -> Result<PathBuf> {
-    let on_compose = env.project.stacks.get(side).is_some_and(|c| c.kind == StackKind::Compose)
-        && component.origin.kind != OriginKind::SourceDir;
-    if !on_compose {
+    if !sqlite_on_compose(env, side, component) {
         return sqlite_path(env, component);
     }
     let container_path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).ok_or_else(|| {
@@ -508,9 +512,9 @@ fn tool_failure(tool: &str, what: &str, out: &CommandOutput, secrets: &[String])
     }
 }
 
-const PG_PRELUDE: &str = r#"if [ -z "${POSTGRES_USER:-}" ] && [ -n "${POSTGRES_USER_FILE:-}" ]; then POSTGRES_USER="$(cat "$POSTGRES_USER_FILE")"; fi; if [ -z "${POSTGRES_DB:-}" ] && [ -n "${POSTGRES_DB_FILE:-}" ]; then POSTGRES_DB="$(cat "$POSTGRES_DB_FILE")"; fi; U="${POSTGRES_USER:-postgres}"; D="${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"; "#;
+pub(crate) const PG_PRELUDE: &str = r#"if [ -z "${POSTGRES_USER:-}" ] && [ -n "${POSTGRES_USER_FILE:-}" ]; then POSTGRES_USER="$(cat "$POSTGRES_USER_FILE")"; fi; if [ -z "${POSTGRES_DB:-}" ] && [ -n "${POSTGRES_DB_FILE:-}" ]; then POSTGRES_DB="$(cat "$POSTGRES_DB_FILE")"; fi; U="${POSTGRES_USER:-postgres}"; D="${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"; "#;
 
-const MYSQL_PRELUDE: &str = r#"U="${MYSQL_USER:-${MARIADB_USER:-root}}"; DB="${MYSQL_DATABASE:-${MARIADB_DATABASE:-}}"; PW="${MYSQL_PASSWORD:-${MARIADB_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"; if [ -z "$PW" ]; then PWF="${MYSQL_PASSWORD_FILE:-${MARIADB_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}}"; if [ -n "$PWF" ]; then PW="$(cat "$PWF")"; fi; fi; export MYSQL_PWD="$PW"; if [ -z "$DB" ]; then echo "no MYSQL_DATABASE or MARIADB_DATABASE is set in the container" >&2; exit 2; fi; "#;
+pub(crate) const MYSQL_PRELUDE: &str = r#"U="${MYSQL_USER:-${MARIADB_USER:-root}}"; DB="${MYSQL_DATABASE:-${MARIADB_DATABASE:-}}"; PW="${MYSQL_PASSWORD:-${MARIADB_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"; if [ -z "$PW" ]; then PWF="${MYSQL_PASSWORD_FILE:-${MARIADB_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}}"; if [ -n "$PWF" ]; then PW="$(cat "$PWF")"; fi; fi; export MYSQL_PWD="$PW"; if [ -z "$DB" ]; then echo "no MYSQL_DATABASE or MARIADB_DATABASE is set in the container" >&2; exit 2; fi; "#;
 
 fn container_script(engine: Engine, dump: bool) -> String {
     match (engine, dump) {
