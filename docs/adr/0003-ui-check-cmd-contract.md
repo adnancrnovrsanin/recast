@@ -13,5 +13,5 @@ Recast does not embed a vision model or screenshot critic. Instead, a project op
 
 ## Consequences
 
-- Lucy's future two-layer UI vision gate can be developed and tested in the `lucy` repository against a frozen version 1 contract with zero code coupling to Recast.
+- Lucy's two-layer UI vision gate (`skills/look/scripts/look-compare.mjs`, Lucy ADR-0028) implements this frozen version 1 contract in the `lucy` repository with zero code coupling to Recast.
 - Tool errors (`exit 2`) stay distinct from parity mismatches (`exit 1`) so broken credentials or missing model providers never trigger a false Builder retry loop or a check-failure escalation.

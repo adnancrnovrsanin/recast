@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bridge_host::BridgeHost;
-use crate::check_runner::{run_slice_checks, OsCommandRunner};
+use crate::check_runner::{run_slice_checks, OsCommandRunner, SingleCheckReport};
 use crate::error::{RecastError, Result};
 use crate::profile_registry::{ActionContext, ProfileRegistry};
 use crate::schema::ledger::{Claim, ClaimStatus};
@@ -15,6 +15,7 @@ use crate::schema::slice::{
     CheckKind, CheckSpec, Decision, DecisionKind, RouteTarget, SliceRecord, SliceStatus,
     UiCheckBlock, Viewport,
 };
+use crate::schema::ui_check::FindingSeverity;
 use crate::schema::{now_rfc3339, validate_safe_id, validate_schema_version, SCHEMA_VERSION};
 use crate::setup_doctor::OsToolProbe;
 use crate::state_store::StateStore;
@@ -265,7 +266,7 @@ pub struct SliceCheckAddArgs {
     #[arg(long = "baseline-cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub baseline_command: Vec<String>,
 
-    /// Repeated candidate check command arguments (alternative to trailing `-- <COMMAND>...`)
+    /// Repeated candidate check command arguments (alternative to trailing `-- <COMMAND>...`; optional candidate capture command for --kind ui)
     #[arg(long = "cmd", allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub cmd_args: Vec<String>,
 
@@ -285,7 +286,7 @@ pub struct SliceCheckAddArgs {
     #[arg(long)]
     pub viewport: Option<String>,
 
-    /// Trailing command and arguments after `--`
+    /// Trailing command and arguments after `--` (optional candidate capture command for --kind ui)
     #[arg(last = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
@@ -726,6 +727,70 @@ fn cmd_slice_check_add(store: &StateStore, args: SliceCheckAddArgs) -> Result<Co
     ))
 }
 
+fn severity_label(severity: FindingSeverity) -> &'static str {
+    match severity {
+        FindingSeverity::Error => "error",
+        FindingSeverity::Warning => "warning",
+        FindingSeverity::Info => "info",
+    }
+}
+
+fn format_check_failure_human(header: String, reports: &[SingleCheckReport]) -> String {
+    let mut lines = vec![header];
+    for report in reports {
+        if report.exit_code == 0 {
+            continue;
+        }
+        if let Some(resp) = &report.ui_response {
+            lines.push(format!("  [ui:{}] {}", report.check_id, resp.summary));
+            for finding in &resp.findings {
+                let mut parts = Vec::new();
+                if let Some(region) = &finding.region {
+                    if !region.trim().is_empty() {
+                        parts.push(format!("region={region}"));
+                    }
+                }
+                if let Some(expected) = &finding.expected {
+                    if !expected.trim().is_empty() {
+                        parts.push(format!("expected={expected}"));
+                    }
+                }
+                if let Some(actual) = &finding.actual {
+                    if !actual.trim().is_empty() {
+                        parts.push(format!("actual={actual}"));
+                    }
+                }
+                if let Some(hint) = &finding.hint {
+                    if !hint.trim().is_empty() {
+                        parts.push(format!("hint={hint}"));
+                    }
+                }
+                if parts.is_empty() {
+                    lines.push(format!(
+                        "    - {} ({})",
+                        finding.id,
+                        severity_label(finding.severity)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "    - {} ({}): {}",
+                        finding.id,
+                        severity_label(finding.severity),
+                        parts.join("; ")
+                    ));
+                }
+            }
+        } else if report.exit_code != 1 {
+            let trimmed = report.stderr.trim();
+            if !trimmed.is_empty() {
+                let detail = trimmed.lines().take(4).collect::<Vec<_>>().join(" | ");
+                lines.push(format!("  [{}] {}", report.check_id, detail));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOutput> {
     validate_safe_id(&args.id)?;
     let now = now_rfc3339();
@@ -772,6 +837,10 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
     let run = run_slice_checks(&OsCommandRunner, &project, &slice, store.root(), confirmation)?;
 
     if run.exit_code != 0 && run.exit_code != 1 {
+        let human = format_check_failure_human(
+            format!("error [tool_error]: {}", run.summary),
+            &run.reports,
+        );
         return Ok(CommandOutput {
             exit_code: 2,
             json: json!({
@@ -781,7 +850,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
                 "exit_code": 2,
                 "check_run": run,
             }),
-            human: format!("error [tool_error]: {}", run.summary),
+            human,
         });
     }
 
@@ -814,6 +883,10 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
             run.summary,
         ))
     } else {
+        let human = format_check_failure_human(
+            format!("error [parity_mismatch]: {}", run.summary),
+            &run.reports,
+        );
         Ok(CommandOutput {
             exit_code: 1,
             json: json!({
@@ -826,7 +899,7 @@ fn cmd_slice_check(store: &StateStore, args: SliceCheckArgs) -> Result<CommandOu
                 "check_run": run,
                 "routed_to": routed_to,
             }),
-            human: format!("error [parity_mismatch]: {}", run.summary),
+            human,
         })
     }
 }

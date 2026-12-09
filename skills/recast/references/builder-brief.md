@@ -21,15 +21,17 @@ Apply Lucy's Tier 2 coding skills through the host's skill mechanism (not hardco
 1. Run `recast slice show <slice-id> --json` to read the `Slice` `Decisions` (`parity`, `improve`, `drop`) and declared `Parity Check` commands (registering new checks via `recast slice check-add <slice-id> --id <check-id> -- <command...>` without modifying locked checks), then read `.recast/slices/<slice-id>/spec.md`.
 2. Apply `tdd` before writing implementation code: write failing tests from the `spec.md` and golden fixtures first, observe them fail, then implement minimal code to pass.
 3. When building or changing a form, data table, or details page, apply `craft`.
-4. When a test or `Parity Check` fails, apply `diagnose` before changing code.
-5. Before finishing, apply `inspect` on your changed files, then apply `verify` by running the full local test suite and reading its fresh output.
+4. When building or changing a web or Electron UI `Slice`, apply `look` to self-check changed flows, console/network errors, and layout before returning for `recast slice check`. Treat `look` as a pre-check only; the independent visual `Parity Check` runs outside your session via `ui_check_cmd` during `recast slice check`.
+5. If a `Slice` declares a `kind: ui` `Parity Check` without a capture command, produce or refresh the declared `candidate_image` PNG from your implementation before finishing. Never copy the Baseline PNG into `candidate_image` (a byte-identical copy fails `candidate-is-baseline`).
+6. When a test or `Parity Check` fails, apply `diagnose` before changing code.
+7. Before finishing, apply `inspect` on your changed files, then apply `verify` by running the full local test suite and reading its fresh output.
 
 ## Completion criterion and report
 
-Done when every `parity` and `improve` `Decision` on the `Slice` is implemented, `drop` items remain omitted, and all local tests pass fresh after the final edit. Do not mark the `Slice` `verified`; the coordinator runs `recast slice check <slice-id>` and `recast slice verify <slice-id>`.
+Done when every `parity` and `improve` `Decision` on the `Slice` is implemented, `drop` items remain omitted, any required `candidate_image` PNG is refreshed, and all local tests pass fresh after the final edit. Do not mark the `Slice` `verified`; the coordinator runs `recast slice check <slice-id>` and `recast slice verify <slice-id>`.
 
 Reply to the coordinator with:
 - `Slice` ID and modified file paths
-- Lucy Tier 2 skills applied (`tdd`, `craft` if UI, `diagnose` if failures occurred, `inspect`, `verify`)
+- Lucy Tier 2 skills applied (`tdd`, `craft` if UI, `look` if web/Electron UI, `diagnose` if failures occurred, `inspect`, `verify`)
 - Exact test commands run and observed pass counts
 - Readiness for `recast slice check <slice-id>`

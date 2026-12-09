@@ -7,6 +7,11 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn run(cwd: &std::path::Path, args: &[&str]) -> (i32, String) {
+    let (code, stdout, _) = run_full(cwd, args);
+    (code, stdout)
+}
+
+fn run_full(cwd: &std::path::Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_recast"))
         .current_dir(cwd)
         .args(args)
@@ -15,6 +20,7 @@ fn run(cwd: &std::path::Path, args: &[&str]) -> (i32, String) {
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into(),
+        String::from_utf8_lossy(&out.stderr).into(),
     )
 }
 
@@ -1009,5 +1015,150 @@ fn cli_rejects_unsafe_ids_with_exit2_path_traversal_across_all_subcommands() {
             "args {args:?} expected path_traversal, got {out}"
         );
     }
+}
+
+#[test]
+fn cli_ui_check_defaults_timeout_to_120_and_surfaces_findings_in_human_output() {
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let stub = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/stub_ui_check/stub_ui_check.py");
+    let target = dir.path().join("app.bin");
+    fs::write(&target, b"dummy").unwrap();
+
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                target.to_str().unwrap(),
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "trusted",
+                "--profile",
+                "web",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    let draft = dir.path().join("recon-draft.json");
+    fs::write(
+        &draft,
+        r#"{"slices":[{"id":"s1","title":"UI Screen","group":"g1","order":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &["recon", "--input", draft.to_str().unwrap(), "--skip-bridges", "--json"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--behavior",
+                "redesign UI",
+                "--kind",
+                "improve",
+                "--no-target-claim",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    fs::create_dir_all(dir.path().join(".recast/slices/s1")).unwrap();
+    fs::write(dir.path().join(".recast/slices/s1/spec.md"), "# UI Screen\n").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+
+    // 1. Default project ui-check timeout is 120s.
+    let (code, cfg_out) = run(
+        dir.path(),
+        &[
+            "project",
+            "ui-check",
+            "--json",
+            "--",
+            py,
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "project ui-check failed: {cfg_out}");
+    let cfg_json: Value = serde_json::from_str(&cfg_out).unwrap();
+    assert_eq!(cfg_json["project"]["ui_check_cmd"]["timeout_secs"], 120);
+
+    // 2. Register --kind ui with an optional capture command and verify mismatch findings appear in human output.
+    let rubric = dir.path().join(".recast/slices/s1/rubric.json");
+    fs::write(&rubric, r#"{"mode":"mismatch"}"#).unwrap();
+    let (code, add_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "check-add",
+            "s1",
+            "--id",
+            "chk-ui",
+            "--kind",
+            "ui",
+            "--baseline-image",
+            "base.png",
+            "--candidate-image",
+            "cand.png",
+            "--rubric",
+            rubric.to_str().unwrap(),
+            "--viewport",
+            "1280x800",
+            "--json",
+            "--",
+            py,
+            "-c",
+            "from pathlib import Path; Path('cand.png').write_text('captured', encoding='utf-8')",
+        ],
+    );
+    assert_eq!(code, 0, "slice check-add failed: {add_out}");
+
+    let (code, _, mismatch_human) = run_full(dir.path(), &["slice", "check", "s1"]);
+    assert_eq!(code, 1, "expected mismatch exit 1: {mismatch_human}");
+    assert!(dir.path().join("cand.png").is_file(), "capture command should have created cand.png");
+    assert!(
+        mismatch_human.contains("[ui:chk-ui] stub ui check mismatch"),
+        "expected UI summary in human output: {mismatch_human}"
+    );
+    assert!(
+        mismatch_human.contains("ui-mismatch-1 (error): region=main; expected=baseline; actual=candidate; hint=align layout"),
+        "expected structured UI finding in human output: {mismatch_human}"
+    );
+
+    // 3. Tool error (exit 2) surfaces stderr details in human output and leaves failure count unchanged.
+    fs::write(&rubric, r#"{"mode":"error"}"#).unwrap();
+    let (code, _, err_human) = run_full(dir.path(), &["slice", "check", "s1"]);
+    assert_eq!(code, 2, "expected tool error exit 2: {err_human}");
+    assert!(
+        err_human.contains("[chk-ui] stub ui check simulated runtime error"),
+        "expected tool stderr in human output: {err_human}"
+    );
+    let (code, show_out) = run(dir.path(), &["slice", "show", "s1", "--json"]);
+    assert_eq!(code, 0);
+    let show_json: Value = serde_json::from_str(&show_out).unwrap();
+    assert_eq!(
+        show_json["slice"]["consecutive_check_failures"], 1,
+        "exit 2 must not increment consecutive_check_failures"
+    );
 }
 

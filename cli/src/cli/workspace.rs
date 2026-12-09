@@ -171,8 +171,8 @@ pub enum ProjectCommands {
 
 #[derive(Debug, Args)]
 pub struct ProjectUiCheckArgs {
-    /// Timeout in seconds for ui_check_cmd
-    #[arg(long, default_value_t = 30)]
+    /// Timeout in seconds for ui_check_cmd (default 120s so vision judges report their own timeout first)
+    #[arg(long, default_value_t = 120)]
     pub timeout_secs: u64,
 
     /// Repeated command arguments (alternative to trailing `-- <COMMAND>...`)

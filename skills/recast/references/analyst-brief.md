@@ -38,14 +38,18 @@ Shared actions available across `Subprofiles`:
 5. If new `Evidence` contradicts a prior `proven` `Claim`, run `recast claim refute <claim-id> --by-slice <slice-id> --evidence <ev-id> --reason "<reason>"` and return immediately so the coordinator resolves the `Escalation` pause.
 6. Write `.recast/slices/<slice-id>/spec.md` and golden input-output fixtures under `.recast/slices/<slice-id>/`.
    - When `Isolation Mode` is `clean-room`, write `spec.md` in technology-neutral prose and golden vectors. Omit all `.recast/vault/` paths, decompiler symbol prefixes (`FUN_`, `DAT_`, `sub_`, `LAB_`), and raw disassembly or decompiler output.
+7. For UI `Slices`, capture a Baseline PNG screenshot (via `ui_tree_screenshot`, `web_cdp`, or `electron_cdp`, obeying `Trust Level` and never live-capturing under `sandbox-only`), ingest it with `recast evidence add`, and author `.recast/slices/<slice-id>/rubric.json` before `Build` following Lucy's `skills/look/references/compare.md` (and `skills/look/references/scenario.md#writing-expectations`):
+   - Set `pixel.max_diff_ratio` (plus optional `threshold` and reasoned `ignore` rectangles for clocks or dynamic regions) on `parity` `Decisions`; omit `pixel.max_diff_ratio` and gate on `expectations` only on `improve` `Decisions`.
+   - Set `full_page: true` only when a full-page web capture may grow taller than the declared `viewport`.
+   - Write each expectation as a screenshot-falsifiable statement describing only visible labels, positions, colors, and counts, with zero code, internal symbol names, or `.recast/vault/` paths.
 
 ## Completion criterion and report
 
-Done when every behavior item in the `Slice` has a `Claim` in the `Ledger`, all raw captures are ingested via `recast evidence add`, and `.recast/slices/<slice-id>/spec.md` obeys `Isolation Mode` rules.
+Done when every behavior item in the `Slice` has a `Claim` in the `Ledger`, all raw captures are ingested via `recast evidence add`, `.recast/slices/<slice-id>/spec.md` obeys `Isolation Mode` rules, and any UI `Slice` has a Baseline PNG and pre-build `rubric.json`.
 
 Reply to the coordinator with:
 - `Slice` ID and status
 - Added or updated `Claim` IDs and statuses
 - `Evidence` IDs and `Vault` paths
-- Path to `spec.md` and any golden fixtures
+- Path to `spec.md`, any golden fixtures, and (for UI `Slices`) Baseline PNG and `rubric.json`
 - Any refuted `Claim` ID or blocker requiring `Escalation`

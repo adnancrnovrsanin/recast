@@ -232,3 +232,106 @@ fn os_command_runner_reaps_timeout_with_sleeping_grandchild_without_hanging() {
         }
     }
 }
+
+#[test]
+fn ui_check_runs_optional_candidate_capture_command_before_ui_check_cmd_and_halts_on_capture_error()
+{
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+
+    let rubric = dir.path().join("rubric.json");
+    fs::write(&rubric, r#"{"expectations":[{"id":"E1","text":"ok"}]}"#).unwrap();
+
+    let ui_script = dir.path().join("verify_fresh.py");
+    fs::write(
+        &ui_script,
+        r#"import json, sys
+from pathlib import Path
+req_path = Path(sys.argv[sys.argv.index("--input") + 1])
+req = json.loads(req_path.read_text(encoding="utf-8"))
+Path("judge_called.txt").write_text("yes", encoding="utf-8")
+cand = Path(req["candidate_image"]).read_text(encoding="utf-8")
+passed = cand == "fresh-capture"
+print(json.dumps({
+    "schema_version": 1,
+    "passed": passed,
+    "summary": "fresh candidate verified" if passed else f"stale candidate: {cand}",
+    "findings": [] if passed else [{"id": "stale", "severity": "error", "actual": cand}],
+}))
+sys.exit(0 if passed else 1)
+"#,
+    )
+    .unwrap();
+
+    fs::write(dir.path().join("cand.png"), "stale-old-data").unwrap();
+
+    let mut proj = ProjectConfig::new(
+        ProjectMode::Migration,
+        IsolationMode::CleanRoom,
+        TrustLevel::Trusted,
+        "web",
+        "web",
+        "url",
+        "http://127.0.0.1:3000",
+    );
+    proj.ui_check_cmd = Some(UiCheckCmdConfig {
+        command: vec![py.into(), ui_script.to_string_lossy().into()],
+        timeout_secs: 15,
+    });
+
+    // 1. Successful capture command updates cand.png before ui_check_cmd executes.
+    let mut s = SliceRecord::planned("s-ui-cap", "g1", 1, vec![]);
+    s.checks = vec![CheckSpec {
+        id: "ui-cap".into(),
+        kind: CheckKind::Ui,
+        command: vec![
+            py.into(),
+            "-c".into(),
+            "from pathlib import Path; Path('cand.png').write_text('fresh-capture', encoding='utf-8')".into(),
+        ],
+        baseline_command: None,
+        fixtures_dir: ".".into(),
+        timeout_secs: 15,
+        ui: Some(UiCheckBlock {
+            baseline_image: "base.png".into(),
+            candidate_image: "cand.png".into(),
+            rubric_path: rubric.to_string_lossy().into(),
+            viewport: Some(Viewport {
+                width: 1280,
+                height: 800,
+            }),
+        }),
+    }];
+    let ok_run = run_slice_checks(&OsCommandRunner, &proj, &s, dir.path(), Confirmation::None).unwrap();
+    assert_eq!(ok_run.exit_code, 0, "expected pass after fresh capture: {ok_run:?}");
+    assert!(dir.path().join("judge_called.txt").is_file());
+
+    // 2. Failing capture command returns exit 2 and skips ui_check_cmd entirely.
+    fs::remove_file(dir.path().join("judge_called.txt")).unwrap();
+    s.checks[0].command = vec![
+        py.into(),
+        "-c".into(),
+        "import sys; sys.stderr.write('browser failed to launch\\n'); sys.exit(1)".into(),
+    ];
+    let err_run =
+        run_slice_checks(&OsCommandRunner, &proj, &s, dir.path(), Confirmation::None).unwrap();
+    assert_eq!(err_run.exit_code, 2, "capture error must return exit 2: {err_run:?}");
+    assert!(
+        !dir.path().join("judge_called.txt").exists(),
+        "ui_check_cmd must not run when candidate capture fails"
+    );
+    assert!(
+        err_run.reports[0]
+            .stderr
+            .contains("UI candidate capture command"),
+        "expected capture diagnostic in stderr: {:?}",
+        err_run.reports[0].stderr
+    );
+    assert!(
+        err_run.reports[0]
+            .stderr
+            .contains("browser failed to launch"),
+        "expected capture stderr preserved: {:?}",
+        err_run.reports[0].stderr
+    );
+}

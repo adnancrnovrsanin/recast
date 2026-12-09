@@ -118,6 +118,51 @@ pub(super) fn run_ui_check(
         }
     };
 
+    if !check.command.is_empty() {
+        let capture_timeout = if check.timeout_secs > 0 {
+            check.timeout_secs
+        } else {
+            60
+        };
+        let capture_req = CommandRequest {
+            program: check.command[0].clone(),
+            args: check.command[1..].to_vec(),
+            cwd: workspace_root.to_path_buf(),
+            timeout_secs: capture_timeout,
+            stdin: None,
+        };
+        match runner.run(&capture_req) {
+            Ok(cap_out) if cap_out.exit_code == 0 => {}
+            Ok(cap_out) => {
+                return Ok(SingleCheckReport {
+                    check_id: check.id.clone(),
+                    kind: check.kind,
+                    exit_code: 2,
+                    baseline_drifted: false,
+                    stdout: cap_out.stdout,
+                    stderr: append_stderr(
+                        &cap_out.stderr,
+                        &format!(
+                            "UI candidate capture command for check '{}' exited with code {}",
+                            check.id, cap_out.exit_code
+                        ),
+                    ),
+                    ui_response: None,
+                });
+            }
+            Err(err) => {
+                return Ok(error_report(
+                    check,
+                    format!(
+                        "UI candidate capture command for check '{}' failed: {err}",
+                        check.id
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+
     let request = UiCheckRequest {
         schema_version: SCHEMA_VERSION,
         slice_id: slice.id.clone(),

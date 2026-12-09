@@ -99,7 +99,7 @@ fn validates_all_four_host_manifests_hooks_and_skills() {
 
     let builder =
         fs::read_to_string(root().join("skills/recast/references/builder-brief.md")).unwrap();
-    for term in ["tdd", "craft", "diagnose", "inspect", "verify", "clean-room"] {
+    for term in ["tdd", "craft", "look", "diagnose", "inspect", "verify", "clean-room", "candidate_image"] {
         assert!(builder.contains(term), "builder brief missing {term}");
     }
     assert!(
@@ -108,10 +108,12 @@ fn validates_all_four_host_manifests_hooks_and_skills() {
     );
 
     let analyst = fs::read_to_string(root().join("skills/recast/references/analyst-brief.md")).unwrap();
-    for term in ["desktop:dotnet", "desktop:java", "desktop:electron", "desktop:pyinstaller", "tshark", "ui_tree", "rea"] {
+    for term in ["desktop:dotnet", "desktop:java", "desktop:electron", "desktop:pyinstaller", "tshark", "ui_tree", "rea", "compare.md", "rubric.json"] {
         assert!(analyst.contains(term), "analyst brief missing {term}");
     }
     assert!(recast_md.contains("--cfr-jar"), "recast skill missing --cfr-jar setup guidance");
+    assert!(recast_md.contains("project ui-check"), "recast skill missing project ui-check guidance");
+    assert!(recast_md.contains("look-compare.mjs"), "recast skill missing look-compare.mjs guidance");
     for term in ["desktop:dotnet", "desktop:java", "desktop:electron", "desktop:pyinstaller", "tshark"] {
         assert!(study_md.contains(term), "recast-study skill missing {term}");
     }

@@ -83,6 +83,21 @@ Install or reference [.opencode-plugin](.opencode-plugin/package.json) in your O
 
 Point Antigravity CLI at this repository root. It reads [plugin.json](plugin.json), [hooks.json](hooks.json), and `skills/`. The hooks dispatch `recast hook session-start --host antigravity` and `recast hook stop --host antigravity`.
 
+## Configure UI Parity Checks (Lucy `look-compare`)
+
+For workspaces with UI `Slices`, register Lucy's `look-compare` command as `ui_check_cmd` (default timeout `120`s so the Judge reports its own `90`s timeout before Recast kills it) and attach `--kind ui` checks to each UI `Slice`:
+
+```powershell
+recast project ui-check -- node "<lucy-checkout>/skills/look/scripts/look-compare.mjs"
+recast slice check-add <slice-id> --id chk-ui --kind ui `
+  --baseline-image .recast/vault/baseline.png `
+  --candidate-image candidate/out/screen.png `
+  --rubric .recast/slices/<slice-id>/rubric.json `
+  --viewport 1280x800 -- node candidate/capture.mjs
+```
+
+The optional trailing `-- <capture-command...>` runs automatically before `ui_check_cmd` on every `recast slice check` so stale Candidate screenshots are never judged. See Lucy's `skills/look/references/compare.md` for Rubric schema and Judge flags (`--judge`, `--model`, `--agy`).
+
 ## Pilot quickstart
 
 Both Stage 1 pilot targets live outside the `recast` git repository. Each `fetch_target.py` script rejects any `--dest` equal to or inside the `recast` repository with exit code `2`.
