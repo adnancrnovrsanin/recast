@@ -265,3 +265,53 @@ def test_unknown_mode_is_rejected(tmp_path):
     with pytest.raises(BridgeError) as exc:
         web_proxy.record_proxy_session({"mode": "socks5", "timeout_secs": 1}, tmp_path, runner=lambda *a: False)
     assert exc.value.error_code == "invalid_params"
+
+
+def test_record_proxy_session_skips_contracts_when_parse_contracts_false(tmp_path: Path):
+    sentinel = "SENTINEL_PROXY_9F3A"
+
+    def fake_runner(cmd: list[str], har_path: Path, timeout_secs: float) -> bool:
+        har_doc = {
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": {
+                            "method": "POST",
+                            "url": "http://127.0.0.1:8080/api/login",
+                            "postData": {"text": json.dumps({"password": sentinel})},
+                        },
+                        "response": {
+                            "status": 200,
+                            "content": {
+                                "mimeType": "application/json",
+                                "text": json.dumps({"accessToken": sentinel}),
+                            },
+                        },
+                    },
+                    {
+                        "request": {"method": "GET", "url": "http://127.0.0.1:8080/api/orders"},
+                        "response": {
+                            "status": 200,
+                            "content": {"mimeType": "application/json", "text": json.dumps({"items": []})},
+                        },
+                    },
+                ],
+            }
+        }
+        har_path.write_text(json.dumps(har_doc), encoding="utf-8")
+        return True
+
+    vault = tmp_path / ".recast/vault"
+    out = record_proxy_session(
+        {"listen_port": 8089, "timeout_secs": 2.0, "parse_contracts": False},
+        vault,
+        runner=fake_runner,
+    )
+    assert out["summary"]["timed_out"] is True
+    assert out["summary"]["entry_count"] == 2
+    assert out["summary"]["har_vault_path"].startswith(".recast/vault/web_har/")
+    assert (tmp_path / out["summary"]["har_vault_path"]).is_file()
+    assert [a["kind"] for a in out["vault_artifacts"]] == ["har_capture"]
+    assert not (vault / "web_fixtures").exists()
+    assert not (vault / "web_contracts").exists()

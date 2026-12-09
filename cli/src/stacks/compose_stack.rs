@@ -1,7 +1,6 @@
 //! `compose` Stacks: Docker Compose projects driven through `DockerCli`.
 
 use std::fs;
-use std::net::TcpListener;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -39,18 +38,8 @@ fn config_of<'a>(env: &StackEnv<'a>, side: StackSide) -> Result<&'a StackConfig>
     })
 }
 
-fn port_free(port: u16) -> bool {
-    match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
-            drop(listener);
-            true
-        }
-        Err(err) => !matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied),
-    }
-}
-
 /// Every `port_map` port, and on the candidate side every published port in its files, must
-/// bind on loopback.
+/// bind on loopback and wildcard interfaces.
 fn check_ports(
     docker: &DockerCli,
     config: &StackConfig,
@@ -63,7 +52,7 @@ fn check_ports(
         let model = docker.compose_config(files, env_file)?;
         ports.extend(model.services.values().flat_map(|s| s.ports.iter().filter_map(|p| p.published)));
     }
-    match ports.into_iter().find(|port| !port_free(*port)) {
+    match ports.into_iter().find(|port| !super::generate::port_free(*port)) {
         Some(port) => Err(RecastError::StackPortConflict {
             message: format!("host port {port} is already in use; free it or re-run recast stack set {}", side.as_str()),
         }),
@@ -254,12 +243,18 @@ pub(super) fn status(env: &StackEnv, side: StackSide) -> Result<Value> {
         .map(|row| {
             json!({
                 "Service": row.get("Service").cloned().unwrap_or(Value::Null),
-                "State": row.get("State").cloned().unwrap_or(Value::Null),
+                "State": row.get("State").or_else(|| row.get("state")).cloned().unwrap_or(Value::Null),
                 "Health": row.get("Health").cloned().unwrap_or(Value::Null),
             })
         })
         .collect();
-    Ok(json!({"ok": true, "side": side.as_str(), "kind": "compose", "services": services}))
+    let running = !services.is_empty()
+        && services.iter().all(|s| {
+            s.get("State")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("running"))
+        });
+    Ok(json!({"ok": true, "side": side.as_str(), "kind": "compose", "running": running, "services": services}))
 }
 
 pub(super) fn logs(env: &StackEnv, side: StackSide) -> Result<String> {

@@ -294,3 +294,50 @@ fn evidence_add_validates_arguments_before_reading_the_file() {
     );
     assert_eq!(c, 1, "{e}");
 }
+
+#[test]
+fn web_component_probe_tools_uses_subprofile_catalog_and_rea_floor() {
+    use recast::profile_registry::ProfileRegistry;
+    use recast::setup_doctor::ToolProbe;
+
+    struct FakeProbe {
+        rea_version: &'static str,
+    }
+    impl ToolProbe for FakeProbe {
+        fn which(&self, bin: &str) -> Option<PathBuf> {
+            match bin {
+                "python" | "python3" | "node" | "rea" => Some(PathBuf::from(format!("/bin/{bin}"))),
+                _ => None,
+            }
+        }
+        fn version_output(&self, bin: &str, _: &[&str]) -> Option<String> {
+            match bin {
+                "rea" => Some(self.rea_version.to_string()),
+                "node" => Some("v22.0.0".to_string()),
+                "python" | "python3" => Some("Python 3.12.0".to_string()),
+                _ => None,
+            }
+        }
+        fn platform(&self) -> &str {
+            "linux"
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let reg = ProfileRegistry::default_registry();
+
+    let old_node_tools = reg.require("web:node").unwrap().probe_tools(&FakeProbe { rea_version: "6.9.0" }, tmp.path()).unwrap();
+    let old_rea = old_node_tools.iter().find(|t| t.name == "rea").expect("web:node must include rea");
+    assert!(old_rea.required, "rea must be required for web:node");
+    assert!(!old_rea.installed, "rea < 7.0.0 must fail the version floor");
+    assert!(!old_node_tools.iter().any(|t| matches!(t.name.as_str(), "playwright" | "mitmdump")));
+
+    let ok_node_tools = reg.require("web:node").unwrap().probe_tools(&FakeProbe { rea_version: "7.0.0" }, tmp.path()).unwrap();
+    let ok_rea = ok_node_tools.iter().find(|t| t.name == "rea").unwrap();
+    assert!(ok_rea.required && ok_rea.installed, "rea >= 7.0.0 must pass for web:node");
+
+    let py_tools = reg.require("web:python").unwrap().probe_tools(&FakeProbe { rea_version: "7.0.0" }, tmp.path()).unwrap();
+    let py_names: Vec<&str> = py_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(!py_names.contains(&"playwright") && !py_names.contains(&"mitmdump"), "{py_names:?}");
+    assert!(!py_names.contains(&"node") && !py_names.contains(&"npm"), "{py_names:?}");
+}

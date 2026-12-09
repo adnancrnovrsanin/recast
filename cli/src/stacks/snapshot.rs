@@ -155,6 +155,21 @@ fn host_only(component: &ComponentRecord, engine: Engine) -> RecastError {
     }
 }
 
+fn compose_sqlite_path(component: &ComponentRecord) -> Result<&str> {
+    component
+        .datastore
+        .as_ref()
+        .and_then(|d| d.path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| RecastError::SchemaInvalid {
+            message: format!(
+                "component '{0}' has no SQLite path; run recast component set {0} --sqlite-path <file>",
+                component.id
+            ),
+        })
+}
+
 /// Dumps one datastore of the managed Stack into `file`.
 fn dump_from_stack(
     env: &StackEnv,
@@ -171,14 +186,7 @@ fn dump_from_stack(
     let service = service_of(component);
     let host = file.to_string_lossy();
     if engine == Engine::Sqlite {
-        let path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).ok_or_else(|| {
-            RecastError::SchemaInvalid {
-                message: format!(
-                    "component '{0}' has no SQLite path; run recast component set {0} --sqlite-path <file>",
-                    component.id
-                ),
-            }
-        })?;
+        let path = compose_sqlite_path(component)?;
         return compose.cp(&format!("{service}:{path}"), &host, "copying the SQLite file out of the container");
     }
     compose.exec(&service, container_dump_script(engine), "snapshot dump")?;
@@ -346,6 +354,8 @@ fn validate_entries<'a>(
         if engine == Engine::Sqlite {
             if !sqlite_on_compose(env, side, component) {
                 sqlite_host_path(env, side, component)?;
+            } else {
+                compose_sqlite_path(component)?;
             }
         } else if on_command {
             return Err(host_only(component, engine));
@@ -364,14 +374,23 @@ fn restore_one(
     file: &Path,
 ) -> Result<()> {
     if engine == Engine::Sqlite && !sqlite_on_compose(env, side, component) {
-        fs::copy(file, sqlite_host_path(env, side, component)?)?;
+        let target = sqlite_host_path(env, side, component)?;
+        fs::copy(file, &target)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = target.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match fs::remove_file(PathBuf::from(sidecar)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
         return Ok(());
     }
     let compose = compose.ok_or_else(|| host_only(component, engine))?;
     let service = service_of(component);
     let host = file.to_string_lossy();
     if engine == Engine::Sqlite {
-        let path = component.datastore.as_ref().and_then(|d| d.path.as_deref()).unwrap_or_default();
+        let path = compose_sqlite_path(component)?;
         return compose.cp(&host, &format!("{service}:{path}"), "copying the SQLite file into the container");
     }
     compose.cp(&host, &format!("{service}:{}", container_file(engine)), "copying the dump into the container")?;

@@ -191,3 +191,26 @@ fn stage3_docs_describe_the_built_behavior() {
         assert!(adr7.contains(term), "ADR 0007 missing {term}");
     }
 }
+
+#[test]
+fn stage3_skill_briefs_match_cli_contracts() {
+    let analyst = read("skills/recast/references/analyst-brief.md");
+    assert!(
+        analyst.contains("recorded HAR") && !analyst.contains("against the contract"),
+        "analyst-brief.md must describe rea_endpoints_compare against a recorded HAR"
+    );
+    let draft = read("skills/recast/references/recon-draft.md");
+    assert!(
+        draft.contains("recorded HAR") && !draft.contains("against the contract"),
+        "recon-draft.md must describe rea_endpoints_compare against a recorded HAR"
+    );
+    assert!(
+        !draft.contains("\"components\": [\"notes-db\"]"),
+        "recon-draft.md desktop SQLite sample must not carry components"
+    );
+    let builder = read("skills/recast/references/builder-brief.md");
+    assert!(
+        !builder.contains("unless you also keep a Snapshot") && builder.contains("--reset recreate"),
+        "builder-brief.md must specify --reset recreate for Candidate Stacks without suggesting Candidate Snapshots"
+    );
+}

@@ -480,7 +480,7 @@ fn cmd_replay(store: &StateStore, args: ReplayArgs) -> Result<CommandOutput> {
     }
     // An invalid fixture must never reset a Stack or send a request.
     check_references(&file, &WorkspaceSecrets::new(store.root()))?;
-    let project = store.load_project().ok();
+    let project = if store.exists() { Some(store.load_project()?) } else { None };
     let trust = project.as_ref().map_or(TrustLevel::Prompt, |p| p.target.trust);
     let confirmation = confirmation_from_process(args.confirm_target_exec);
 
@@ -651,7 +651,12 @@ fn capture_proxies(host: &BridgeHost, store: &StateStore, targets: &[(String, St
                         &OsCommandRunner,
                         "recast_bridges.web_proxy",
                         "record",
-                        json!({"mode": format!("reverse:{url}"), "listen_port": port, "timeout_secs": duration_secs}),
+                        json!({
+                            "mode": format!("reverse:{url}"),
+                            "listen_port": port,
+                            "timeout_secs": duration_secs,
+                            "parse_contracts": false,
+                        }),
                         vault,
                         duration_secs + 30,
                     )

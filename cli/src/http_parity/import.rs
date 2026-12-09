@@ -697,7 +697,14 @@ fn build_work(k: &Kept<'_>) -> Result<Work> {
         if lower.starts_with(':') || lower.starts_with("sec-") || NOISE_HEADERS.contains(&lower.as_str()) {
             continue;
         }
-        headers.entry(lower).and_modify(|v: &mut String| *v = format!("{v}, {value}")).or_insert(value);
+        let sep = if lower == "cookie" { "; " } else { ", " };
+        headers
+            .entry(lower)
+            .and_modify(|v: &mut String| {
+                v.push_str(sep);
+                v.push_str(&value);
+            })
+            .or_insert(value);
     }
     // The URL is the one source whose encoding is known. `queryString` is only a fallback: Chrome
     // keeps it percent-encoded, Firefox already decoded it, so decoding it again corrupts `c++`.

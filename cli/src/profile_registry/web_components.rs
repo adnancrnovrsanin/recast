@@ -88,16 +88,7 @@ impl ProfileAdapter for WebComponentAdapter {
     }
 
     fn probe_tools(&self, probe: &dyn ToolProbe, home_dir: &Path) -> Result<Vec<ToolStatus>> {
-        let mut tools = run_doctor("web", probe, home_dir)?.tools;
-        if self.key == "web:node" {
-            tools.extend(
-                run_doctor("desktop:native", probe, home_dir)?
-                    .tools
-                    .into_iter()
-                    .filter(|t| t.name == "rea"),
-            );
-        }
-        Ok(tools)
+        Ok(run_doctor(self.key, probe, home_dir)?.tools)
     }
 
     fn triage(&self, ctx: &ActionContext<'_>) -> Result<TriageResult> {

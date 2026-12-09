@@ -23,6 +23,7 @@ struct FakeLauncher {
     killed: Mutex<Vec<u32>>,
     log_text: Option<String>,
     fail_kill: bool,
+    no_identity: bool,
 }
 
 impl FakeLauncher {
@@ -49,7 +50,7 @@ impl ProcessLauncher for FakeLauncher {
     }
 
     fn identity(&self, pid: u32) -> Option<String> {
-        self.is_alive(pid).then(|| format!("fake-start-{pid}"))
+        (!self.no_identity && self.is_alive(pid)).then(|| format!("fake-start-{pid}"))
     }
 
     fn kill_tree(&self, pid: u32) -> Result<()> {
@@ -273,6 +274,21 @@ fn stale_runtime_file_naming_a_dead_pid_is_cleared_by_down() {
     stack_down(&env, StackSide::Target, false).unwrap();
     assert!(launcher.killed.lock().unwrap().is_empty());
     assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+}
+
+#[test]
+fn none_identities_never_match_for_down_or_status() {
+    let t = command_stack_ws(TrustLevel::Trusted);
+    let launcher = FakeLauncher { no_identity: true, ..FakeLauncher::default() };
+    let env = t.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    let dir = t.ws.join(".recast/runtime/stacks");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("target.json"), r#"{"pid": 777, "identity": null}"#).unwrap();
+
+    assert_eq!(stack_status(&env, StackSide::Target).unwrap()["running"], false);
+    stack_down(&env, StackSide::Target, false).unwrap();
+    assert!(launcher.killed.lock().unwrap().is_empty(), "must never kill PID when both identities are None");
+    assert!(!dir.join("target.json").exists(), "runtime state must still be cleared");
 }
 
 #[test]

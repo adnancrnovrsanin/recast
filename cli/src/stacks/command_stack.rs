@@ -40,7 +40,11 @@ fn recorded(env: &StackEnv, side: StackSide) -> Option<(u32, Option<String>)> {
 /// unrelated process counts as dead.
 fn live_pid(env: &StackEnv, side: StackSide) -> Option<u32> {
     let (pid, identity) = recorded(env, side)?;
-    (env.launcher.is_alive(pid) && env.launcher.identity(pid) == identity).then_some(pid)
+    let same_process = matches!(
+        (identity, env.launcher.identity(pid)),
+        (Some(expected), Some(actual)) if expected == actual
+    );
+    (env.launcher.is_alive(pid) && same_process).then_some(pid)
 }
 
 fn write_runtime(env: &StackEnv, side: StackSide, pid: u32, log: &Path) -> Result<()> {

@@ -959,3 +959,109 @@ fn query_pairs_come_from_the_url_not_a_second_decode_of_query_string() {
     let (file, _) = import_entries(vec![e]);
     assert_eq!(file.exchanges[0].request.query, vec![("q".to_string(), "c++".to_string()), ("r".to_string(), "100%41".to_string())]);
 }
+
+#[test]
+fn har_to_exchanges_rejects_out_traversal_and_outside_paths() {
+    let adapter = WebAdapter;
+    let outer = TempDir::new().unwrap();
+    let ws = outer.path().join("ws");
+    std::fs::create_dir_all(ws.join(".recast")).unwrap();
+    std::fs::write(ws.join(".recast/secrets.local.env"), "SECRET=1\n").unwrap();
+    let outside_dir = TempDir::new().unwrap();
+    let outside_out = outside_dir.path().join("escape.json");
+    let project = ProjectConfig::new(ProjectMode::Migration, IsolationMode::CleanRoom, TrustLevel::SandboxOnly, "web", "web", "web", "http://127.0.0.1:3000");
+    let vault = ws.join(".recast/vault");
+    let (probe, runner) = (NoRea, NeverRuns);
+    let ctx = ActionContext {
+        project: &project,
+        workspace_root: &ws,
+        vault_dir: &vault,
+        bridge_host: None,
+        runner: &runner,
+        confirmation: Confirmation::None,
+        probe: &probe,
+        home_dir: None,
+    };
+    let har_str = fixture("har/session.har").to_string_lossy().to_string();
+    let origins = json!({"app": "http://127.0.0.1:41000", "api": "http://127.0.0.1:41001"});
+
+    for bad_out in [
+        "../escape.json".to_string(),
+        "../../nonexistent/escape.json".to_string(),
+        outside_out.to_string_lossy().to_string(),
+        ".".to_string(),
+    ] {
+        let err = adapter
+            .execute("har_to_exchanges", json!({"har": har_str, "origins": origins, "out": bad_out}), &ctx)
+            .unwrap_err();
+        assert_eq!(err.code(), "path_traversal", "out={bad_out}: {err}");
+        assert_eq!(err.exit_code(), 2, "out={bad_out}: {err}");
+    }
+    assert!(!outer.path().join("escape.json").exists());
+    assert!(!outer.path().join("escape.report.json").exists());
+    assert!(!outside_out.exists());
+    assert!(!outside_dir.path().join("escape.report.json").exists());
+
+    // Relative `har` escaping the workspace and `.recast/secrets.local.env` are also rejected.
+    let outside_har = outer.path().join("outside.har");
+    std::fs::write(&outside_har, "{}").unwrap();
+    for bad_har in [
+        "../outside.har".to_string(),
+        ".recast/secrets.local.env".to_string(),
+        ws.join(".recast/secrets.local.env").to_string_lossy().to_string(),
+    ] {
+        let err = adapter
+            .execute("har_to_exchanges", json!({"har": bad_har, "origins": origins, "out": "fx/exchanges.json"}), &ctx)
+            .unwrap_err();
+        assert_eq!(err.code(), "path_traversal", "har={bad_har}: {err}");
+        assert_eq!(err.exit_code(), 2, "har={bad_har}: {err}");
+    }
+
+    // Valid absolute `out` inside workspace is allowed alongside external absolute `har`.
+    let inside_abs = ws.join("sub/ok.json");
+    let res = adapter
+        .execute("har_to_exchanges", json!({"har": har_str, "origins": origins, "out": inside_abs.to_string_lossy()}), &ctx)
+        .unwrap();
+    assert_eq!(res["kept"], 5);
+    assert!(inside_abs.is_file() && ws.join("sub/ok.report.json").is_file());
+}
+
+#[test]
+fn http2_repeated_cookie_headers_join_with_semicolon_for_jar_and_redaction() {
+    let login = json!({
+        "startedDateTime": "2026-12-09T10:00:00Z",
+        "request": {"method": "POST", "url": "http://127.0.0.1:41001/login", "headers": [], "queryString": []},
+        "response": {
+            "status": 200,
+            "headers": [
+                {"name": "Content-Type", "value": "application/json"},
+                {"name": "Set-Cookie", "value": "jar_sid=jarvalue123; Path=/; HttpOnly"}
+            ],
+            "content": {"mimeType": "application/json", "text": "{}"}
+        }
+    });
+    let orders = har_entry(
+        "GET",
+        "/orders",
+        json!([
+            {"name": "cookie", "value": "jar_sid=jarvalue123"},
+            {"name": "cookie", "value": "session=secret-h2-session-99"},
+            {"name": "cookie", "value": "theme=dark"},
+            {"name": "x-echo", "value": "secret-h2-session-99"},
+            {"name": "x-custom", "value": "a"},
+            {"name": "x-custom", "value": "b"}
+        ]),
+        None,
+        200,
+        "application/json",
+        "{}",
+    );
+    let (file, rep) = import_entries(vec![login, orders]);
+    assert_absent(&file, &rep, &["jarvalue123", "secret-h2-session-99"]);
+    let h = &file.exchanges[1].request.headers;
+    assert_eq!(h.get("cookie").map(String::as_str), Some("${secret:COOKIE}"));
+    assert_eq!(h.get("x-echo").map(String::as_str), Some("${secret:COOKIE_SESSION}"));
+    assert_eq!(h.get("x-custom").map(String::as_str), Some("a, b"));
+    assert!(rep.placeholders.contains(&"COOKIE_SESSION".to_string()), "{:?}", rep.placeholders);
+    assert!(!rep.placeholders.contains(&"COOKIE_THEME".to_string()), "{:?}", rep.placeholders);
+}

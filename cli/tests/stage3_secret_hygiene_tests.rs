@@ -329,3 +329,105 @@ fn secret_sentinel_never_lands_in_the_workspace() {
     assert!(echo_report.contains("echo"), "the report must show the echoed field it scrubbed: {echo_report}");
     assert_clean(&ws, "after replay against an echoing app");
 }
+
+fn python_bin() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+#[test]
+fn proxy_record_never_leaks_sentinel_outside_web_har() {
+    let project = TempDir::new().unwrap();
+    let ws = project.path().join("ws");
+    let src = project.path().join("src");
+    let wrapper_root = project.path().join("pywrap");
+    let outside = TempDir::new().unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(wrapper_root.join("recast_bridges")).unwrap();
+
+    let server = Server::start(false);
+    let har_path = outside.path().join("proxy.har");
+    fs::write(&har_path, har(&server.url).to_string()).unwrap();
+
+    // Load the real `bridges/recast_bridges/web_proxy.py` and stub only mitmdump execution,
+    // so both `cli/src/cli/http.rs` (`parse_contracts: false`) and the real Python bridge run.
+    let bridges_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridges");
+    let real_common = bridges_dir.join("recast_bridges/common.py");
+    let real_proxy = bridges_dir.join("recast_bridges/web_proxy.py");
+    fs::write(wrapper_root.join("recast_bridges/__init__.py"), "").unwrap();
+    fs::copy(&real_common, wrapper_root.join("recast_bridges/common.py")).unwrap();
+    let wrapper_py = [
+        "import importlib.util, json, os",
+        "from pathlib import Path",
+        "from recast_bridges.common import run_stdin_bridge",
+        "spec = importlib.util.spec_from_file_location('real_web_proxy', os.environ['REAL_WEB_PROXY'])",
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "def fake_runner(cmd, har_path, timeout_secs):",
+        "    har_path.write_bytes(Path(os.environ['SENTINEL_HAR']).read_bytes())",
+        "    return False",
+        "mod._resolve_mitmdump_bin = lambda _b: 'mitmdump'",
+        "mod._default_mitmdump_runner = fake_runner",
+        "def handle(action, params, vault_dir):",
+        "    with open(os.environ['PROXY_PARAMS_LOG'], 'a', encoding='utf-8') as f:",
+        "        f.write(json.dumps(params) + '\\n')",
+        "    return mod.handle_action(action, params, vault_dir)",
+        "if __name__ == '__main__':",
+        "    run_stdin_bridge(handle)",
+    ]
+    .join("\n");
+    fs::write(wrapper_root.join("recast_bridges/web_proxy.py"), wrapper_py).unwrap();
+
+    let ws_text = ws.to_string_lossy().to_string();
+    let src_text = src.to_string_lossy().to_string();
+    let init = recast(&ws, &["init", "--workspace", &ws_text, "--source-dir", &src_text, "--trust", "trusted", "--json"], &[]);
+    assert_eq!(init.0, 0, "{}{}", init.1, init.2);
+
+    // Configure a lightweight command Target Stack pointing at the in-process server.
+    let project_json = ws.join(".recast/project.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&project_json).unwrap()).unwrap();
+    cfg["stacks"] = json!({"target": {
+        "kind": "command",
+        "start": [python_bin(), "-I", "-c", "import time; time.sleep(3600)"],
+        "health_url": format!("{}/orders", server.url),
+        "origins": {"app": server.url},
+    }});
+    fs::write(&project_json, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let params_log = outside.path().join("params.jsonl");
+    let py_str = python_bin();
+    let wrap_str = wrapper_root.to_string_lossy().to_string();
+    let real_proxy_str = real_proxy.to_string_lossy().to_string();
+    let har_str = har_path.to_string_lossy().to_string();
+    let log_str = params_log.to_string_lossy().to_string();
+    let env = [
+        ("HOME", ws_text.as_str()),
+        ("USERPROFILE", ws_text.as_str()),
+        ("RECAST_PYTHON", py_str),
+        ("PYTHONPATH", wrap_str.as_str()),
+        ("REAL_WEB_PROXY", real_proxy_str.as_str()),
+        ("SENTINEL_HAR", har_str.as_str()),
+        ("PROXY_PARAMS_LOG", log_str.as_str()),
+        ("RECAST_SECRET_PASSWORD", SENTINEL),
+        ("RECAST_SECRET_X_API_KEY", SENTINEL),
+    ];
+    let rec = recast(
+        &ws,
+        &["http", "record", "--side", "target", "--mode", "proxy", "--name", "px1", "--duration-secs", "1", "--json"],
+        &env,
+    );
+    let _ = recast(&ws, &["stack", "down", "target"], &[]);
+    assert_eq!(rec.0, 0, "{}\n{}", rec.1, rec.2);
+    assert_quiet("http record --mode proxy", &rec);
+
+    let logged: Value = serde_json::from_str(fs::read_to_string(&params_log).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(logged["parse_contracts"], json!(false), "capture_proxies must disable contract parsing: {logged}");
+    assert!(!ws.join(".recast/vault/web_fixtures").exists(), "proxy recording must not write web_fixtures/");
+    assert!(!ws.join(".recast/vault/web_contracts").exists(), "proxy recording must not write web_contracts/");
+    assert!(ws.join(".recast/vault/web_har").read_dir().unwrap().count() >= 1);
+    assert_clean(&ws, "after http record --mode proxy");
+}

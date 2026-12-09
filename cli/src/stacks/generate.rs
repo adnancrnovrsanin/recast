@@ -72,7 +72,7 @@ fn bindable(addr: &str, port: u16) -> bool {
 
 /// A port is free only when it binds on loopback and on every interface (and IPv6, where
 /// available), so a port someone else holds on `0.0.0.0` is never reused.
-fn port_free(port: u16) -> bool {
+pub(crate) fn port_free(port: u16) -> bool {
     bindable("127.0.0.1", port) && bindable("0.0.0.0", port) && bindable("::", port)
 }
 
@@ -200,6 +200,27 @@ fn refuse_external_resources(model: &ComposeModel) -> Result<()> {
     })
 }
 
+fn refuse_host_mounts(model: &ComposeModel) -> Result<()> {
+    let mut found = Vec::new();
+    for (name, service) in &model.services {
+        for volume in &service.volumes {
+            if volume.kind.eq_ignore_ascii_case("npipe") || volume.kind.eq_ignore_ascii_case("cluster") {
+                let source = volume.source.as_deref().unwrap_or("<none>");
+                found.push(format!("{name} ({}: {source} -> {})", volume.kind, volume.target));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(RecastError::GateBlocked {
+        message: format!(
+            "npipe and cluster Compose mounts are not allowed in a managed Target Stack: {}",
+            found.join(", ")
+        ),
+    })
+}
+
 fn volume_node(volume: &ComposeVolume, source: Option<String>, read_only: bool) -> Node {
     let mut entries = BTreeMap::new();
     entries.insert("type".to_string(), Node::str(&volume.kind));
@@ -253,6 +274,7 @@ pub fn generate_target_override(
 ) -> Result<GeneratedOverride> {
     refuse_external_resources(input.model)?;
     refuse_shared_namespaces(input.model)?;
+    refuse_host_mounts(input.model)?;
     let app_port = input.target_url.and_then(url_port);
     let mut ports = PortAllocator { previous: input.previous_ports, alloc, used: BTreeSet::new() };
     let mut origins = BTreeMap::new();

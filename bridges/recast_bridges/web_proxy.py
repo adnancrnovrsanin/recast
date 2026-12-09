@@ -277,6 +277,8 @@ def record_proxy_session(
     if mode != "regular" and not mode.startswith("reverse:"):
         raise BridgeError("invalid_params", "'mode' must be 'regular' or 'reverse:<url>'")
 
+    parse_contracts = bool(params.get("parse_contracts", True))
+
     mitmdump_bin = str(params.get("mitmdump_bin") or "mitmdump")
     resolved_mitmdump = _resolve_mitmdump_bin(mitmdump_bin)
     if runner is None:
@@ -324,8 +326,18 @@ def record_proxy_session(
         har_bytes,
         "har_capture",
     )
-    parsed = parse_har_to_contracts(har_doc, vault_root)
-    summary = dict(parsed["summary"])
+    if parse_contracts:
+        parsed = parse_har_to_contracts(har_doc, vault_root)
+        summary = dict(parsed["summary"])
+        vault_artifacts = [*parsed["vault_artifacts"], har_artifact]
+    else:
+        if not isinstance(har_doc, dict) or not isinstance(har_doc.get("log"), dict):
+            raise BridgeError("invalid_har", "HAR document must be a JSON object with a 'log' object")
+        entries = har_doc["log"].get("entries")
+        if not isinstance(entries, list):
+            raise BridgeError("invalid_har", "HAR document 'log.entries' must be a list")
+        summary = {"entry_count": len(entries)}
+        vault_artifacts = [har_artifact]
     summary.update(
         {
             "listen_host": listen_host,
@@ -336,7 +348,7 @@ def record_proxy_session(
     )
     return {
         "summary": summary,
-        "vault_artifacts": [*parsed["vault_artifacts"], har_artifact],
+        "vault_artifacts": vault_artifacts,
     }
 
 

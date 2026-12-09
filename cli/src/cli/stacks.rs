@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::check_runner::{CommandRunner, OsCommandRunner};
 use crate::docker_io::DockerCli;
@@ -459,6 +459,33 @@ fn done(side: StackSide, op: &str) -> CommandOutput {
     CommandOutput::ok(json!({"ok": true, "side": side.as_str(), "op": op}), format!("{} Stack {op}: done.", side.as_str()))
 }
 
+pub fn format_stack_status_human(side: StackSide, json: &Value) -> String {
+    let running = json["running"].as_bool().unwrap_or(false);
+    if json["kind"] == "compose" {
+        let services: Vec<String> = json["services"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let name = s["Service"].as_str().unwrap_or("?");
+                let state = s["State"].as_str().unwrap_or("unknown");
+                match s["Health"].as_str().filter(|h| !h.is_empty()) {
+                    Some(health) => format!("{name}={state} ({health})"),
+                    None => format!("{name}={state}"),
+                }
+            })
+            .collect();
+        if services.is_empty() {
+            format!("{} Stack running: {running} (no services)", side.as_str())
+        } else {
+            format!("{} Stack running: {running} ({})", side.as_str(), services.join(", "))
+        }
+    } else {
+        format!("{} Stack running: {running}", side.as_str())
+    }
+}
+
 pub(crate) fn cmd_stack(store: &StateStore, command: StackCommands) -> Result<CommandOutput> {
     match command {
         StackCommands::Set(args) => {
@@ -480,7 +507,7 @@ pub(crate) fn cmd_stack(store: &StateStore, command: StackCommands) -> Result<Co
         }),
         StackCommands::Status(args) => with_env(store, &args, |env, side| {
             let json = stack_status(env, side)?;
-            let human = format!("{} Stack running: {}", side.as_str(), json["running"]);
+            let human = format_stack_status_human(side, &json);
             Ok(CommandOutput::ok(json, human))
         }),
         StackCommands::Logs(args) => with_env(store, &args, |env, side| {

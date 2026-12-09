@@ -151,6 +151,37 @@ fn service_scoped_namespaces_are_allowed() {
 }
 
 #[test]
+fn npipe_and_cluster_mounts_are_refused() {
+    use recast::docker_io::compose_model::ComposeVolume;
+
+    let npipe_err = refusal_for(|s| {
+        s.volumes.push(ComposeVolume {
+            kind: "npipe".into(),
+            source: Some("//./pipe/docker_engine".into()),
+            target: "//./pipe/docker_engine".into(),
+            read_only: false,
+        });
+    });
+    assert!(
+        npipe_err.contains("web") && npipe_err.contains("//./pipe/docker_engine"),
+        "npipe refusal must name service and source: {npipe_err}"
+    );
+
+    let cluster_err = refusal_for(|s| {
+        s.volumes.push(ComposeVolume {
+            kind: "cluster".into(),
+            source: Some("csi-shared".into()),
+            target: "/data".into(),
+            read_only: false,
+        });
+    });
+    assert!(
+        cluster_err.contains("web") && cluster_err.contains("csi-shared"),
+        "cluster refusal must name service and source: {cluster_err}"
+    );
+}
+
+#[test]
 fn compose_model_projects_namespace_fields() {
     let mut json = fixture_json();
     json["services"]["web"]["network_mode"] = "container:shop-db".into();

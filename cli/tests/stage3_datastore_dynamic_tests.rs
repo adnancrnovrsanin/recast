@@ -387,7 +387,7 @@ fn db_check_add_writes_check_dir_and_canonical_golden() {
     );
     assert_eq!(code, 0, "{stderr}");
     let dir = t.ws.join(".recast/slices/s1/checks/chk-db");
-    assert_eq!(fs::read_to_string(dir.join("schema.json")).unwrap(), full, "the golden is copied");
+    assert_eq!(fs::read_to_string(dir.join("schema.json")).unwrap(), canonical_text(&model).unwrap(), "schema.json is canonicalized");
     assert_eq!(fs::read_to_string(dir.join("baseline.golden")).unwrap(), canonical_text(&model).unwrap());
 
     let slice = StateStore::new(&t.ws).load_slice("s1").unwrap();
@@ -710,4 +710,67 @@ fn filter_literal_content_is_not_a_keyword_and_in_lists_work() {
     };
     assert_eq!(run("body = 'select' OR body IS NULL")["entities"]["notes"].as_array().unwrap().len(), 1);
     assert_eq!(run("id IN (1, 2) AND score >= -1.5 AND NOT (body = 'it''s')")["entities"]["notes"].as_array().unwrap().len(), 1, "NULL body is excluded by NOT (...)");
+}
+
+#[test]
+fn db_check_add_strips_engine_detail_and_schema_diff_still_passes() {
+    let t = sqlite_ws_with_rows();
+    StateStore::new(&t.ws)
+        .mutate_atomically(|snap| {
+            snap.slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let mut model = recast::datastore::sqlite_schema::sqlite_schema(&t.ws.join("app.db")).unwrap();
+    model.engine_detail = Some(serde_json::json!({"engine": "sqlite", "internal_pragma": "clean-room-leak"}));
+    let golden_src = t.ws.join("raw-schema.json");
+    fs::write(&golden_src, serde_json::to_string_pretty(&model).unwrap()).unwrap();
+
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "check-add", "s1", "--component", "db", "--golden", golden_src.to_str().unwrap(), "--id", "chk-db"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let written_path = t.ws.join(".recast/slices/s1/checks/chk-db/schema.json");
+    let written = fs::read_to_string(&written_path).unwrap();
+    assert!(!written.contains("engine_detail") && !written.contains("clean-room-leak"), "engine_detail leaked: {written}");
+    assert!(!written.contains("\"confidence\""), "confidence leaked: {written}");
+    assert_eq!(written, canonical_text(&model).unwrap());
+    let parsed: SchemaModel = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed.entities, model.entities);
+
+    let (code, stdout, stderr) = recast(
+        &t.ws,
+        &["db", "schema-diff", "--golden", written_path.to_str().unwrap(), "--side", "target", "--component", "db"],
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
+#[test]
+fn db_check_add_same_path_refresh_preserves_schema_json() {
+    let t = sqlite_ws_with_rows();
+    StateStore::new(&t.ws)
+        .mutate_atomically(|snap| {
+            snap.slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let model = recast::datastore::sqlite_schema::sqlite_schema(&t.ws.join("app.db")).unwrap();
+    let golden_src = t.ws.join("initial.json");
+    fs::write(&golden_src, canonical_text(&model).unwrap()).unwrap();
+
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "check-add", "s1", "--component", "db", "--golden", golden_src.to_str().unwrap(), "--id", "chk-db"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let schema_path = t.ws.join(".recast/slices/s1/checks/chk-db/schema.json");
+    let (code, _, stderr) = recast(
+        &t.ws,
+        &["db", "check-add", "s1", "--component", "db", "--golden", schema_path.to_str().unwrap(), "--id", "chk-db"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let refreshed = fs::read_to_string(&schema_path).unwrap();
+    assert!(!refreshed.is_empty(), "same-path refresh truncated schema.json");
+    assert_eq!(refreshed, canonical_text(&model).unwrap());
 }

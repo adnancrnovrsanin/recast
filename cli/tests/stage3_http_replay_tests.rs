@@ -810,3 +810,27 @@ fn per_character_encoded_echoes_stay_out_of_every_output() {
         &["ab&#43;c", "ab%2Bc", "ab%252Bc"],
     );
 }
+
+#[test]
+fn corrupt_project_json_fails_closed_before_any_http_request() {
+    let srv = matching_server();
+    let tmp = workspace("sandbox-only", "candidate", "http://127.0.0.1:9", 1);
+    fs::write(tmp.path().join(".recast/project.json"), "{corrupt json").unwrap();
+    let base = format!("app={}", srv.url());
+    let (code, out, _) = recast(
+        tmp.path(),
+        &["--json", "http", "replay", "--exchanges", "ex.json", "--base-url", &base, "--confirm-target-exec"],
+    );
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "schema_invalid", "{out}");
+    assert!(srv.requests().is_empty(), "corrupt project.json must not fail open to HTTP requests");
+
+    // Outside any workspace (no `.recast/project.json`), `--base-url --confirm-target-exec` still works.
+    let outside = TempDir::new().unwrap();
+    fs::copy(tmp.path().join("ex.json"), outside.path().join("ex.json")).unwrap();
+    let (code, out, err) = recast(
+        outside.path(),
+        &["http", "replay", "--exchanges", "ex.json", "--base-url", &base, "--confirm-target-exec"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+}

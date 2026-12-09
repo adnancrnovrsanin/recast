@@ -85,10 +85,15 @@ impl Entity {
     }
 }
 
+fn default_confidence() -> String {
+    "file".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaModel {
     pub schema_version: u32,
     /// `"live"`, `"declarative"`, or `"file"`.
+    #[serde(default = "default_confidence")]
     pub confidence: String,
     pub entities: Vec<Entity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

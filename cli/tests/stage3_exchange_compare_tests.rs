@@ -236,3 +236,17 @@ fn type_mask_names_the_expected_and_actual_types() {
     assert!(compare_exchange(&n, &resp(200, r#"{"id":9}"#)).is_empty());
     assert_eq!(compare_exchange(&n, &resp(200, r#"{"id":"9"}"#))[0].expected, json!("type:number"));
 }
+
+#[test]
+fn approx_mask_renders_as_masked_in_transcript_while_enforcing_epsilon() {
+    let e = ex(
+        json!({"rate": 0.1, "label": "ok"}),
+        json!([{"pointer": "/rate", "match": "approx:0.001", "reason": "float jitter"}]),
+    );
+    let line_a = transcript_line(&e, &resp(200, r#"{"rate":0.1,"label":"ok"}"#));
+    let line_b = transcript_line(&e, &resp(200, r#"{"rate":0.1004,"label":"ok"}"#));
+    assert_eq!(line_a["body"]["rate"], json!("<masked>"));
+    assert_eq!(line_a, line_b);
+    assert!(compare_exchange(&e, &resp(200, r#"{"rate":0.1004,"label":"ok"}"#)).is_empty());
+    assert_eq!(compare_exchange(&e, &resp(200, r#"{"rate":0.2,"label":"ok"}"#))[0].location, "/rate");
+}

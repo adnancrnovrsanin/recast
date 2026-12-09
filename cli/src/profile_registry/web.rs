@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::error::{RecastError, Result};
-use crate::http_parity::import::{import_har_file, import_summary};
+use crate::http_parity::import::{import_har_file, import_summary, report_path_for};
 use crate::schema::recon::{SubsystemSummary, TriageResult};
 use crate::setup_doctor::{run_doctor, ToolProbe, ToolStatus};
 use crate::triage::triage_target;
@@ -30,13 +32,161 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "har_record",
 ];
 
+fn targets_secrets_env(workspace_root: &Path, path: &Path) -> bool {
+    let is_secrets_components = |p: &Path| {
+        let normals: Vec<String> = p
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => Some(seg.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        normals.windows(2).any(|w| w[0] == ".recast" && w[1] == "secrets.local.env")
+    };
+    if is_secrets_components(path) {
+        return true;
+    }
+    if path.is_absolute() && normalize_absolute(path).is_some_and(|norm| is_secrets_components(&norm)) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if is_secrets_components(&canon) {
+            return true;
+        }
+        if let Ok(canon_root) = fs::canonicalize(workspace_root) {
+            let expected = canon_root.join(".recast").join("secrets.local.env");
+            if canon == expected {
+                return true;
+            }
+            if cfg!(windows) && canon.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for part in path.components() {
+        match part {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return None;
+                }
+                out.pop();
+                normal_depth -= 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn contain_path_in_workspace(workspace_root: &Path, candidate: &Path, raw: &str, field: &str) -> Result<PathBuf> {
+    let traversal = || RecastError::PathTraversal {
+        message: format!("parameter '{field}' path '{raw}' escapes the workspace root"),
+    };
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(traversal());
+    }
+    let canon_root = fs::canonicalize(workspace_root).map_err(|e| RecastError::NotFound {
+        message: format!("workspace root '{}' is not readable: {e}", workspace_root.display()),
+    })?;
+    let normalized = if candidate.is_absolute() {
+        normalize_absolute(candidate).ok_or_else(traversal)?
+    } else {
+        if raw.starts_with(['/', '\\']) {
+            return Err(traversal());
+        }
+        let mut rel_parts: Vec<OsString> = Vec::new();
+        for part in candidate.components() {
+            match part {
+                Component::CurDir => {}
+                Component::Normal(seg) => rel_parts.push(seg.to_os_string()),
+                Component::ParentDir => {
+                    if rel_parts.pop().is_none() {
+                        return Err(traversal());
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return Err(traversal()),
+            }
+        }
+        let mut joined = canon_root.clone();
+        for seg in rel_parts {
+            joined.push(seg);
+        }
+        joined
+    };
+
+    let mut existing = normalized.as_path();
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    while fs::symlink_metadata(existing).is_err() {
+        let Some(name) = existing.file_name() else {
+            return Err(traversal());
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(traversal());
+        };
+        existing = parent;
+    }
+    let canon_ancestor = fs::canonicalize(existing).map_err(|_| traversal())?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(traversal());
+    }
+    let mut resolved = canon_ancestor;
+    for seg in missing_tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if resolved == canon_root || resolved.file_name().is_none() {
+        return Err(traversal());
+    }
+    if targets_secrets_env(workspace_root, &resolved) {
+        return Err(RecastError::PathTraversal {
+            message: format!("parameter '{field}' cannot target '.recast/secrets.local.env'"),
+        });
+    }
+    Ok(resolved)
+}
+
+fn resolve_har_input_path(workspace_root: &Path, raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(RecastError::PathTraversal {
+            message: format!("invalid 'har' path '{raw}'"),
+        });
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        if targets_secrets_env(workspace_root, &candidate) {
+            return Err(RecastError::PathTraversal {
+                message: "parameter 'har' cannot target '.recast/secrets.local.env'".to_string(),
+            });
+        }
+        Ok(candidate)
+    } else {
+        contain_path_in_workspace(workspace_root, &candidate, raw, "har")
+    }
+}
+
 /// `har_to_exchanges`: the `recast http import-har` parameters as JSON (`har`, `origins`, `out`,
 /// `include_static`, `include_path`). Offline: it reads a HAR and writes fixtures, so it is not
 /// trust-gated.
 fn har_to_exchanges(params: Value, ctx: &ActionContext<'_>) -> Result<Value> {
     let map = ensure_object_params(params, "har_to_exchanges")?;
-    let har = resolve_target_path(ctx, Some(&require_safe_string(&map, "har")?));
-    let out = resolve_target_path(ctx, Some(&require_safe_string(&map, "out")?));
+    let har_raw = require_safe_string(&map, "har")?;
+    let out_raw = require_safe_string(&map, "out")?;
+    let har = resolve_har_input_path(ctx.workspace_root, &har_raw)?;
+    let out = contain_path_in_workspace(ctx.workspace_root, Path::new(&out_raw), &out_raw, "out")?;
+    let report_path = report_path_for(&out);
+    contain_path_in_workspace(ctx.workspace_root, &report_path, &report_path.to_string_lossy(), "out")?;
     let origins: BTreeMap<String, String> = match map.get("origins") {
         Some(Value::Object(o)) if !o.is_empty() => o
             .iter()

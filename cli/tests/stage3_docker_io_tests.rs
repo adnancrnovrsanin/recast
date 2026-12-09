@@ -1,6 +1,6 @@
 use recast::check_runner::{CommandOutput, CommandRequest, CommandRunner};
 use recast::docker_io::{
-    compose_model::{project_compose, redact_args},
+    compose_model::{project_compose, redact_args, url_host},
     parse_compose_version, DockerCli,
 };
 use recast::error::{RecastError, Result};
@@ -438,4 +438,25 @@ fn spawn_failure_in_typed_methods_is_docker_unavailable() {
             .code(),
         "docker_unavailable"
     );
+}
+
+#[test]
+fn url_host_ignores_at_signs_in_path_query_and_fragment() {
+    let cases = [
+        ("https://api.prod.com/hook?email=ops@localhost", Some("api.prod.com")),
+        ("https://evil.example/cb?x=@127.0.0.1", Some("evil.example")),
+        ("https://evil.example/a/@127.0.0.1", Some("evil.example")),
+        ("https://evil.example:/x@localhost", Some("evil.example")),
+        ("https://api.prod.com:443/hook/@localhost", Some("api.prod.com")),
+        ("https://api.prod.com#frag@localhost", Some("api.prod.com")),
+        ("http://127.0.0.1:3000/users/alice@example.com", Some("127.0.0.1")),
+        ("http://[::1]:8080/users/alice@example.com", Some("[::1]")),
+        ("https://user:pass@api.prod.com/hook?email=ops@localhost", Some("api.prod.com")),
+        ("postgres://app:p@ss@db:5432/app", Some("db")),
+        ("postgres://app:ab/cd@db/app", Some("db")),
+        ("postgres://app:ab/cd@evil.example/users/x@localhost", Some("evil.example")),
+    ];
+    for (url, expected) in cases {
+        assert_eq!(url_host(url).as_deref(), expected, "url={url}");
+    }
 }

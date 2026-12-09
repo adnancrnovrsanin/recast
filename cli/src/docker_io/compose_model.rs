@@ -113,7 +113,7 @@ fn redact_urls(text: &str) -> String {
     out
 }
 
-/// Hostname of a `scheme://[userinfo@]host[:port]/...` value, userinfo ending at the last `@`.
+/// Hostname of a `scheme://[userinfo@]host[:port]/...` value, ignoring `@` in paths, queries, and fragments.
 /// The host an env entry points at: the URL host of any value, else a non-empty `*_HOST` value.
 /// Shared by the Compose and `command` Stack external-dependency checks.
 pub fn env_value_host(name: &str, value: &str) -> Option<String> {
@@ -123,7 +123,26 @@ pub fn env_value_host(name: &str, value: &str) -> Option<String> {
 pub fn url_host(value: &str) -> Option<String> {
     let rest = &value[scheme_prefix_len(value)?..];
     let token = &rest[..token_end(rest)];
-    let authority = token.rfind('@').map_or(token, |at| &token[at + 1..]);
+    let before_query = &token[..token.find(['?', '#']).unwrap_or(token.len())];
+    let authority = match before_query.find('/') {
+        None => before_query.rfind('@').map_or(before_query, |at| &before_query[at + 1..]),
+        Some(slash) => {
+            let head = &before_query[..slash];
+            if let Some(at) = head.rfind('@') {
+                &head[at + 1..]
+            } else if !head.starts_with('[')
+                && head
+                    .split_once(':')
+                    .is_some_and(|(_, after)| !after.bytes().all(|b| b.is_ascii_digit()))
+            {
+                // Unencoded `/` inside `user:pass` (e.g. `postgres://app:ab/cd@db/app`):
+                // `head` cannot be `host:port`, so advance past the first `@` into `host[/path]`.
+                before_query.find('@').map_or(head, |at| &before_query[at + 1..])
+            } else {
+                head
+            }
+        }
+    };
     let host = if authority.starts_with('[') {
         &authority[..authority.find(']').map_or(authority.len(), |i| i + 1)]
     } else {

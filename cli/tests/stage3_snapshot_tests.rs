@@ -287,3 +287,44 @@ fn host_dsn_snapshots_are_deferred_without_pointing_at_dump_files() {
     let err = snapshot_restore(&t.env(&runner), StackSide::Target, "h2").unwrap_err();
     assert_eq!(err.code(), "gate_blocked");
 }
+
+#[test]
+fn sqlite_host_restore_removes_stale_wal_and_shm_sidecars() {
+    let t = command_ws_with_sqlite(TrustLevel::Trusted);
+    let db = t.ws.join("app.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('before');").unwrap();
+    }
+    let runner = DockerScript::new(vec![]);
+    snapshot_take(&t.env(&runner), "s", SnapshotSource::Stack, false).unwrap();
+
+    let wal = t.ws.join("app.db-wal");
+    let shm = t.ws.join("app.db-shm");
+    fs::write(&wal, b"stale-wal-bytes").unwrap();
+    fs::write(&shm, b"stale-shm-bytes").unwrap();
+
+    snapshot_restore(&t.env(&runner), StackSide::Target, "s").unwrap();
+    assert!(!wal.exists(), "stale -wal sidecar must be removed on host SQLite restore");
+    assert!(!shm.exists(), "stale -shm sidecar must be removed on host SQLite restore");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let v: String = conn.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, "before");
+}
+
+#[test]
+fn compose_sqlite_restore_rejects_missing_or_empty_path_before_docker() {
+    for bad_path in [None, Some("   ".to_string())] {
+        let mut t = compose_ws_with_engine(TrustLevel::Trusted, "sqlite");
+        t.component.datastore.as_mut().unwrap().path = bad_path.clone();
+        t.store
+            .save_components(&ComponentsDoc { schema_version: 1, components: vec![t.component.clone()] })
+            .unwrap();
+        write_snapshot(&t.ws, "s", "sqlite");
+        let runner = DockerScript::new(vec![]);
+        let err = snapshot_restore(&t.env(&runner), StackSide::Target, "s").unwrap_err();
+        assert_eq!(err.code(), "schema_invalid", "path={bad_path:?}: {err}");
+        assert_eq!(err.exit_code(), 2, "path={bad_path:?}: {err}");
+        assert!(runner.calls().is_empty(), "must fail before any Docker call for path={bad_path:?}");
+    }
+}

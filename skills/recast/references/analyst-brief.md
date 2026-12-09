@@ -22,7 +22,7 @@ Select actions via `recast tool <subprofile> <action> --params '<json>' --json`,
 - `web`: `web_cdp` (dynamic browser inspection), `web_proxy_parse_har` (static HAR parsing), `web_proxy_record` (dynamic mitmproxy capture), `har_record` (dynamic headed-browser HAR recording into the `Vault` under `web_har`), `har_to_exchanges` (static: the `recast http import-har` import), and `rea_har_inspect` (static `rea` summary of a HAR).
 - `web:*` per `Component`: pass `{"component": "<id>"}` in `--params`, and use the `Subprofile` that `recast component show <id>` reports.
   - Every `web:*` `Subprofile`: `source_inventory`, `source_read` (a bounded excerpt, saved to the `Vault`), and `api_contract_inspect` (OpenAPI or GraphQL files).
-  - `web:node`: also `package_inventory`, `rea_js_analyze` (static, needs `rea` 7.0.0 or newer), and `rea_endpoints_compare` (frontend endpoints against the contract).
+  - `web:node`: also `package_inventory`, `rea_js_analyze` (static, needs `rea` 7.0.0 or newer), and `rea_endpoints_compare` (frontend calls against a recorded HAR).
   - `web:python`: also `python_inventory`. `web:jvm`, `web:dotnet`, and `web:native`: also `build_inventory`.
   - `web:datastore`: `schema_from_declarative` (Prisma, Rails, Flyway, and similar files), `sqlite_schema`, and the dynamic `schema_dump` and `seed_export`.
 

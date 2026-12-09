@@ -296,3 +296,43 @@ fn down_is_not_trust_gated() {
     let runner = DockerScript::new(vec![ok("29.0.0"), ok("")]);
     stack_down(&t.env(&runner), StackSide::Target, false).unwrap();
 }
+
+#[test]
+fn port_conflict_catches_wildcard_zero_bind() {
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let t = compose_stack_ws_with_port(TrustLevel::Trusted, port);
+    let runner = DockerScript::new(vec![ok("29.0.0")]);
+    let err = stack_up(&t.env(&runner), StackSide::Target).unwrap_err();
+    assert_eq!(err.code(), "stack_port_conflict");
+    assert!(err.to_string().contains(&port.to_string()));
+    assert!(runner.find_args("up").is_empty());
+}
+
+#[test]
+fn compose_status_reports_boolean_running_for_running_stopped_and_empty_services() {
+    use recast::cli::stacks::format_stack_status_human;
+
+    let t = compose_stack_ws(TrustLevel::Prompt, "c.yaml");
+    let all_up = "{\"Service\":\"api\",\"State\":\"running\",\"Health\":\"healthy\"}\n{\"Service\":\"db\",\"State\":\"running\",\"Health\":\"\"}\n";
+    let partial = "{\"Service\":\"api\",\"State\":\"running\",\"Health\":\"healthy\"}\n{\"Service\":\"db\",\"State\":\"exited\",\"Health\":\"\"}\n";
+    let runner = DockerScript::new(vec![ok("29.0.0"), ok(all_up), ok("29.0.0"), ok(partial), ok("29.0.0"), ok("")]);
+
+    let s_up = stack_status(&t.env(&runner), StackSide::Target).unwrap();
+    assert_eq!(s_up["running"], serde_json::json!(true), "{s_up}");
+    let h_up = format_stack_status_human(StackSide::Target, &s_up);
+    assert!(h_up.contains("running: true") && h_up.contains("api=running (healthy)") && !h_up.contains("null"), "{h_up}");
+
+    let s_partial = stack_status(&t.env(&runner), StackSide::Target).unwrap();
+    assert_eq!(s_partial["running"], serde_json::json!(false), "{s_partial}");
+    let h_partial = format_stack_status_human(StackSide::Target, &s_partial);
+    assert!(h_partial.contains("running: false") && h_partial.contains("db=exited") && !h_partial.contains("null"), "{h_partial}");
+
+    let s_empty = stack_status(&t.env(&runner), StackSide::Target).unwrap();
+    assert_eq!(s_empty["running"], serde_json::json!(false), "{s_empty}");
+    let h_empty = format_stack_status_human(StackSide::Target, &s_empty);
+    assert!(h_empty.contains("running: false") && !h_empty.contains("null"), "{h_empty}");
+
+    let h_cmd = format_stack_status_human(StackSide::Candidate, &serde_json::json!({"kind": "command", "running": true}));
+    assert_eq!(h_cmd, "candidate Stack running: true");
+}

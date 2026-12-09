@@ -300,7 +300,7 @@ fn cmd_check_add(store: &StateStore, args: DbCheckAddArgs) -> Result<CommandOutp
     store.mutate_atomically(|snap| {
         workflow_engine::add_slice_check(&mut snap.slices, &args.slice, spec.clone())?;
         fs::create_dir_all(&dir)?;
-        fs::copy(&args.golden, dir.join("schema.json"))?;
+        write_file(&dir.join("schema.json"), &baseline)?;
         write_file(&dir.join("baseline.golden"), &baseline)
     })?;
     let human = format!("Recorded schema check '{id}' on slice '{}' ({} level).", args.slice, args.level.as_str());

@@ -361,7 +361,7 @@ fn sort_keys(v: Value) -> Value {
 /// Replace masked values with `<masked>` and put `unordered` arrays in a canonical order.
 fn apply_masks(v: Value, path: &mut Vec<String>, masks: &[(Vec<String>, Matcher)]) -> Value {
     let at: Vec<&Matcher> = masks.iter().filter(|(p, _)| path_matches(p, path)).map(|(_, m)| m).collect();
-    if at.iter().any(|m| is_value_matcher(m)) {
+    if at.iter().any(|m| !matches!(m, Matcher::Unordered)) {
         return json!(MASKED);
     }
     let unordered = at.iter().any(|m| matches!(m, Matcher::Unordered));
