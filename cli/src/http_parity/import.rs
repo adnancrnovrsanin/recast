@@ -29,6 +29,7 @@ const NOISE_HEADERS: &[&str] = &[
 ];
 const MIN_CORRELATED_CHARS: usize = 16;
 const MAX_MULTIPART_PART_BYTES: usize = 1024 * 1024;
+const MIN_TEXT_CONTAINS_CHARS: usize = 8;
 const NEAR_RECORDING: i64 = 7 * 24 * 3600;
 /// Values shorter than this are scrubbed only when a whole string equals them.
 const MIN_SUBSTRING_CHARS: usize = 4;
@@ -357,9 +358,9 @@ fn url_credentials(s: &str) -> Vec<(String, String)> {
     out
 }
 
-fn redact_urls(s: &mut String, ph: &mut Placeholders, scrub: &mut Vec<ScrubEntry>) {
+fn redact_urls(s: &mut String, scrub: &mut Vec<ScrubEntry>) {
     for (key, raw) in url_credentials(s) {
-        let placeholder = ph.secret(&key);
+        let placeholder = secret_text(&key);
         *s = s.replace(&format!("={raw}"), &format!("={placeholder}"));
         let decoded = pct_decode(&raw);
         if decoded != raw {
@@ -395,6 +396,7 @@ struct Work {
     set_cookie_names: Vec<String>,
     /// `(content-type, raw body)` of a multipart request, decided once every secret is known.
     multipart: Option<(String, String)>,
+    multipart_reuse: bool,
     pending: Vec<(String, Reason)>,
 }
 
@@ -413,15 +415,29 @@ fn boundary_of(content_type: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
 
-/// Why a multipart body cannot be imported (replay cannot substitute inside `Body::Base64`).
-fn multipart_problem(content_type: &str, text: &str, scrub: &[ScrubEntry]) -> Option<String> {
+/// `(headers, body)` of each multipart part.
+fn multipart_parts<'a>(content_type: &str, text: &'a str) -> Vec<(&'a str, &'a str)> {
     let parts: Vec<&str> = match boundary_of(content_type) {
         Some(b) => text.split(&format!("--{b}")).collect(),
         None => vec![text],
     };
+    parts.into_iter().map(|part| part.split_once("\r\n\r\n").or_else(|| part.split_once("\n\n")).unwrap_or(("", part))).collect()
+}
+
+/// True when a non-file part value holds `value`.
+fn multipart_values_contain(content_type: &str, text: &str, value: &str) -> bool {
+    multipart_parts(content_type, text).into_iter().any(|(head, body)| !head.to_ascii_lowercase().contains("filename=") && body.contains(value))
+}
+
+const MULTIPART_REUSE: &str = "multipart part reuses a recorded value; correlation inside multipart is not supported";
+
+/// Why a multipart body cannot be imported (replay cannot substitute inside `Body::Base64`).
+fn multipart_problem(content_type: &str, text: &str, scrub: &[ScrubEntry], reuses_recorded_value: bool) -> Option<String> {
+    if reuses_recorded_value {
+        return Some(MULTIPART_REUSE.to_string());
+    }
     let name_re = Regex::new(r#"(?i)\bname="([^"]*)""#).ok()?;
-    for part in parts {
-        let (head, body) = part.split_once("\r\n\r\n").or_else(|| part.split_once("\n\n")).unwrap_or(("", part));
+    for (head, body) in multipart_parts(content_type, text) {
         if body.len() > MAX_MULTIPART_PART_BYTES {
             return Some("a part is larger than 1 MiB".to_string());
         }
@@ -433,7 +449,8 @@ fn multipart_problem(content_type: &str, text: &str, scrub: &[ScrubEntry]) -> Op
                 }
             }
         }
-        if scrub.iter().any(|e| !e.response_only && e.matches(part)) {
+        // Every scrub value, response-side or request-side, as a substring of the part.
+        if scrub.iter().any(|e| body.contains(&e.raw)) {
             return Some("a part holds a value replaced elsewhere in the import".to_string());
         }
     }
@@ -570,6 +587,7 @@ fn build_work(k: &Kept<'_>) -> Result<Work> {
         set_cookie_names: set_cookie_names(resp, &resp_headers),
         multipart,
         pending: Vec::new(),
+        multipart_reuse: false,
     })
 }
 
@@ -615,6 +633,17 @@ fn substitute_later(tail: &mut [Work], base: usize, value: &str, placeholder: &s
     tail.iter_mut().enumerate().filter_map(|(k, w)| substitute(&mut w.ex.request, value, placeholder).then_some(base + k)).collect()
 }
 
+/// A later multipart body that holds a correlation candidate cannot be substituted: mark it.
+fn flag_multipart_reuse(tail: &mut [Work], value: &str) {
+    for w in tail.iter_mut() {
+        if let Some((ct, text)) = &w.multipart {
+            if multipart_values_contain(ct, text, value) {
+                w.multipart_reuse = true;
+            }
+        }
+    }
+}
+
 fn correlate(work: &mut [Work], used: &mut BTreeSet<String>, scrub: &mut Vec<ScrubEntry>) {
     for i in 0..work.len() {
         let (head, tail) = work.split_at_mut(i + 1);
@@ -622,22 +651,36 @@ fn correlate(work: &mut [Work], used: &mut BTreeSet<String>, scrub: &mut Vec<Scr
         if let Some(json) = cur.json.clone() {
             for (segments, value) in leaves_of(&json) {
                 let Value::String(value) = value else { continue };
-                if value.chars().count() < MIN_CORRELATED_CHARS || !tail.iter().any(|w| request_uses(&w.ex.request, &value)) {
+                let key = segments.last().map_or("value", String::as_str);
+                // Credential-named leaves are candidates from 4 characters, others from 16.
+                let len = value.chars().count();
+                let credential = is_credential_key(key);
+                if len < MIN_CORRELATED_CHARS && !(credential && len >= MIN_SUBSTRING_CHARS) {
                     continue;
                 }
-                let name = capture_name(segments.last().map_or("value", String::as_str), used);
+                flag_multipart_reuse(tail, &value);
+                if !tail.iter().any(|w| request_uses(&w.ex.request, &value)) {
+                    continue;
+                }
+                let name = capture_name(key, used);
                 let placeholder = format!("${{{name}}}");
                 let users = substitute_later(tail, i + 1, &value, &placeholder);
                 let pointer = pointer_of(&segments);
                 cur.ex.captures.push(Capture { name, from: CaptureFrom::Body, pointer: Some(pointer.clone()), header: None, cookie: None, regex: None });
                 cur.pending.push((pointer, Reason::Reuse(users.clone())));
-                push_scrub(scrub, ScrubEntry { raw: value, placeholder, kind: ScrubKind::Correlated { src: i, users }, response_only: false });
+                push_scrub(scrub, ScrubEntry { raw: value.clone(), placeholder, kind: ScrubKind::Correlated { src: i, users }, response_only: false });
+                if credential {
+                    // Requests before the producing response cannot use `${name}` yet. Pushed after
+                    // the correlated entry so response leaves keep the correlation reason.
+                    push_scrub(scrub, ScrubEntry::credential(&value, &secret_text(key)));
+                }
             }
         }
         if let Some(html) = cur.html.clone() {
             for (input_name, value) in csrf_inputs(&html) {
                 let pattern = format!(r#"name="{}" value="([^"]+)""#, regex::escape(&input_name));
                 let extracts_value = Regex::new(&pattern).ok().and_then(|re| re.captures(&html).map(|c| c[1] == value)).unwrap_or(false);
+                flag_multipart_reuse(tail, &value);
                 if !extracts_value || !tail.iter().any(|w| request_uses(&w.ex.request, &value)) {
                     continue;
                 }
@@ -653,19 +696,31 @@ fn correlate(work: &mut [Work], used: &mut BTreeSet<String>, scrub: &mut Vec<Scr
 
 // ---- steps 4 and 5: cookies and credentials ------------------------------------------------
 
-struct Placeholders(Vec<String>);
-
-impl Placeholders {
-    fn secret(&mut self, name: &str) -> String {
-        let name: String = name.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-        if !self.0.contains(&name) {
-            self.0.push(name.clone());
-        }
-        format!("${{secret:{name}}}")
-    }
+/// `${secret:NAME}` with NAME uppercased and non-alphanumerics turned into `_`. The report's
+/// placeholder list is read back from the finished fixture, so unused names never appear.
+fn secret_text(name: &str) -> String {
+    let name: String = name.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("${{secret:{name}}}")
 }
 
-fn redact_json(v: &mut Value, ph: &mut Placeholders, scrub: &mut Vec<ScrubEntry>) {
+fn secret_placeholders(work: &[Work]) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\$\{secret:([^}]+)\}").expect("static regex"));
+    let mut names: Vec<String> = Vec::new();
+    for w in work {
+        let mut req = w.ex.request.clone();
+        map_request_strings(&mut req, &mut |s| {
+            for c in re.captures_iter(s) {
+                if !names.contains(&c[1].to_string()) {
+                    names.push(c[1].to_string());
+                }
+            }
+        });
+    }
+    names
+}
+
+fn redact_json(v: &mut Value, scrub: &mut Vec<ScrubEntry>) {
     match v {
         Value::Object(o) => {
             for (k, c) in o.iter_mut() {
@@ -676,16 +731,16 @@ fn redact_json(v: &mut Value, ph: &mut Placeholders, scrub: &mut Vec<ScrubEntry>
                 };
                 match raw {
                     Some(raw) if is_credential_key(k) => {
-                        let placeholder = ph.secret(k);
+                        let placeholder = secret_text(k);
                         push_scrub(scrub, ScrubEntry::credential(&raw, &placeholder));
                         *c = Value::String(placeholder);
                     }
-                    _ => redact_json(c, ph, scrub),
+                    _ => redact_json(c, scrub),
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|c| redact_json(c, ph, scrub)),
-        Value::String(s) => redact_urls(s, ph, scrub),
+        Value::Array(a) => a.iter_mut().for_each(|c| redact_json(c, scrub)),
+        Value::String(s) => redact_urls(s, scrub),
         _ => {}
     }
 }
@@ -717,49 +772,55 @@ fn unresolved_hint(id: &str, placeholder: &str) -> UnresolvedHint {
 
 /// Step 5: remaining credentials become `${secret:NAME}` placeholders; every replaced value goes
 /// to the scrub list. Returns the unresolved `Authorization` placeholder, if any.
-fn redact_credentials(ex: &mut Exchange, ph: &mut Placeholders, scrub: &mut Vec<ScrubEntry>) -> Option<String> {
+fn redact_credentials(ex: &mut Exchange, scrub: &mut Vec<ScrubEntry>) -> Option<String> {
     let mut unresolved = None;
     for (name, value) in ex.request.headers.iter_mut() {
         if (CREDENTIAL_HEADERS.contains(&name.as_str()) || is_credential_key(name)) && !value.contains("${") {
-            let placeholder = ph.secret(&name.replace('-', "_"));
+            let placeholder = secret_text(&name.replace('-', "_"));
             push_scrub(scrub, ScrubEntry::credential(value, &placeholder));
             if name == "authorization" {
                 unresolved = Some(name.replace('-', "_").to_ascii_uppercase());
+                // Replay expands just the token, not the whole header, wherever it was echoed.
                 if let Some((_, token)) = value.split_once(' ') {
-                    push_scrub(scrub, ScrubEntry::credential(token.trim(), &placeholder));
+                    push_scrub(scrub, ScrubEntry::credential(token.trim(), &secret_text("AUTHORIZATION_TOKEN")));
                 }
             }
             if name == "cookie" {
                 for pair in value.split(';') {
-                    if let Some((_, v)) = pair.trim().split_once('=') {
-                        push_scrub(scrub, ScrubEntry::credential(v, &placeholder));
+                    if let Some((cookie, v)) = pair.trim().split_once('=') {
+                        let cookie = cookie.trim();
+                        // A cookie like `locale=en-US` is not a secret; only credential-named
+                        // cookies and long values are scrubbed from other strings.
+                        if is_credential_key(cookie) || v.chars().count() >= MIN_CORRELATED_CHARS {
+                            push_scrub(scrub, ScrubEntry::credential(v, &secret_text(&format!("COOKIE_{cookie}"))));
+                        }
                     }
                 }
             }
             *value = placeholder;
         } else {
-            redact_urls(value, ph, scrub);
+            redact_urls(value, scrub);
         }
     }
     for (k, v) in ex.request.query.iter_mut() {
         if is_credential_key(k) && !v.is_empty() && !v.contains("${") {
-            let placeholder = ph.secret(k);
+            let placeholder = secret_text(k);
             push_scrub(scrub, ScrubEntry::credential(v, &placeholder));
             *v = placeholder;
         } else {
-            redact_urls(v, ph, scrub);
+            redact_urls(v, scrub);
         }
     }
     match &mut ex.request.body {
-        Some(Body::Json(j)) => redact_json(j, ph, scrub),
+        Some(Body::Json(j)) => redact_json(j, scrub),
         Some(Body::Form(f)) => {
             for (k, v) in f.iter_mut() {
                 if is_credential_key(k) && !v.is_empty() && !v.contains("${") {
-                    let placeholder = ph.secret(k);
+                    let placeholder = secret_text(k);
                     push_scrub(scrub, ScrubEntry::credential(v, &placeholder));
                     *v = placeholder;
                 } else {
-                    redact_urls(v, ph, scrub);
+                    redact_urls(v, scrub);
                 }
             }
         }
@@ -778,8 +839,11 @@ fn collect_response_credentials(w: &mut Work, scrub: &mut Vec<ScrubEntry>) {
         if s.is_empty() || w.pending.iter().any(|(p, _)| *p == pointer) {
             continue;
         }
-        if is_credential_key(segments.last().map_or("", String::as_str)) {
+        let key = segments.last().map_or("", String::as_str);
+        if is_credential_key(key) {
             push_scrub(scrub, ScrubEntry::response_credential(&s));
+            // An earlier request that already held the value gets a secret placeholder.
+            push_scrub(scrub, ScrubEntry::credential(&s, &secret_text(key)));
             w.pending.push((pointer, Reason::Credential));
         } else {
             let urls = url_credentials(&s);
@@ -875,9 +939,25 @@ fn finish_expect(w: &mut Work, ids: &[String], text_entries: &[&ScrubEntry], rec
         }
         _ if w.body.is_empty() => None,
         (Kind::Text, _) => {
-            let mut text = String::from_utf8_lossy(&w.body).into_owned();
+            let original = String::from_utf8_lossy(&w.body).into_owned();
+            let mut text = original.clone();
             scrub_string(&mut text, text_entries);
-            Some(ExpectBody { text: Some(text), ..ExpectBody::default() })
+            if text == original {
+                Some(ExpectBody { text: Some(text), ..ExpectBody::default() })
+            } else {
+                // A scrubbed text would mismatch on every replay: keep only what is stable.
+                static SPLIT: OnceLock<Regex> = OnceLock::new();
+                let split = SPLIT.get_or_init(|| Regex::new(r"\$\{[^}]*\}|<masked>").expect("static regex"));
+                let contains: Vec<String> =
+                    split.split(&text).map(str::trim).filter(|s| s.chars().count() >= MIN_TEXT_CONTAINS_CHARS).map(str::to_string).collect();
+                if contains.is_empty() {
+                    w.ex.weak = true;
+                    report.weak.push(w.ex.id.clone());
+                    None
+                } else {
+                    Some(ExpectBody { text_contains: contains, ..ExpectBody::default() })
+                }
+            }
         }
         _ => Some(ExpectBody { sha256: Some(sha256_hex(&w.body)), ..ExpectBody::default() }),
     };
@@ -902,12 +982,11 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
     let mut used_names = BTreeSet::new();
     correlate(&mut work, &mut used_names, &mut scrub);
 
-    let mut ph = Placeholders(Vec::new());
     let mut jar = BTreeSet::new();
     let mut unresolved: Vec<(usize, String)> = Vec::new();
     for (i, w) in work.iter_mut().enumerate() {
         drop_jar_cookies(&mut w.ex.request.headers, &jar);
-        if let Some(name) = redact_credentials(&mut w.ex, &mut ph, &mut scrub) {
+        if let Some(name) = redact_credentials(&mut w.ex, &mut scrub) {
             unresolved.push((i, name));
         }
         jar.extend(w.set_cookie_names.iter().cloned());
@@ -927,7 +1006,7 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
     let mut restart = false;
     for w in &work {
         if let Some((ct, text)) = &w.multipart {
-            if let Some(problem) = multipart_problem(ct, text, &scrub) {
+            if let Some(problem) = multipart_problem(ct, text, &scrub, w.multipart_reuse) {
                 dropped.insert(w.idx, format!("{} {}: {problem}", w.ex.request.method, w.ex.request.path));
                 excluded.insert(w.idx);
                 restart = true;
@@ -963,7 +1042,7 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
         report.unresolved_credential_hints.push(unresolved_hint(&ids[i], &name));
     }
     report.kept = work.len();
-    report.placeholders = ph.0;
+    report.placeholders = secret_placeholders(&work);
     let file = ExchangeFile { schema_version: 1, recorded_origins: opts.origins.clone(), exchanges: work.into_iter().map(|w| w.ex).collect() };
     Ok(Pass::Done(Box::new((file, report))))
 }

@@ -334,8 +334,10 @@ fn replaced_values_are_scrubbed_from_every_sink() {
     assert!(signup.masks.iter().any(|m| m.pointer == "/echo" && m.reason == "Credential value"));
     assert!(signup.masks.iter().any(|m| m.pointer == "/again" && m.reason.starts_with("Correlated value reused by x002")));
     assert!(matches!(&file.exchanges[3].request.body, Some(Body::Form(f)) if f.contains(&("password_confirmation".into(), "${secret:PASSWORD}".into()))));
-    assert_eq!(file.exchanges[3].expect.body.as_ref().unwrap().text.as_deref(), Some("<r>${secret:PASSWORD}</r>"));
-    assert_eq!(file.exchanges[2].expect.body.as_ref().unwrap().text.as_deref(), Some("you are ${secret:AUTHORIZATION}"));
+    // Scrubbed text with no stable segment of 8+ characters is weak, never a literal `text`.
+    for i in [2, 3] {
+        assert!(file.exchanges[i].weak && file.exchanges[i].expect.body.is_none() && rep.weak.contains(&file.exchanges[i].id));
+    }
 }
 
 #[test]
@@ -474,4 +476,100 @@ fn human_output_lists_warnings() {
     let (code, stdout, _) = run_recast(tmp.path(), &["http", "import-har", "--har", mp.to_str().unwrap(), "--origin", "api=http://127.0.0.1:41001", "--out", out.to_str().unwrap()]);
     assert_eq!(code, 0);
     assert!(stdout.contains("warning: dropped Exchange POST /login: field `password` is a credential"), "{stdout}");
+}
+
+// ---- fix round 2 ----
+
+const MP: &str = "multipart/form-data; boundary=B";
+
+fn mp_headers() -> Value {
+    json!([{"name": "Content-Type", "value": MP}])
+}
+
+#[test]
+fn multipart_part_holding_a_response_side_secret_is_dropped() {
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", json!([]), None, 200, "application/json", r#"{"accessToken":"tok-LONGLONGLONG-0123456789"}"#),
+        har_entry("POST", "/upload", mp_headers(), Some((MP, &multipart_text("auth", "tok-LONGLONGLONG-0123456789"))), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges.len(), 1);
+    assert_eq!(rep.dropped_multipart.len(), 1);
+    assert_absent(&file, &rep, &["tok-LONGLONGLONG-0123456789"]);
+}
+
+#[test]
+fn multipart_reusing_a_csrf_or_response_value_is_dropped_and_short_values_match_as_substrings() {
+    let html = r#"<form><input type="hidden" name="csrfmiddlewaretoken" value="csrfVALUE1234567890"></form>"#;
+    let page = json!({
+        "startedDateTime": "2026-12-09T10:00:00Z",
+        "request": {"method": "GET", "url": "http://127.0.0.1:41001/form", "headers": [], "queryString": []},
+        "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}], "content": {"mimeType": "text/html", "text": html}},
+    });
+    let (file, rep) = import_entries(vec![
+        page,
+        har_entry("POST", "/up", mp_headers(), Some((MP, &multipart_text("note", "csrfVALUE1234567890"))), 200, "application/json", "{}"),
+        har_entry("POST", "/set", json!([]), Some(("application/json", r#"{"password":"ab"}"#)), 200, "application/json", "{}"),
+        har_entry("POST", "/up2", mp_headers(), Some((MP, &multipart_text("note", "xx ab yy"))), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges.len(), 2);
+    assert_eq!(
+        rep.dropped_multipart,
+        vec![
+            "POST /up: multipart part reuses a recorded value; correlation inside multipart is not supported".to_string(),
+            "POST /up2: a part holds a value replaced elsewhere in the import".to_string(),
+        ]
+    );
+    assert_absent(&file, &rep, &["csrfVALUE1234567890"]);
+}
+
+#[test]
+fn short_credential_leaves_become_captures_and_earlier_requests_get_secret_placeholders() {
+    let (file, rep) = import_entries(vec![
+        har_entry("GET", "/early", json!([{"name": "X-Seen", "value": "st-12345678"}]), None, 200, "application/json", "{}"),
+        har_entry("POST", "/login", json!([]), None, 200, "application/json", r#"{"sessionToken":"st-12345678"}"#),
+        har_entry("GET", "/me", json!([{"name": "X-Session", "value": "st-12345678"}]), None, 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges[1].captures[0].name, "sessiontoken");
+    assert_eq!(file.exchanges[2].request.headers.get("x-session").map(String::as_str), Some("${sessiontoken}"));
+    assert_eq!(file.exchanges[0].request.headers.get("x-seen").map(String::as_str), Some("${secret:SESSIONTOKEN}"));
+    assert!(rep.placeholders.contains(&"SESSIONTOKEN".to_string()));
+    assert_absent(&file, &rep, &["st-12345678"]);
+}
+
+#[test]
+fn cookie_values_and_bearer_tokens_get_their_own_placeholders() {
+    let (file, rep) = import_entries(vec![
+        har_entry(
+            "GET", "/search", json!([{"name": "Cookie", "value": "locale=en-US; sid=sessionvalue99"}, {"name": "Accept-Language", "value": "en-US,en;q=0.9"}, {"name": "X-Echo", "value": "sessionvalue99"}]),
+            None, 200, "application/json", "{}",
+        ),
+        har_entry("GET", "/tokens/ext-token-abcdef", json!([{"name": "Authorization", "value": "Bearer ext-token-abcdef"}]), None, 200, "application/json", "{}"),
+    ]);
+    let h = &file.exchanges[0].request.headers;
+    assert_eq!(h.get("cookie").map(String::as_str), Some("${secret:COOKIE}"));
+    assert_eq!(h.get("accept-language").map(String::as_str), Some("en-US,en;q=0.9"));
+    assert_eq!(h.get("x-echo").map(String::as_str), Some("${secret:COOKIE_SID}"));
+    assert_eq!(file.exchanges[1].request.path, "/tokens/${secret:AUTHORIZATION_TOKEN}");
+    assert_eq!(file.exchanges[1].request.headers.get("authorization").map(String::as_str), Some("${secret:AUTHORIZATION}"));
+    for name in ["COOKIE", "COOKIE_SID", "AUTHORIZATION", "AUTHORIZATION_TOKEN"] {
+        assert!(rep.placeholders.contains(&name.to_string()), "{name} missing from {:?}", rep.placeholders);
+    }
+    assert!(!rep.placeholders.contains(&"COOKIE_LOCALE".to_string()));
+}
+
+#[test]
+fn scrubbed_text_expectations_become_text_contains_or_weak() {
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", json!([]), Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "text/plain", "welcome back, hunter2-secret, enjoy your stay"),
+        har_entry("POST", "/login2", json!([]), Some(("application/json", r#"{"password":"hunter2-secret"}"#)), 200, "text/plain", "hi hunter2-secret"),
+        har_entry("GET", "/plain", json!([]), None, 200, "text/plain", "nothing replaced here"),
+    ]);
+    let first = &file.exchanges[0];
+    let body = first.expect.body.as_ref().unwrap();
+    assert!(body.text.is_none());
+    assert_eq!(body.text_contains, vec!["welcome back,".to_string(), ", enjoy your stay".to_string()]);
+    assert!(!first.weak);
+    let second = &file.exchanges[1];
+    assert!(second.weak && second.expect.body.is_none() && rep.weak.contains(&second.id));
+    assert_eq!(file.exchanges[2].expect.body.as_ref().unwrap().text.as_deref(), Some("nothing replaced here"));
 }
