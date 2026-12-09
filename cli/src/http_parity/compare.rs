@@ -4,7 +4,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::model::{pointer_segments, Exchange, Matcher};
+use super::model::{path_matches, pointer_segments, Exchange, Matcher};
 
 const MASKED: &str = "<masked>";
 
@@ -55,10 +55,6 @@ fn pointer_string(path: &[String]) -> String {
     path.iter()
         .map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1")))
         .collect()
-}
-
-fn path_matches(pattern: &[String], path: &[String]) -> bool {
-    pattern.len() == path.len() && pattern.iter().zip(path).all(|(p, s)| p == "*" || p == s)
 }
 
 fn is_value_matcher(m: &Matcher) -> bool {
@@ -123,8 +119,15 @@ impl<'a> JsonCompare<'a> {
     }
 
     fn check_mask(&mut self, matcher: &Matcher, path: &[String], exp: Option<&Value>, act: &Value) {
+        if let (Matcher::Type, Some(e)) = (matcher, exp) {
+            if type_name(e) != type_name(act) {
+                let actual = json!({ "type": type_name(act), "value": act });
+                self.push("mask", path, json!(format!("type:{}", type_name(e))), actual);
+            }
+            return;
+        }
         let ok = match matcher {
-            Matcher::Type => exp.is_none_or(|e| type_name(e) == type_name(act)),
+            Matcher::Type => true,
             Matcher::Present | Matcher::Any => true,
             Matcher::Regex(p) => act.as_str().is_some_and(|s| Regex::new(p).is_ok_and(|re| re.is_match(s))),
             Matcher::DateShaped => act.as_str().is_some_and(is_date_shaped),
@@ -164,7 +167,9 @@ impl<'a> JsonCompare<'a> {
 
     fn compare_present(&mut self, path: &mut Vec<String>, e: &Value, a: &Value, unordered: bool, epsilon: Option<f64>) {
         match (e, a) {
-            (Value::String(s), _) if s == MASKED => {}
+            (Value::String(s), _) if s == MASKED => {
+                self.push("mask", path, json!(MASKED), json!("unmasked placeholder"));
+            }
             (Value::Object(eo), Value::Object(ao)) => {
                 let keys: BTreeSet<&String> = eo.keys().chain(ao.keys()).collect();
                 for k in keys {
@@ -298,10 +303,10 @@ fn compare_body(ex: &Exchange, body: &super::model::ExpectBody, actual: &ActualR
     let mut out = Vec::new();
     let actual_type = actual_media_type(actual);
     let expected_html = ex.expect.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && media_type(v) == "text/html");
-    let html = actual_type == "text/html" || expected_html;
     let text = || normalize_newlines(&String::from_utf8_lossy(&actual.body));
 
-    if html && body.text_contains.is_empty() {
+    let only_html = body.json.is_none() && body.text.is_none() && body.sha256.is_none();
+    if expected_html && only_html && body.text_contains.is_empty() {
         return out;
     }
     if let Some(expected_json) = &body.json {

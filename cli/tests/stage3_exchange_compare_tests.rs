@@ -193,3 +193,46 @@ fn transcript_handles_text_and_binary_bodies() {
     let r = ActualResponse { status: 200, headers: BTreeMap::new(), body: vec![0xff, 0x00] };
     assert_eq!(transcript_line(&text, &r)["body"]["sha256"].as_str().unwrap().len(), 64);
 }
+
+#[test]
+fn loader_rejects_a_masked_placeholder_without_a_value_mask() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mk = |masks: Value| json!({"schema_version": 1, "recorded_origins": {}, "exchanges": [{"id": "x", "request": {"method": "GET", "path": "/"},
+        "expect": {"status": 200, "body": {"json": {"id": "<masked>", "rows": [{"ts": "<masked>"}]}}}, "masks": masks}]});
+    for (i, masks) in [json!([]), json!([{"pointer": "/id", "match": "unordered", "reason": "r"}, {"pointer": "/rows/*/ts", "match": "type", "reason": "r"}])].into_iter().enumerate() {
+        let p = write_fixture(tmp.path(), &format!("m{i}.json"), mk(masks));
+        assert_eq!(load_exchange_file(&p).unwrap_err().exit_code(), 2, "case {i}");
+    }
+    let ok = mk(json!([{"pointer": "/id", "match": "type", "reason": "r"}, {"pointer": "/rows/*/ts", "match": "date-shaped", "reason": "r"}]));
+    assert!(load_exchange_file(&write_fixture(tmp.path(), "ok.json", ok)).is_ok());
+}
+
+#[test]
+fn unmasked_placeholder_is_a_mismatch_at_compare_time() {
+    let e = ex(json!({"id": "<masked>"}), json!([]));
+    let m = compare_exchange(&e, &resp(200, r#"{"id":null}"#));
+    assert_eq!((m[0].kind.as_str(), m[0].location.as_str()), ("mask", "/id"));
+    assert_eq!(m[0].actual, json!("unmasked placeholder"));
+}
+
+#[test]
+fn json_expectation_answered_with_html_is_a_body_mismatch() {
+    let e: Exchange = serde_json::from_value(json!({"id": "j", "request": {"method": "GET", "path": "/"},
+        "expect": {"status": 200, "body": {"json": {"a": 1}}}})).unwrap();
+    let r = ActualResponse { status: 200, headers: BTreeMap::from([("content-type".into(), "text/html".into())]), body: b"<h1>Oops</h1>".to_vec() };
+    let m = compare_exchange(&e, &r);
+    assert_eq!((m[0].kind.as_str(), m[0].location.as_str()), ("body", "$"));
+    assert_eq!(m[0].actual, json!("response is not JSON"));
+}
+
+#[test]
+fn type_mask_names_the_expected_and_actual_types() {
+    let e = ex(json!({"id": "<masked>"}), json!([{"pointer": "/id", "match": "type", "reason": "generated"}]));
+    let m = compare_exchange(&e, &resp(200, r#"{"id":7}"#));
+    assert_eq!(m[0].kind, "mask");
+    assert_eq!(m[0].expected, json!("type:string"));
+    assert_eq!(m[0].actual, json!({"type": "number", "value": 7}));
+    let n = ex(json!({"id": 5}), json!([{"pointer": "/id", "match": "type", "reason": "generated"}]));
+    assert!(compare_exchange(&n, &resp(200, r#"{"id":9}"#)).is_empty());
+    assert_eq!(compare_exchange(&n, &resp(200, r#"{"id":"9"}"#))[0].expected, json!("type:number"));
+}

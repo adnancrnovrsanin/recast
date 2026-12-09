@@ -142,6 +142,10 @@ pub struct Mask {
 }
 
 /// A parsed Mask matcher.
+///
+/// `Type` compares the JSON type of the actual value with the type of the recorded value.
+/// An expected `"<masked>"` placeholder is a JSON string, so the actual value must be a string;
+/// for non-string values the recorded value stays in the fixture and its JSON type is used.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Matcher {
     Type,
@@ -187,6 +191,36 @@ impl Matcher {
             Matcher::Regex(p) => format!("regex:{p}"),
             Matcher::Approx(e) => format!("approx:{e}"),
         }
+    }
+}
+
+/// True when `path` matches the Mask `pattern`; `*` matches one segment.
+pub fn path_matches(pattern: &[String], path: &[String]) -> bool {
+    pattern.len() == path.len() && pattern.iter().zip(path).all(|(p, s)| p == "*" || p == s)
+}
+
+fn find_uncovered_placeholder(v: &Value, path: &mut Vec<String>, masks: &[Vec<String>]) -> Option<String> {
+    match v {
+        Value::String(s) if s == "<masked>" => {
+            if masks.iter().any(|m| path_matches(m, path)) {
+                None
+            } else {
+                Some(if path.is_empty() { "$".to_string() } else { path.iter().map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1"))).collect() })
+            }
+        }
+        Value::Object(o) => o.iter().find_map(|(k, c)| {
+            path.push(k.clone());
+            let r = find_uncovered_placeholder(c, path, masks);
+            path.pop();
+            r
+        }),
+        Value::Array(a) => a.iter().enumerate().find_map(|(i, c)| {
+            path.push(i.to_string());
+            let r = find_uncovered_placeholder(c, path, masks);
+            path.pop();
+            r
+        }),
+        _ => None,
     }
 }
 
@@ -237,6 +271,17 @@ fn validate_exchange(path: &Path, ex: &Exchange) -> Result<()> {
                 }
             }
             _ => {}
+        }
+    }
+    let value_masks: Vec<Vec<String>> = ex
+        .masks
+        .iter()
+        .filter(|m| !matches!(Matcher::parse(&m.matcher), Ok(Matcher::Unordered | Matcher::Approx(_))))
+        .map(|m| pointer_segments(&m.pointer))
+        .collect();
+    if let Some(j) = ex.expect.body.as_ref().and_then(|b| b.json.as_ref()) {
+        if let Some(loc) = find_uncovered_placeholder(j, &mut Vec::new(), &value_masks) {
+            return Err(invalid(path, format!("Exchange `{}`: `<masked>` at `{loc}` has no value Mask (type, present, regex, date-shaped, any)", ex.id)));
         }
     }
     let html = ex.expect.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && media_type(v) == "text/html");
