@@ -454,7 +454,7 @@ struct LedgerSummary {
 }
 
 /// Canonicalizes an existing path and returns it with `/` separators and no `\?\` prefix.
-fn canonical_existing(flag: &str, raw: &str, want_dir: bool) -> Result<String> {
+pub(crate) fn canonical_existing(flag: &str, raw: &str, want_dir: bool) -> Result<String> {
     let path = PathBuf::from(raw);
     let ok = if want_dir { path.is_dir() } else { path.is_file() };
     if !ok {

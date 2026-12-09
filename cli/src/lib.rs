@@ -10,6 +10,7 @@ pub mod profile_registry;
 pub mod schema;
 pub mod setup_doctor;
 pub mod spec_linter;
+pub mod stacks;
 pub mod state_store;
 pub mod triage;
 pub mod trust_guard;

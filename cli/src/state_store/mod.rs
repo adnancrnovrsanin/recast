@@ -430,7 +430,7 @@ impl StateStore {
         self.write_bytes_atomic(dest, &bytes)
     }
 
-    fn write_text_atomic(&self, dest: &Path, text: &str) -> Result<()> {
+    pub fn write_text_atomic(&self, dest: &Path, text: &str) -> Result<()> {
         self.write_bytes_atomic(dest, text.as_bytes())
     }
 
