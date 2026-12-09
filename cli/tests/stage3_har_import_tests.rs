@@ -581,7 +581,7 @@ fn scrubbed_text_expectations_become_text_contains_or_weak() {
 // ---- fix round 3 ----
 
 #[test]
-fn short_values_match_only_as_whole_delimited_tokens() {
+fn short_values_match_as_bounded_occurrences_never_inside_longer_words() {
     let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
     let form = json!([{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}]);
     let (file, _) = import_entries(vec![
@@ -603,7 +603,9 @@ fn short_values_match_only_as_whole_delimited_tokens() {
     // Inside a longer alphanumeric run a short value never matches.
     assert_eq!(file.exchanges[1].request.path, "/tests/latest");
     assert_eq!(file.exchanges[2].request.path, "/nonexistent");
-    assert_eq!(file.exchanges[1].id, "x002-get-latest");
+    // The ID guard is stricter than the request rule: a slug part containing a scrubbed value
+    // (`latest` holds `test`) becomes `redacted`.
+    assert_eq!(file.exchanges[1].id, "x002-get-redacted");
     let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
     assert_eq!(file.exchanges[1].request.query, pairs(&[("q", "${api_key}"), ("tag", "contest"), ("p", "tests")]));
     // Bounded by non-alphanumerics it matches anywhere; the common word `none` replays as itself.
@@ -746,5 +748,179 @@ fn exchange_ids_never_carry_a_scrubbed_value() {
     ]);
     assert_eq!(file.exchanges[1].id, "x002-get-redacted");
     assert_eq!(file.exchanges[2].id, "x003-get-pw-14chars-report");
+    assert_absent(&file, &rep, &["sentpw-14chars"]);
+}
+
+// ---- fix round 5: percent-escapes, partially correlated credential headers, ID guard ----
+
+/// No probe value (all spelled `SENT...`) may reach the fixture or the report, in any case.
+fn assert_no_sent(file: &ExchangeFile, rep: &ImportReport) {
+    let text = format!("{}{}", serde_json::to_string(file).unwrap(), serde_json::to_string(rep).unwrap());
+    assert!(!text.to_ascii_lowercase().contains("sent"), "a SENT value leaked into the output: {text}");
+}
+
+fn login_with_password() -> Value {
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    har_entry("POST", "/login", ct, Some(("application/json", r#"{"password":"SENTpw-14chars"}"#)), 200, "application/json", "{}")
+}
+
+fn login_returning_token(token: &str) -> Value {
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    har_entry("POST", "/login", ct, Some(("application/json", r#"{"user":"bob"}"#)), 200, "application/json", &format!(r#"{{"accessToken":"{token}"}}"#))
+}
+
+fn with_query_string(mut entry: Value, items: Value) -> Value {
+    entry["request"]["queryString"] = items;
+    entry
+}
+
+#[test]
+fn chrome_query_string_values_are_percent_decoded_on_read() {
+    // q1: Chrome keeps `queryString` values percent-encoded.
+    let search = har_entry("GET", "/search?q=my%20pw%20SENTpw-14chars", json!([]), None, 200, "application/json", "{}");
+    let (file, rep) = import_entries(vec![login_with_password(), with_query_string(search, json!([{"name": "q", "value": "my%20pw%20SENTpw-14chars"}]))]);
+    assert_eq!(file.exchanges[1].request.query, vec![("q".to_string(), "my pw ${secret:PASSWORD}".to_string())]);
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn encoded_redirect_holding_a_short_correlated_token_is_substituted() {
+    // q2: a short correlated token inside a percent-encoded redirect target.
+    let go = har_entry("GET", "/go?next=%2Fhome%3Ftoken%3DSENTtok12", json!([{"name": "Authorization", "value": "Bearer SENTtok12"}]), None, 200, "application/json", "{}");
+    let (file, rep) = import_entries(vec![login_returning_token("SENTtok12"), with_query_string(go, json!([{"name": "next", "value": "%2Fhome%3Ftoken%3DSENTtok12"}]))]);
+    let go = &file.exchanges[1];
+    assert_eq!(go.request.query, vec![("next".to_string(), "/home?token=${accesstoken}".to_string())]);
+    assert_eq!(go.request.headers.get("authorization").map(String::as_str), Some("Bearer ${accesstoken}"));
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn partially_correlated_cookie_header_gets_a_placeholder_per_remaining_cookie() {
+    // q3: `at` is correlated; `csrftoken` was set by script, so no response set it.
+    let (file, rep) = import_entries(vec![
+        login_returning_token("SENTtok12"),
+        har_entry("GET", "/orders", json!([{"name": "Cookie", "value": "at=SENTtok12; csrftoken=SENTcsrf77; theme=SENTdark"}]), None, 200, "application/json", "{}"),
+    ]);
+    let cookie = file.exchanges[1].request.headers.get("cookie").map(String::as_str);
+    assert_eq!(cookie, Some("at=${accesstoken}; csrftoken=${secret:COOKIE_CSRFTOKEN}; theme=${secret:COOKIE_THEME}"));
+    for name in ["COOKIE_CSRFTOKEN", "COOKIE_THEME"] {
+        let hint = rep.unresolved_credential_hints.iter().find(|h| h.placeholder == name).unwrap_or_else(|| panic!("no hint for {name}"));
+        assert_eq!(hint.exchange, "x002-get-orders");
+        assert!(hint.hint.contains(&format!("RECAST_SECRET_{name}")), "{hint:?}");
+    }
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn partially_correlated_cookie_header_with_a_long_token_redacts_remaining_cookies() {
+    // q3l: the same shape with a correlated value of 16+ characters.
+    let (file, rep) = import_entries(vec![
+        login_returning_token("SENTtok-LONG-0123456789"),
+        har_entry("GET", "/orders", json!([{"name": "Cookie", "value": "at=SENTtok-LONG-0123456789; csrftoken=SENTcsrf77"}]), None, 200, "application/json", "{}"),
+    ]);
+    let cookie = file.exchanges[1].request.headers.get("cookie").map(String::as_str);
+    assert_eq!(cookie, Some("at=${accesstoken}; csrftoken=${secret:COOKIE_CSRFTOKEN}"));
+    assert!(rep.unresolved_credential_hints.iter().any(|h| h.placeholder == "COOKIE_CSRFTOKEN"), "{rep:?}");
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn partially_correlated_credential_header_redacts_its_remaining_text_but_keeps_the_scheme() {
+    let (file, rep) = import_entries(vec![
+        login_returning_token("SENTtok12"),
+        har_entry(
+            "GET", "/orders", json!([{"name": "Authorization", "value": "Bearer SENTtok12"}, {"name": "X-Csrf-Token", "value": "SENTtok12.SENTsig99"}]), None, 200,
+            "application/json", "{}",
+        ),
+    ]);
+    let h = &file.exchanges[1].request.headers;
+    assert_eq!(h.get("authorization").map(String::as_str), Some("Bearer ${accesstoken}"));
+    assert_eq!(h.get("x-csrf-token").map(String::as_str), Some("${accesstoken}.${secret:X_CSRF_TOKEN_PART}"));
+    assert!(rep.unresolved_credential_hints.iter().any(|h| h.placeholder == "X_CSRF_TOKEN_PART"), "{rep:?}");
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn percent_escape_before_a_short_secret_in_a_text_expectation_counts_as_a_delimiter() {
+    // q4
+    let (file, rep) = import_entries(vec![
+        login_with_password(),
+        har_entry("GET", "/r", json!([]), None, 200, "text/plain", "redirect=%2Fx%3Fpw%3DSENTpw-14chars done here ok"),
+    ]);
+    let body = file.exchanges[1].expect.body.as_ref().unwrap();
+    assert!(body.text.is_none());
+    assert_eq!(body.text_contains, vec!["redirect=%2Fx%3Fpw%3D".to_string(), "done here ok".to_string()]);
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn percent_escape_before_a_short_secret_in_a_response_leaf_masks_it() {
+    // q5
+    let (file, rep) = import_entries(vec![
+        login_with_password(),
+        har_entry("GET", "/r2", json!([]), None, 200, "application/json", r#"{"next":"/cb%3Fpw%3DSENTpw-14chars","title":"cb"}"#),
+    ]);
+    let r2 = &file.exchanges[1];
+    let body = r2.expect.body.as_ref().unwrap().json.as_ref().unwrap();
+    assert_eq!((body["next"].as_str(), body["title"].as_str()), (Some("<masked>"), Some("cb")));
+    assert!(r2.masks.iter().any(|m| m.pointer == "/next" && m.reason == "Credential value"));
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn percent_escape_before_a_short_secret_in_a_text_request_body_counts_as_a_delimiter() {
+    // q6
+    let (file, rep) = import_entries(vec![
+        login_with_password(),
+        har_entry("POST", "/t", json!([{"name": "Content-Type", "value": "text/plain"}]), Some(("text/plain", "q=pw%3DSENTpw-14chars")), 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges[1].request.body, Some(Body::Text("q=pw%3D${secret:PASSWORD}".to_string())));
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn percent_escape_before_a_short_secret_in_a_path_and_its_id() {
+    // q7
+    let (file, rep) = import_entries(vec![login_with_password(), har_entry("GET", "/files/pw%3ASENTpw-14chars", json!([]), None, 200, "application/json", "{}")]);
+    let files = &file.exchanges[1];
+    assert_eq!(files.request.path, "/files/pw%3A${secret:PASSWORD}");
+    assert_eq!(files.id, "x002-get-pw-3a-secret-password");
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn values_found_only_after_percent_decoding_are_replaced_in_the_decoded_text() {
+    // The secret holds characters the recording client percent-encoded.
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", ct, Some(("application/json", r#"{"password":"SENT pw/14 chars"}"#)), 200, "application/json", "{}"),
+        har_entry(
+            "POST", "/echo/SENT%20pw%2F14%20chars", json!([{"name": "X-Note", "value": "pw=SENT%20pw%2F14%20chars"}]),
+            Some(("text/plain", "q=SENT%20pw%2F14%20chars&x=1")), 200, "text/plain", "hello%20there%20you SENT%20pw%2F14%20chars back to us",
+        ),
+        har_entry("GET", "/r", json!([]), None, 200, "application/json", r#"{"next":"/cb?pw=SENT%20pw%2F14%20chars","title":"cb"}"#),
+    ]);
+    let echo = &file.exchanges[1];
+    assert_eq!(echo.request.path, "/echo/${secret:PASSWORD}");
+    assert_eq!(echo.request.headers.get("x-note").map(String::as_str), Some("pw=${secret:PASSWORD}"));
+    assert_eq!(echo.request.body, Some(Body::Text("q=${secret:PASSWORD}&x=1".to_string())));
+    // Text expectations keep only segments the recorded (encoded) response really contains.
+    assert_eq!(echo.expect.body.as_ref().unwrap().text_contains, vec!["back to us".to_string()]);
+    assert_eq!(file.exchanges[2].expect.body.as_ref().unwrap().json.as_ref().unwrap()["next"], "<masked>");
+    assert_no_sent(&file, &rep);
+}
+
+#[test]
+fn id_guard_redacts_slug_parts_containing_a_scrubbed_value() {
+    // The request scrub is case-sensitive, so the case variant stays in the path; the ID must not
+    // spell it, even inside a longer slug part.
+    let ct = json!([{"name": "Content-Type", "value": "application/json"}]);
+    let (file, rep) = import_entries(vec![
+        har_entry("POST", "/login", ct, Some(("application/json", r#"{"password":"sentpw-14chars"}"#)), 200, "application/json", "{}"),
+        har_entry("GET", "/files/xSENTPW-14CHARSx", json!([]), None, 200, "application/json", "{}"),
+        har_entry("GET", "/files/report-SENTPW-14CHARS-v2", json!([]), None, 200, "application/json", "{}"),
+    ]);
+    assert_eq!(file.exchanges[1].id, "x002-get-redacted");
+    assert_eq!(file.exchanges[2].id, "x003-get-report-redacted-v2");
     assert_absent(&file, &rep, &["sentpw-14chars"]);
 }

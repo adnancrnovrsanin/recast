@@ -138,6 +138,51 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Decode `%XX` escapes only (`+` stays): the decoded view of a sink that is not form-encoded.
+fn pct_decode_escapes(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            out.push(hex_val(b[i + 1]).unwrap_or(0) * 16 + hex_val(b[i + 2]).unwrap_or(0));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a decoded path for replay, keeping `/`, the RFC 3986 path characters and every
+/// `${...}` placeholder verbatim.
+fn encode_path(path: &str) -> String {
+    const KEEP: &str = "-._~!$&'()*+,;=:@/";
+    let encode = |seg: &str, out: &mut String| {
+        for c in seg.chars() {
+            if c.is_ascii_alphanumeric() || KEEP.contains(c) {
+                out.push(c);
+            } else {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf).bytes().for_each(|b| out.push_str(&format!("%{b:02X}")));
+            }
+        }
+    };
+    let mut out = String::with_capacity(path.len());
+    let mut last = 0;
+    for m in placeholder_re().find_iter(path) {
+        encode(&path[last..m.start()], &mut out);
+        out.push_str(m.as_str());
+        last = m.end();
+    }
+    encode(&path[last..], &mut out);
+    out
+}
+
 fn parse_pairs(s: &str) -> Vec<(String, String)> {
     s.split('&')
         .filter(|p| !p.is_empty())
@@ -169,14 +214,16 @@ fn slugify(s: &str) -> String {
     s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
 }
 
-/// The ID slug of the last path segment. A scrub value spelled out by the slug (say a case
-/// variant the request scrub left alone) is replaced by `redacted`, so no ID carries a secret.
+/// The ID slug of the last segment of the scrubbed path. Final guard: every `-`-separated slug
+/// part that equals or contains a scrub value (raw or percent-decoded, compared in slug form, so
+/// case-insensitively) becomes `redacted`, so no ID carries a secret.
 fn slug(path: &str, scrub: &[ScrubEntry]) -> String {
     let mut s = slugify(path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(""));
     for e in scrub {
-        let raw = slugify(&e.raw);
-        if !raw.is_empty() {
-            replace_value(&mut s, &raw, "redacted");
+        for value in [slugify(&e.raw), slugify(&pct_decode_escapes(&e.raw))] {
+            if !value.is_empty() {
+                s = redact_slug_parts(&s, &value);
+            }
         }
     }
     if s.is_empty() {
@@ -184,6 +231,28 @@ fn slug(path: &str, scrub: &[ScrubEntry]) -> String {
     } else {
         s
     }
+}
+
+/// Replace each run of slug parts overlapping an occurrence of `value` with one `redacted`.
+fn redact_slug_parts(slug: &str, value: &str) -> String {
+    let hits: Vec<(usize, usize)> = slug.match_indices(value).map(|(at, v)| (at, at + v.len())).collect();
+    if hits.is_empty() {
+        return slug.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for part in slug.split('-') {
+        let end = start + part.len();
+        if hits.iter().any(|(a, b)| *a < end && start < *b) {
+            if out.last() != Some(&"redacted") {
+                out.push("redacted");
+            }
+        } else {
+            out.push(part);
+        }
+        start = end + 1;
+    }
+    out.join("-")
 }
 
 fn media_type(content_type: &str) -> String {
@@ -242,6 +311,11 @@ fn map_json_strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 /// JSON body leaves, form values and a text body.
 fn map_request_strings(req: &mut ExRequest, f: &mut dyn FnMut(&mut String)) {
     f(&mut req.path);
+    map_request_values(req, f);
+}
+
+/// `map_request_strings` without the path, which needs its own encoding.
+fn map_request_values(req: &mut ExRequest, f: &mut dyn FnMut(&mut String)) {
     req.headers.values_mut().for_each(&mut *f);
     req.query.iter_mut().for_each(|(_, v)| f(v));
     match &mut req.body {
@@ -259,13 +333,16 @@ fn is_short(raw: &str) -> bool {
 }
 
 /// Start offsets of the occurrences of `raw` in `s` bounded on each side by the start or end of
-/// `s` or a non-alphanumeric character (`Bearer <t>`, `key=<t>`, `<t>.txt`, never `tests`).
+/// `s`, a non-alphanumeric character or a `%XX` escape (`Bearer <t>`, `key=<t>`, `<t>.txt`,
+/// `pw%3D<t>`, never `tests`).
 fn word_positions(s: &str, raw: &str) -> Vec<usize> {
+    let b = s.as_bytes();
     s.match_indices(raw)
         .filter(|(at, _)| {
+            let escape_before = *at >= 3 && b[at - 3] == b'%' && b[at - 2].is_ascii_hexdigit() && b[at - 1].is_ascii_hexdigit();
             let before = s[..*at].chars().next_back();
             let after = s[*at + raw.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+            (escape_before || !before.is_some_and(char::is_alphanumeric)) && !after.is_some_and(char::is_alphanumeric)
         })
         .map(|(at, _)| at)
         .collect()
@@ -277,6 +354,14 @@ fn contains_value(s: &str, raw: &str) -> bool {
         !word_positions(s, raw).is_empty()
     } else {
         s.contains(raw)
+    }
+}
+
+/// `contains_value` on `s` or on its percent-decoded text.
+fn holds_value(s: &str, raw: &str) -> bool {
+    contains_value(s, raw) || {
+        let decoded = pct_decode_escapes(s);
+        decoded != s && contains_value(&decoded, raw)
     }
 }
 
@@ -293,8 +378,28 @@ fn replace_words(s: &str, raw: &str, repl: &str) -> String {
 }
 
 /// Replace the occurrences of `raw` in `s` that `contains_value` counts, never inside an existing
-/// `${...}`. Returns whether it changed.
+/// `${...}`; then, when the percent-decoded text still holds `raw`, replace it there and keep the
+/// decoded text. Returns whether it changed.
 fn replace_value(s: &mut String, raw: &str, repl: &str) -> bool {
+    replace_with_decoding(s, raw, repl, &|d| d.to_string())
+}
+
+/// `replace_value` for a request path: a decoded path is re-encoded so replay can send it.
+fn replace_in_path(path: &mut String, raw: &str, repl: &str) -> bool {
+    replace_with_decoding(path, raw, repl, &encode_path)
+}
+
+fn replace_with_decoding(s: &mut String, raw: &str, repl: &str, store_decoded: &dyn Fn(&str) -> String) -> bool {
+    let mut hit = replace_plain(s, raw, repl);
+    let mut decoded = pct_decode_escapes(s);
+    if decoded != *s && replace_plain(&mut decoded, raw, repl) {
+        *s = store_decoded(&decoded);
+        hit = true;
+    }
+    hit
+}
+
+fn replace_plain(s: &mut String, raw: &str, repl: &str) -> bool {
     if raw.is_empty() || !contains_value(s, raw) {
         return false;
     }
@@ -316,8 +421,8 @@ fn replace_value(s: &mut String, raw: &str, repl: &str) -> bool {
 
 /// Replace `needle` everywhere in the request. Returns whether anything changed.
 fn substitute(req: &mut ExRequest, needle: &str, repl: &str) -> bool {
-    let mut hit = false;
-    map_request_strings(req, &mut |s| hit |= replace_value(s, needle, repl));
+    let mut hit = replace_in_path(&mut req.path, needle, repl);
+    map_request_values(req, &mut |s| hit |= replace_value(s, needle, repl));
     hit
 }
 
@@ -352,9 +457,10 @@ impl ScrubEntry {
         Self { raw: raw.to_string(), placeholder: "<masked>".to_string(), kind: ScrubKind::Credential, response_only: true }
     }
 
-    /// A response JSON string leaf holds the value (bounded for short values): mask it whole.
+    /// A response JSON string leaf holds the value (bounded for short values, raw or
+    /// percent-decoded): mask it whole.
     fn matches(&self, s: &str) -> bool {
-        contains_value(s, &self.raw)
+        holds_value(s, &self.raw)
     }
 
     fn applies_to_request(&self, idx: usize) -> bool {
@@ -471,13 +577,17 @@ fn multipart_parts<'a>(content_type: &str, text: &'a str) -> Vec<(&'a str, &'a s
     parts.into_iter().map(|part| part.split_once("\r\n\r\n").or_else(|| part.split_once("\n\n")).unwrap_or(("", part))).collect()
 }
 
-/// Multipart parts cannot be substituted, so any embedding of a value of 4+ characters counts.
+/// Multipart parts cannot be substituted, so any embedding of a value of 4+ characters counts,
+/// in the raw or the percent-decoded text.
 fn multipart_contains(s: &str, raw: &str) -> bool {
-    if raw.chars().count() >= MIN_MULTIPART_SUBSTRING_CHARS {
-        s.contains(raw)
-    } else {
-        !raw.is_empty() && !word_positions(s, raw).is_empty()
-    }
+    let found = |t: &str| {
+        if raw.chars().count() >= MIN_MULTIPART_SUBSTRING_CHARS {
+            t.contains(raw)
+        } else {
+            !word_positions(t, raw).is_empty()
+        }
+    };
+    !raw.is_empty() && (found(s) || found(&pct_decode_escapes(s)))
 }
 
 /// True when a non-file part value holds `value`.
@@ -592,7 +702,8 @@ fn build_work(k: &Kept<'_>) -> Result<Work> {
     let query: Vec<(String, String)> = match req.get("queryString").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         Some(items) => items
             .iter()
-            .filter_map(|q| Some((q.get("name")?.as_str()?.to_string(), q.get("value").and_then(Value::as_str).unwrap_or("").to_string())))
+            // Chrome keeps these percent-encoded; decode them as `parse_pairs` does the URL.
+            .filter_map(|q| Some((pct_decode(q.get("name")?.as_str()?), pct_decode(q.get("value").and_then(Value::as_str).unwrap_or("")))))
             .collect(),
         None => parse_pairs(&k.url_query),
     };
@@ -820,7 +931,7 @@ fn drop_jar_cookies(headers: &mut BTreeMap<String, String>, jar: &BTreeSet<Strin
 /// the hint for the header alone would still fail at replay.
 fn value_placeholder_hints(work: &[Work]) -> Vec<UnresolvedHint> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\$\{secret:(AUTHORIZATION_TOKEN|COOKIE_[A-Z0-9_]+)\}").expect("static regex"));
+    let re = RE.get_or_init(|| Regex::new(r"\$\{secret:(AUTHORIZATION_TOKEN|COOKIE_[A-Z0-9_]+|[A-Z0-9_]+_PART(?:_[0-9]+)?)\}").expect("static regex"));
     let mut hints: Vec<UnresolvedHint> = Vec::new();
     for w in work {
         let mut req = w.ex.request.clone();
@@ -832,6 +943,8 @@ fn value_placeholder_hints(work: &[Work]) -> Vec<UnresolvedHint> {
                 }
                 let what = if name == "AUTHORIZATION_TOKEN" {
                     "the bearer token without the scheme (the part after `Bearer `)".to_string()
+                } else if !name.starts_with("COOKIE_") {
+                    "the recorded header text this placeholder stands for (the part no earlier Exchange produced)".to_string()
                 } else {
                     format!("the value of the `{}` cookie (the part after `=`)", name.trim_start_matches("COOKIE_").to_ascii_lowercase())
                 };
@@ -856,12 +969,75 @@ fn unresolved_hint(id: &str, placeholder: &str) -> UnresolvedHint {
     }
 }
 
+/// `Authorization` schemes kept in front of a placeholder (`Bearer ${accesstoken}`).
+const AUTH_SCHEMES: &[&str] = &["basic", "bearer", "digest", "dpop", "hoba", "mutual", "negotiate", "ntlm", "oauth", "token"];
+
+/// Replace the text of `value` outside its `${...}` placeholders, trimmed of non-alphanumerics at
+/// each end, with `${secret:BASE}` (`BASE_2`, ... for later pieces), and scrub each replaced piece
+/// elsewhere. With `keep_scheme`, a leading `Scheme ` from `AUTH_SCHEMES` stays.
+fn redact_outside_placeholders(value: &str, base: &str, keep_scheme: bool, scrub: &mut Vec<ScrubEntry>) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pieces = 0;
+    let mut redact = |seg: &str, at_start: bool, out: &mut String| {
+        let word = seg.trim_end();
+        if keep_scheme && at_start && word.len() < seg.len() && AUTH_SCHEMES.contains(&word.to_ascii_lowercase().as_str()) {
+            out.push_str(seg);
+            return;
+        }
+        let (Some(first), Some(last)) = (seg.find(char::is_alphanumeric), seg.rfind(char::is_alphanumeric)) else {
+            out.push_str(seg);
+            return;
+        };
+        let end = last + seg[last..].chars().next().map_or(1, char::len_utf8);
+        pieces += 1;
+        let placeholder = if pieces == 1 { secret_text(base) } else { secret_text(&format!("{base}_{pieces}")) };
+        push_scrub(scrub, ScrubEntry::credential(&seg[first..end], &placeholder));
+        out.push_str(&seg[..first]);
+        out.push_str(&placeholder);
+        out.push_str(&seg[end..]);
+    };
+    let mut last = 0;
+    for m in placeholder_re().find_iter(value) {
+        redact(&value[last..m.start()], last == 0, &mut out);
+        out.push_str(m.as_str());
+        last = m.end();
+    }
+    redact(&value[last..], last == 0, &mut out);
+    out
+}
+
+/// A credential header that already holds a `${...}` substitution: every other cookie value
+/// (Cookie) or every other piece of text (other headers) gets its own secret placeholder.
+fn redact_partial_credential_header(name: &str, value: &mut String, scrub: &mut Vec<ScrubEntry>) {
+    if name == "cookie" {
+        let items: Vec<String> = value
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|item| match item.split_once('=') {
+                Some((cookie, v)) => {
+                    let cookie = cookie.trim();
+                    format!("{cookie}={}", redact_outside_placeholders(v.trim(), &format!("COOKIE_{cookie}"), false, scrub))
+                }
+                None => redact_outside_placeholders(item, "COOKIE", false, scrub),
+            })
+            .collect();
+        *value = items.join("; ");
+    } else {
+        let keep_scheme = name == "authorization" || name == "proxy-authorization";
+        *value = redact_outside_placeholders(value, &format!("{name}_PART"), keep_scheme, scrub);
+    }
+}
+
 /// Step 5: remaining credentials become `${secret:NAME}` placeholders; every replaced value goes
 /// to the scrub list. Returns the unresolved `Authorization` placeholder, if any.
 fn redact_credentials(ex: &mut Exchange, scrub: &mut Vec<ScrubEntry>) -> Option<String> {
     let mut unresolved = None;
     for (name, value) in ex.request.headers.iter_mut() {
-        if (CREDENTIAL_HEADERS.contains(&name.as_str()) || is_credential_key(name)) && !value.contains("${") {
+        let credential_header = CREDENTIAL_HEADERS.contains(&name.as_str()) || is_credential_key(name);
+        if credential_header && value.contains("${") {
+            redact_partial_credential_header(name, value, scrub);
+        } else if credential_header {
             let placeholder = secret_text(&name.replace('-', "_"));
             push_scrub(scrub, ScrubEntry::credential(value, &placeholder));
             if name == "authorization" {
@@ -1031,11 +1207,16 @@ fn finish_expect(w: &mut Work, ids: &[String], text_entries: &[&ScrubEntry], rec
             if text == original {
                 Some(ExpectBody { text: Some(text), ..ExpectBody::default() })
             } else {
-                // A scrubbed text would mismatch on every replay: keep only what is stable.
+                // A scrubbed text would mismatch on every replay: keep only what is stable. Text
+                // scrubbed in its percent-decoded form keeps only segments the recorded body holds.
                 static SPLIT: OnceLock<Regex> = OnceLock::new();
                 let split = SPLIT.get_or_init(|| Regex::new(r"\$\{[^}]*\}|<masked>").expect("static regex"));
-                let contains: Vec<String> =
-                    split.split(&text).map(str::trim).filter(|s| s.chars().count() >= MIN_TEXT_CONTAINS_CHARS).map(str::to_string).collect();
+                let contains: Vec<String> = split
+                    .split(&text)
+                    .map(str::trim)
+                    .filter(|s| s.chars().count() >= MIN_TEXT_CONTAINS_CHARS && original.contains(s))
+                    .map(str::to_string)
+                    .collect();
                 if contains.is_empty() {
                     w.ex.weak = true;
                     report.weak.push(w.ex.id.clone());
@@ -1086,7 +1267,9 @@ fn run_pass(kept: &[Kept<'_>], excluded: &mut BTreeSet<usize>, dropped: &mut BTr
     }
     for (i, w) in work.iter_mut().enumerate() {
         let entries = sorted_entries(&scrub, &|e| e.applies_to_request(i));
-        map_request_strings(&mut w.ex.request, &mut |s| scrub_string(s, &entries));
+        for e in entries {
+            substitute(&mut w.ex.request, &e.raw, &e.placeholder);
+        }
     }
 
     let mut restart = false;
