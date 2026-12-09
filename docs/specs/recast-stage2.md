@@ -117,5 +117,5 @@ Pure-Rust inspection evaluates in strict priority order:
 - Version 2 capabilities: `game` `Profile` (Unity Mono/IL2CPP, Unreal, Godot, RenderDoc, simulation checks), thin MCP server, and OS-enforced hard clean-room sandboxing or `PreToolUse` Vault read blocking.
 - Stage 2 `spec_linter` pattern additions (kept on Stage 1 rules).
 - Full external Phase 2B pilot migrations (Stage 2 completes on deterministic in-repo fixtures, seam suites, and local tool smoke tests).
-- Lucy's two-layer UI vision gate implementation (developed separately against Recast's frozen `ui_check_cmd` v1 contract).
+- Lucy's two-layer UI vision gate implementation (implemented separately in the `lucy` repository as `skills/look/scripts/look-compare.mjs`, Lucy ADR-0028, against Recast's frozen `ui_check_cmd` v1 contract).
 - Committing third-party binaries or migrated pilot workspaces into this repository.
