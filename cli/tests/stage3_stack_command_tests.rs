@@ -22,6 +22,7 @@ struct FakeLauncher {
     envs: Mutex<Vec<Vec<(String, String)>>>,
     killed: Mutex<Vec<u32>>,
     log_text: Option<String>,
+    fail_kill: bool,
 }
 
 impl FakeLauncher {
@@ -42,11 +43,20 @@ impl ProcessLauncher for FakeLauncher {
     }
 
     fn is_alive(&self, pid: u32) -> bool {
-        pid == 4242 && !self.spawned.lock().unwrap().is_empty() && !self.killed.lock().unwrap().contains(&pid)
+        // PID 4242 is the Stack's process once spawned; PID 777 is an unrelated live process.
+        let ours = pid == 4242 && !self.spawned.lock().unwrap().is_empty();
+        (ours || pid == 777) && !self.killed.lock().unwrap().contains(&pid)
+    }
+
+    fn identity(&self, pid: u32) -> Option<String> {
+        self.is_alive(pid).then(|| format!("fake-start-{pid}"))
     }
 
     fn kill_tree(&self, pid: u32) -> Result<()> {
         self.killed.lock().unwrap().push(pid);
+        if self.fail_kill {
+            return Err(RecastError::ToolError { tool: "stack".into(), message: "access denied".into() });
+        }
         Ok(())
     }
 }
@@ -215,6 +225,64 @@ fn unhealthy_start_stores_log_tail_and_returns_stack_unhealthy() {
     assert_eq!(stack_up(&env, StackSide::Target).unwrap_err().code(), "stack_unhealthy");
     assert!(vault_contains(&t.ws, "stacks", "boom line"));
     assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+    assert_eq!(*launcher.killed.lock().unwrap(), vec![4242], "the unhealthy process is stopped");
+}
+
+#[test]
+fn unhealthy_start_with_failed_kill_keeps_runtime_file_and_reports_the_kill_error() {
+    let t = command_stack_ws_with_timeout(TrustLevel::Trusted, 1);
+    let launcher = FakeLauncher { fail_kill: true, ..FakeLauncher::writing_log("boom line\n") };
+    let env = t.env(&launcher, &AlwaysErr, Confirmation::None);
+    let err = stack_up(&env, StackSide::Target).unwrap_err();
+    assert_eq!(err.code(), "stack_unhealthy");
+    assert!(err.to_string().contains("access denied") && err.to_string().contains("4242"), "{err}");
+    assert!(vault_contains(&t.ws, "stacks", "boom line"), "the log tail is stored even after a failed kill");
+    assert!(t.ws.join(".recast/runtime/stacks/target.json").is_file(), "down can retry");
+}
+
+fn write_runtime(t: &Ws, pid: u32, identity: &str) {
+    let dir = t.ws.join(".recast/runtime/stacks");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("target.json"), format!("{{\"pid\": {pid}, \"identity\": \"{identity}\"}}")).unwrap();
+}
+
+#[test]
+fn stale_runtime_file_with_reused_pid_is_dead_for_down_and_up() {
+    let t = command_stack_ws(TrustLevel::Trusted);
+    let launcher = FakeLauncher::default();
+    let env = t.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    // PID 777 is alive but belongs to an unrelated process (different identity).
+    write_runtime(&t, 777, "started-long-ago");
+    assert_eq!(stack_status(&env, StackSide::Target).unwrap()["running"], false);
+    stack_down(&env, StackSide::Target, false).unwrap();
+    assert!(launcher.killed.lock().unwrap().is_empty(), "never kill a process we did not start");
+    assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+
+    write_runtime(&t, 777, "started-long-ago");
+    let up = stack_up(&env, StackSide::Target).unwrap();
+    assert_eq!(up["already_running"], false);
+    assert_eq!(launcher.spawned.lock().unwrap().len(), 1, "up starts fresh");
+}
+
+#[test]
+fn stale_runtime_file_naming_a_dead_pid_is_cleared_by_down() {
+    let t = command_stack_ws(TrustLevel::Trusted);
+    let launcher = FakeLauncher::default();
+    let env = t.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    write_runtime(&t, 31337, "fake-start-31337");
+    stack_down(&env, StackSide::Target, false).unwrap();
+    assert!(launcher.killed.lock().unwrap().is_empty());
+    assert!(!t.ws.join(".recast/runtime/stacks/target.json").exists());
+}
+
+#[test]
+fn down_and_status_are_not_trust_gated_but_logs_is() {
+    let t = command_stack_ws(TrustLevel::Prompt);
+    let launcher = FakeLauncher::default();
+    let env = t.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    stack_down(&env, StackSide::Target, false).unwrap();
+    assert_eq!(stack_status(&env, StackSide::Target).unwrap()["running"], false);
+    assert_eq!(stack_logs(&env, StackSide::Target).unwrap_err().code(), "trust_denied");
 }
 
 #[test]
@@ -352,6 +420,28 @@ fn external_env_in_env_file_blocks_up_until_acknowledged() {
     let envs = launcher.envs.lock().unwrap();
     assert!(envs[0].contains(&("PAYMENTS_URL".to_string(), "https://pay.example.com/api".to_string())));
     assert!(envs[0].contains(&("PLAIN".to_string(), "value".to_string())));
+}
+
+#[test]
+fn host_valued_env_names_are_checked_like_compose() {
+    let blocked = workspace(TrustLevel::Trusted, ScriptRunner::default(), |cfg, ws| {
+        let file = ws.join("app.env");
+        fs::write(&file, "DB_HOST=db.prod.example.com\n").unwrap();
+        cfg.env_file = Some(file.to_string_lossy().replace('\\', "/"));
+    });
+    let launcher = FakeLauncher::default();
+    let env = blocked.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    let err = stack_up(&env, StackSide::Target).unwrap_err();
+    assert_eq!(err.code(), "gate_blocked");
+    assert!(err.to_string().contains("DB_HOST"), "{err}");
+
+    let allowed = workspace(TrustLevel::Trusted, ScriptRunner::default(), |cfg, ws| {
+        let file = ws.join("app.env");
+        fs::write(&file, "DB_HOST=localhost\nCACHE_HOST=127.0.0.1\n").unwrap();
+        cfg.env_file = Some(file.to_string_lossy().replace('\\', "/"));
+    });
+    let env = allowed.env(&launcher, &AlwaysOk(200), Confirmation::None);
+    stack_up(&env, StackSide::Target).unwrap();
 }
 
 #[test]

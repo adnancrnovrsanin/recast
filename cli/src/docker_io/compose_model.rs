@@ -114,6 +114,12 @@ fn redact_urls(text: &str) -> String {
 }
 
 /// Hostname of a `scheme://[userinfo@]host[:port]/...` value, userinfo ending at the last `@`.
+/// The host an env entry points at: the URL host of any value, else a non-empty `*_HOST` value.
+/// Shared by the Compose and `command` Stack external-dependency checks.
+pub fn env_value_host(name: &str, value: &str) -> Option<String> {
+    url_host(value).or_else(|| (name.ends_with("_HOST") && !value.is_empty()).then(|| value.to_string()))
+}
+
 pub fn url_host(value: &str) -> Option<String> {
     let rest = &value[scheme_prefix_len(value)?..];
     let token = &rest[..token_end(rest)];
@@ -260,10 +266,8 @@ fn project_environment(service: &Value) -> (Vec<String>, BTreeMap<String, String
     let mut hosts = BTreeMap::new();
     for (name, value) in &entries {
         let Some(value) = value else { continue };
-        if let Some(host) = url_host(value) {
+        if let Some(host) = env_value_host(name, value) {
             hosts.insert(name.clone(), host);
-        } else if name.ends_with("_HOST") && !value.is_empty() {
-            hosts.insert(name.clone(), value.clone());
         }
     }
     (entries.into_keys().collect(), hosts)

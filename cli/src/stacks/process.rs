@@ -16,6 +16,8 @@ pub trait ProcessLauncher: Send + Sync {
     /// stdout and stderr to `log_path`. Returns the process ID.
     fn spawn_detached(&self, argv: &[String], cwd: &Path, env: &[(String, String)], log_path: &Path) -> Result<u32>;
     fn is_alive(&self, pid: u32) -> bool;
+    /// A token naming this exact process (its start time); a reused PID gives a different one.
+    fn identity(&self, pid: u32) -> Option<String>;
     fn kill_tree(&self, pid: u32) -> Result<()>;
 }
 
@@ -33,6 +35,30 @@ mod handles {
         fn GetStdHandle(n_std_handle: u32) -> isize;
         fn GetHandleInformation(h_object: isize, lp_dw_flags: *mut u32) -> i32;
         fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    /// The process creation time (FILETIME ticks), or `None` when the process cannot be opened.
+    pub(super) fn creation_time(pid: u32) -> Option<u64> {
+        // SAFETY: the handle is checked before use and closed exactly once; FILETIME is a
+        // little-endian pair of u32, so a u64 out-parameter has the right layout.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return None;
+            }
+            let (mut creation, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            CloseHandle(handle);
+            (ok != 0).then_some(creation)
+        }
     }
 
     pub(super) struct Guard(Vec<(isize, u32)>);
@@ -132,6 +158,17 @@ impl ProcessLauncher for OsProcessLauncher {
         }
     }
 
+    fn identity(&self, pid: u32) -> Option<String> {
+        #[cfg(windows)]
+        {
+            handles::creation_time(pid).map(|t| t.to_string())
+        }
+        #[cfg(unix)]
+        {
+            unix_identity(pid)
+        }
+    }
+
     fn kill_tree(&self, pid: u32) -> Result<()> {
         #[cfg(windows)]
         {
@@ -170,4 +207,17 @@ impl ProcessLauncher for OsProcessLauncher {
             Ok(())
         }
     }
+}
+
+/// `/proc/<pid>/stat` field 22 (start time in ticks) where available, else `ps -o lstart=`.
+#[cfg(unix)]
+fn unix_identity(pid: u32) -> Option<String> {
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The command name may contain spaces and parentheses; fields resume after the last ')'.
+        let rest = stat.rsplit_once(')')?.1;
+        return rest.split_whitespace().nth(19).map(str::to_string);
+    }
+    let out = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
 }

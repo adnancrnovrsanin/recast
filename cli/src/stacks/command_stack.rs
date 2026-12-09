@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::check_runner::CommandRequest;
-use crate::docker_io::compose_model::url_host;
+use crate::docker_io::compose_model::env_value_host;
 use crate::error::{RecastError, Result};
 use crate::schema::stack::{StackConfig, StackSide};
 
@@ -27,15 +27,30 @@ fn stack_cwd(env: &StackEnv, config: &StackConfig) -> PathBuf {
     config.cwd.as_deref().map_or_else(|| env.store.root().to_path_buf(), PathBuf::from)
 }
 
-/// The PID in the runtime file, when the file exists and parses.
-fn recorded_pid(env: &StackEnv, side: StackSide) -> Option<u32> {
+/// The PID and process identity in the runtime file, when it exists and parses.
+fn recorded(env: &StackEnv, side: StackSide) -> Option<(u32, Option<String>)> {
     let text = fs::read_to_string(runtime_path(env, side)).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    value.get("pid")?.as_u64().and_then(|pid| u32::try_from(pid).ok())
+    let pid = value.get("pid")?.as_u64().and_then(|pid| u32::try_from(pid).ok())?;
+    let identity = value.get("identity").and_then(Value::as_str).map(str::to_string);
+    Some((pid, identity))
 }
 
+/// The recorded PID when that exact process (same identity) is still running; a PID reused by an
+/// unrelated process counts as dead.
 fn live_pid(env: &StackEnv, side: StackSide) -> Option<u32> {
-    recorded_pid(env, side).filter(|pid| env.launcher.is_alive(*pid))
+    let (pid, identity) = recorded(env, side)?;
+    (env.launcher.is_alive(pid) && env.launcher.identity(pid) == identity).then_some(pid)
+}
+
+fn write_runtime(env: &StackEnv, side: StackSide, pid: u32, log: &Path) -> Result<()> {
+    let state = json!({
+        "pid": pid,
+        "identity": env.launcher.identity(pid),
+        "started_at": chrono::Utc::now().to_rfc3339(),
+        "log": log.to_string_lossy().replace('\\', "/"),
+    });
+    env.store.write_text_atomic(&runtime_path(env, side), &serde_json::to_string_pretty(&state)?)
 }
 
 /// `KEY=VALUE` lines; blank lines and `#` comments are skipped, one pair of quotes is stripped.
@@ -89,7 +104,7 @@ fn check_external_env(config: &StackConfig, env_pairs: &[(String, String)], side
         if config.acknowledged_external.contains(name) {
             continue;
         }
-        if let Some(host) = url_host(value).filter(|h| !is_loopback(h)) {
+        if let Some(host) = env_value_host(name, value).filter(|h| !is_loopback(h)) {
             return Err(RecastError::GateBlocked {
                 message: format!(
                     "{name} points to external host {host}; acknowledge it with recast stack set {} ... --ack-external {name}",
@@ -130,6 +145,31 @@ fn tail_lines(text: &str, count: usize) -> String {
     out
 }
 
+/// Stops the unhealthy process first, then stores the log tail. A failed stop keeps the runtime
+/// file so `down` can retry, and is reported in the error.
+fn unhealthy(env: &StackEnv, side: StackSide, pid: u32, log: &Path, err: RecastError) -> RecastError {
+    if !matches!(err, RecastError::StackUnhealthy { .. }) {
+        let _ = env.launcher.kill_tree(pid);
+        return err;
+    }
+    let killed = env.launcher.kill_tree(pid);
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let tail = tail_lines(&text, LOG_TAIL_LINES);
+    let stored = env.store.ingest_vault_bytes("stacks", &format!("{}-unhealthy.log", side.as_str()), tail.as_bytes());
+    let mut message = err.to_string();
+    if let Err(kill_err) = killed {
+        let _ = write_runtime(env, side, pid, log);
+        message = format!(
+            "{message}; the process (PID {pid}) could not be stopped: {kill_err}; run recast stack down {}",
+            side.as_str()
+        );
+    }
+    if let Err(store_err) = stored {
+        message = format!("{message}; the log tail could not be stored: {store_err}");
+    }
+    RecastError::StackUnhealthy { message }
+}
+
 pub(super) fn up(env: &StackEnv, side: StackSide, config: &StackConfig) -> Result<Value> {
     if let Some(pid) = live_pid(env, side) {
         return Ok(json!({"ok": true, "side": side.as_str(), "already_running": true, "pid": pid}));
@@ -148,21 +188,10 @@ pub(super) fn up(env: &StackEnv, side: StackSide, config: &StackConfig) -> Resul
     let pid = env.launcher.spawn_detached(&config.start, &stack_cwd(env, config), &env_pairs, &log)?;
     if let Some(url) = config.health_url.as_deref() {
         if let Err(err) = wait_healthy(env.health, url, config.wait_timeout_secs) {
-            if matches!(err, RecastError::StackUnhealthy { .. }) {
-                let text = fs::read_to_string(&log).unwrap_or_default();
-                let tail = tail_lines(&text, LOG_TAIL_LINES);
-                env.store.ingest_vault_bytes("stacks", &format!("{}-unhealthy.log", side.as_str()), tail.as_bytes())?;
-            }
-            let _ = env.launcher.kill_tree(pid);
-            return Err(err);
+            return Err(unhealthy(env, side, pid, &log, err));
         }
     }
-    let state = json!({
-        "pid": pid,
-        "started_at": chrono::Utc::now().to_rfc3339(),
-        "log": log.to_string_lossy().replace('\\', "/"),
-    });
-    env.store.write_text_atomic(&runtime_path(env, side), &serde_json::to_string_pretty(&state)?)?;
+    write_runtime(env, side, pid, &log)?;
     Ok(json!({"ok": true, "side": side.as_str(), "already_running": false, "pid": pid, "origins": config.origins}))
 }
 

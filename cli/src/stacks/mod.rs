@@ -65,7 +65,7 @@ pub fn stack_up(env: &StackEnv, side: StackSide) -> Result<Value> {
 }
 
 pub fn stack_down(env: &StackEnv, side: StackSide, volumes: bool) -> Result<()> {
-    let config = resolve(env, side, "down", true)?;
+    let config = resolve(env, side, "down", false)?;
     match config.kind {
         StackKind::Command => command_stack::down(env, side, config),
         StackKind::Compose => {
