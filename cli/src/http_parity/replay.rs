@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
 use super::compare::{compare_exchange, transcript_line, ActualResponse, Mismatch};
@@ -136,143 +136,126 @@ impl Ctx<'_> {
 }
 
 /// Replaces secret values with `${secret:NAME}` in everything that reaches an output sink
-/// (mismatches, transcripts, reports). Each secret is matched in its raw form, its Latin-1 lossy
-/// form, and the encodings an echo can take: percent-encoding, JSON escapes, HTML entities, and
-/// JSON-Pointer escapes. Text is scrubbed in one left-to-right pass that takes the longest needle
-/// at each position and copies existing markers verbatim, so markers are never rewritten.
+/// (mismatches, transcripts, reports). One compiled regex (linear time in the text) matches every
+/// secret with each of its characters in any form an echo can give it, mixed freely: raw,
+/// percent-encoded (also twice), `+` for a space, JSON escapes (`\uXXXX`, `\/`, short escapes),
+/// numeric and named HTML entities, and JSON-Pointer escapes. A secret made of Latin-1 characters
+/// also matches its lossy UTF-8 decoding, unless that is only U+FFFD. Existing markers are the
+/// first alternative and are copied verbatim, so markers are never rewritten and scrubbing is
+/// idempotent.
 pub struct Scrubber {
-    /// Longest needle first.
-    forms: Vec<(String, String)>,
+    /// Group 1 matches an existing marker; group `i + 2` matches the secret of `markers[i]`.
+    pattern: Option<Regex>,
+    /// Longest secret first, matching the group order.
+    markers: Vec<String>,
     /// Secret value to marker, for JSON number and boolean leaves.
     exact: Vec<(String, String)>,
-    markers: Vec<String>,
+    /// Leading digits of each numeric secret with at least `NUMERIC_PREFIX_DIGITS` digits, to marker.
+    numeric_prefixes: Vec<(String, String)>,
 }
 
-fn percent_variants(v: &str) -> Vec<String> {
-    fn keep_strict(b: u8) -> bool {
-        b.is_ascii_alphanumeric()
-    }
-    fn keep_form(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_')
-    }
-    fn keep_unreserved(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-    }
-    let mut out = Vec::new();
-    for keep in [keep_strict as fn(u8) -> bool, keep_form, keep_unreserved] {
-        for upper in [true, false] {
-            for plus in [true, false] {
-                out.push(
-                    v.bytes()
-                        .map(|b| match b {
-                            b' ' if plus => "+".to_string(),
-                            _ if keep(b) => (b as char).to_string(),
-                            _ if upper => format!("%{b:02X}"),
-                            _ => format!("%{b:02x}"),
-                        })
-                        .collect::<String>(),
-                );
-            }
+/// A JSON number leaf sharing this many leading digits with a numeric secret is replaced: an
+/// integer too large for `u64` parses as `f64` and keeps only its leading digits.
+const NUMERIC_PREFIX_DIGITS: usize = 10;
+
+/// Hex digits with each letter as a two-case class.
+fn hex_any_case(hex: &str) -> String {
+    hex.chars()
+        .map(|h| if h.is_ascii_alphabetic() { format!("[{}{}]", h.to_ascii_uppercase(), h.to_ascii_lowercase()) } else { h.to_string() })
+        .collect()
+}
+
+/// The alternatives one secret character can take in an echo.
+fn char_pattern(c: char) -> String {
+    let mut utf8 = [0u8; 4];
+    let bytes = c.encode_utf8(&mut utf8).as_bytes();
+    let percent = |prefix: &str| -> String { bytes.iter().map(|b| format!("{prefix}{}", hex_any_case(&format!("{b:02X}")))).collect() };
+    let mut units = [0u16; 2];
+    let json_unicode: String =
+        c.encode_utf16(&mut units).iter().map(|u| format!(r"\\u{}", hex_any_case(&format!("{u:04X}")))).collect();
+    let code = c as u32;
+    let mut alts = vec![
+        regex::escape(&c.to_string()),
+        percent("%"),
+        percent("%25"),
+        json_unicode,
+        format!("&#0*{code};"),
+        format!("&#[xX]0*{};", hex_any_case(&format!("{code:X}"))),
+    ];
+    let special: &[&str] = match c {
+        ' ' => &[r"\+"],
+        '/' => &[r"\\/", "~1"],
+        '~' => &["~0"],
+        '"' => &[r#"\\""#, "(?i:&quot;)"],
+        '\\' => &[r"\\\\"],
+        '&' => &["(?i:&amp;)"],
+        '<' => &["(?i:&lt;)"],
+        '>' => &["(?i:&gt;)"],
+        '\'' => &["(?i:&apos;)"],
+        '\n' => &[r"\\n"],
+        '\r' => &[r"\\r"],
+        '\t' => &[r"\\t"],
+        '\u{8}' => &[r"\\b"],
+        '\u{c}' => &[r"\\f"],
+        _ => &[],
+    };
+    alts.extend(special.iter().map(|s| s.to_string()));
+    format!("(?:{})", alts.join("|"))
+}
+
+/// Every form of one secret: per-character encodings, plus its Latin-1 lossy form when that keeps
+/// at least one character other than U+FFFD (a U+FFFD-only form would label unrelated text).
+fn secret_pattern(value: &str) -> String {
+    let mut forms = vec![value.chars().map(char_pattern).collect::<String>()];
+    if value.chars().all(|c| (c as u32) < 256) {
+        let latin1: Vec<u8> = value.chars().map(|c| c as u8).collect();
+        let lossy = String::from_utf8_lossy(&latin1);
+        if lossy != value && lossy.chars().any(|c| c != '\u{FFFD}') {
+            forms.push(regex::escape(&lossy));
         }
     }
-    out
+    forms.join("|")
 }
 
-#[derive(Clone, Copy)]
-enum JsonEscape {
-    Serde,
-    NonAscii { upper: bool },
-    NonAlnum { upper: bool },
-}
-
-fn json_variant(v: &str, escape_slash: bool, mode: JsonEscape) -> String {
-    let unicode = |c: char, upper: bool| -> String {
-        let mut units = [0u16; 2];
-        c.encode_utf16(&mut units)
-            .iter()
-            .map(|u| if upper { format!("\\u{u:04X}") } else { format!("\\u{u:04x}") })
-            .collect()
-    };
-    v.chars()
-        .map(|c| match mode {
-            _ if c == '/' && escape_slash => "\\/".to_string(),
-            JsonEscape::NonAlnum { upper } if !c.is_ascii_alphanumeric() => unicode(c, upper),
-            JsonEscape::NonAscii { upper } if !c.is_ascii() => unicode(c, upper),
-            _ => {
-                let quoted = Value::String(c.to_string()).to_string();
-                quoted[1..quoted.len() - 1].to_string()
-            }
-        })
-        .collect()
-}
-
-fn html_variants(v: &str) -> Vec<String> {
-    ["&#39;", "&#x27;", "&apos;"]
-        .iter()
-        .map(|apos| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', apos))
-        .collect()
+/// The digits of a numeric secret (optional `-`) without leading zeros.
+fn numeric_digits(value: &str) -> Option<&str> {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.trim_start_matches('0'))
 }
 
 impl Scrubber {
     pub fn new(secrets: &BTreeMap<String, String>) -> Self {
-        let mut forms: Vec<(String, String)> = Vec::new();
-        let mut exact = Vec::new();
-        let mut markers = Vec::new();
-        for (name, value) in secrets.iter().filter(|(_, v)| !v.is_empty()) {
-            let marker = format!("${{secret:{name}}}");
-            markers.push(marker.clone());
-            exact.push((value.clone(), marker.clone()));
-            let mut needles = vec![value.clone(), value.replace('~', "~0").replace('/', "~1")];
-            // A Latin-1 body decoded lossily shows the secret's bytes as U+FFFD.
-            if value.chars().all(|c| (c as u32) < 256) {
-                let latin1: Vec<u8> = value.chars().map(|c| c as u8).collect();
-                needles.push(String::from_utf8_lossy(&latin1).into_owned());
-            }
-            needles.extend(percent_variants(value));
-            needles.extend(html_variants(value));
-            for slash in [false, true] {
-                for mode in [
-                    JsonEscape::Serde,
-                    JsonEscape::NonAscii { upper: false },
-                    JsonEscape::NonAscii { upper: true },
-                    JsonEscape::NonAlnum { upper: false },
-                    JsonEscape::NonAlnum { upper: true },
-                ] {
-                    needles.push(json_variant(value, slash, mode));
-                }
-            }
-            for needle in needles.into_iter().filter(|n| !n.is_empty()) {
-                if !forms.iter().any(|(existing, _)| *existing == needle) {
-                    forms.push((needle, marker.clone()));
-                }
-            }
-        }
-        forms.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
-        Self { forms, exact, markers }
+        let mut entries: Vec<(&String, &String)> = secrets.iter().filter(|(_, v)| !v.is_empty()).collect();
+        // At one position the first alternative that matches wins, so longer secrets go first.
+        entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.chars().count()));
+        let markers: Vec<String> = entries.iter().map(|(name, _)| format!("${{secret:{name}}}")).collect();
+        let exact = entries.iter().zip(&markers).map(|((_, v), m)| ((*v).clone(), m.clone())).collect();
+        let numeric_prefixes = entries
+            .iter()
+            .zip(&markers)
+            .filter_map(|((_, v), m)| numeric_digits(v).filter(|d| d.len() >= NUMERIC_PREFIX_DIGITS).map(|d| (d[..NUMERIC_PREFIX_DIGITS].to_string(), m.clone())))
+            .collect();
+        let pattern = (!entries.is_empty()).then(|| {
+            let marker_alts: Vec<String> = markers.iter().map(|m| regex::escape(m)).collect();
+            let mut groups = vec![format!("({})", marker_alts.join("|"))];
+            groups.extend(entries.iter().map(|(_, v)| format!("({})", secret_pattern(v))));
+            RegexBuilder::new(&groups.join("|"))
+                .size_limit(1 << 30)
+                .dfa_size_limit(1 << 26)
+                .build()
+                .expect("secret scrubber pattern is built from escaped parts")
+        });
+        Self { pattern, markers, exact, numeric_prefixes }
     }
 
     pub fn scrub_text(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut i = 0;
-        while i < text.len() {
-            let rest = &text[i..];
-            // `forms` is longest first, so the first hit is the longest needle at this position.
-            let hit = self.markers.iter().find(|m| rest.starts_with(m.as_str())).map(|m| (m.len(), m.as_str())).or_else(|| {
-                self.forms.iter().find(|(needle, _)| rest.starts_with(needle.as_str())).map(|(needle, marker)| (needle.len(), marker.as_str()))
-            });
-            match hit {
-                Some((len, replacement)) => {
-                    out.push_str(replacement);
-                    i += len;
-                }
-                None => {
-                    let c = rest.chars().next().expect("non-empty rest");
-                    out.push(c);
-                    i += c.len_utf8();
-                }
-            }
-        }
-        out
+        let Some(re) = &self.pattern else { return text.to_string() };
+        re.replace_all(text, |caps: &regex::Captures| match (2..caps.len()).find(|&i| caps.get(i).is_some()) {
+            Some(i) => self.markers[i - 2].clone(),
+            // An existing marker is copied through unchanged.
+            None => caps[0].to_string(),
+        })
+        .into_owned()
     }
 
     pub fn scrub_value(&self, v: &Value) -> Value {
@@ -280,7 +263,21 @@ impl Scrubber {
             Value::String(s) => Value::String(self.scrub_text(s)),
             Value::Array(a) => Value::Array(a.iter().map(|x| self.scrub_value(x)).collect()),
             Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (self.scrub_text(k), self.scrub_value(x))).collect()),
-            Value::Number(_) | Value::Bool(_) => {
+            Value::Number(n) => {
+                let text = v.to_string();
+                // Rust prints an `f64` without an exponent, so its leading digits are comparable.
+                let plain = match n.as_f64() {
+                    Some(f) if n.is_f64() => format!("{f}"),
+                    _ => text.clone(),
+                };
+                let digits: String = plain.chars().filter(char::is_ascii_digit).collect();
+                let digits = digits.trim_start_matches('0');
+                let marker = self.exact.iter().find(|(value, _)| *value == text).map(|(_, m)| m).or_else(|| {
+                    self.numeric_prefixes.iter().find(|(prefix, _)| digits.starts_with(prefix.as_str())).map(|(_, m)| m)
+                });
+                marker.map_or_else(|| v.clone(), |m| Value::String(m.clone()))
+            }
+            Value::Bool(_) => {
                 let text = v.to_string();
                 match self.exact.iter().find(|(value, _)| *value == text) {
                     Some((_, marker)) => Value::String(marker.clone()),

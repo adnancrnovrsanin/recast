@@ -708,3 +708,105 @@ fn the_scrubber_never_rewrites_inside_markers() {
     let both = Scrubber::new(&BTreeMap::from([("S".to_string(), "ab".to_string()), ("L".to_string(), "abc".to_string())]));
     assert_eq!(both.scrub_text("abc ab"), "${secret:L} ${secret:S}");
 }
+
+fn scrub_one(secret: &str, text: &str) -> String {
+    Scrubber::new(&BTreeMap::from([("K".to_string(), secret.to_string())])).scrub_text(text)
+}
+
+/// The echo `encoded` of `secret`, framed by other text, becomes exactly the marker.
+fn assert_scrubbed(secret: &str, encoded: &str) {
+    let out = scrub_one(secret, &format!("<{encoded}>"));
+    assert_eq!(out, "<${secret:K}>", "echo `{encoded}` of `{secret}`");
+    assert!(!out.contains(secret));
+}
+
+#[test]
+fn dotnet_json_escapes_of_a_secret_are_scrubbed() {
+    assert_scrubbed("ab+c/d==", "ab\\u002Bc/d==");
+    assert_scrubbed("ab+c/d==", "ab\\u002bc/d==");
+}
+
+#[test]
+fn go_json_escapes_of_a_secret_are_scrubbed() {
+    assert_scrubbed("a&b+c", "a\\u0026b+c");
+}
+
+#[test]
+fn go_html_template_entities_of_a_secret_are_scrubbed() {
+    assert_scrubbed("ab+c/d==", "ab&#43;c/d==");
+    assert_scrubbed("ab+c/d==", "ab&#x2b;c&#X2F;d&#0061;=");
+}
+
+#[test]
+fn markupsafe_entities_of_a_secret_are_scrubbed() {
+    assert_scrubbed("a\"b", "a&#34;b");
+    assert_scrubbed("a\"b", "a&quot;b");
+}
+
+#[test]
+fn python_quote_with_safe_slash_is_scrubbed() {
+    assert_scrubbed("ab+c/d==", "ab%2Bc/d%3D%3D");
+}
+
+#[test]
+fn js_encode_uri_component_is_scrubbed() {
+    assert_scrubbed("a-b!c/d", "a-b!c%2Fd");
+}
+
+#[test]
+fn double_percent_encoding_is_scrubbed() {
+    assert_scrubbed("ab+c/d==", "ab%252Bc%252Fd%253D%253D");
+}
+
+#[test]
+fn per_character_escapes_cover_astral_and_multibyte_characters() {
+    assert_scrubbed("p\u{1F600}\u{e9} x", "p\\ud83d\\uDE00%C3%A9+x");
+    assert_scrubbed("p\u{1F600}\u{e9} x", "p&#128512;&#xE9;%20x");
+}
+
+#[test]
+fn a_huge_integer_secret_in_a_json_number_leaf_is_scrubbed() {
+    let secret = "12345678901234567890123";
+    let s = Scrubber::new(&BTreeMap::from([("K".to_string(), secret.to_string())]));
+    let v: Value = serde_json::from_str(r#"{"n":12345678901234567890123,"m":[-12345678901234567890123],"ok":42}"#).unwrap();
+    let out = s.scrub_value(&v);
+    assert_eq!(out, json!({"n": "${secret:K}", "m": ["${secret:K}"], "ok": 42}));
+    assert!(!out.to_string().contains("1234567890"), "{out}");
+}
+
+#[test]
+fn scrubbing_is_idempotent_across_encodings() {
+    let secrets = BTreeMap::from([
+        ("A".to_string(), "ab+c/d==".to_string()),
+        ("B".to_string(), "a&b".to_string()),
+        ("C".to_string(), "s".to_string()),
+    ]);
+    let s = Scrubber::new(&secrets);
+    let once = s.scrub_text("x ab%252Bc%252Fd%253D%253D a\\u0026b s ${secret:A} ${secret:Z} &#97;&amp;b");
+    assert_eq!(once, "x ${secret:A} ${secret:B} ${secret:C} ${secret:A} ${${secret:C}ecret:Z} ${secret:B}");
+    assert_eq!(s.scrub_text(&once), once);
+}
+
+#[test]
+fn scrubbing_8_mib_with_20_secrets_is_fast() {
+    let body = "the quick brown fox jumps over the lazy dog 0123456789 ".repeat(8 * 1024 * 1024 / 54);
+    let secrets: BTreeMap<String, String> = (0..20).map(|i| (format!("S{i}"), format!("tok{i}+/=abcdefXYZ"))).collect();
+    let s = Scrubber::new(&secrets);
+    let started = std::time::Instant::now();
+    let out = s.scrub_text(&format!("{body}tok7%2B%2F%3DabcdefXYZ"));
+    let elapsed = started.elapsed();
+    eprintln!("scrubbed {} MiB with 20 secrets in {elapsed:?}", body.len() / (1024 * 1024));
+    assert!(out.ends_with("${secret:S7}"));
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+}
+
+#[test]
+fn per_character_encoded_echoes_stay_out_of_every_output() {
+    assert_echo_hidden_also(
+        "ab+c/d==",
+        r#"{"net":"ab+c/d==","tmpl":"ab&#43;c/d==","py":"ab%2Bc/d%3D%3D","next":"ab%252Bc%252Fd%253D%253D"}"#,
+        vec![],
+        json!({"status": 200, "body": {"json": {"echo": "different"}}}),
+        &["ab&#43;c", "ab%2Bc", "ab%252Bc"],
+    );
+}
