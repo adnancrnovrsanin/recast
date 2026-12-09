@@ -98,10 +98,7 @@ impl StateStore {
         self.write_text_atomic(&self.ledger_md_path(), &render_ledger_md(&ledger, &slices))?;
         self.write_text_atomic(
             &self.recast_dir().join(".gitignore"),
-            "vault/
-cache/
-secrets.local.env
-",
+            "vault/\ncache/\nsecrets.local.env\n",
         )?;
         Ok(())
     }
