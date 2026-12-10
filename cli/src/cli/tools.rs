@@ -166,7 +166,7 @@ pub struct GhidraStartArgs {
 
 #[derive(Debug, Args)]
 pub struct GhidraQueryArgs {
-    /// JSON-RPC method (list_functions, list_strings, list_imports, decompile, xrefs_to, xrefs_from, read_bytes)
+    /// JSON-RPC method (list_functions, list_strings, list_imports, list_exports, list_symbols, decompile, xrefs_to, xrefs_from, read_bytes)
     pub method: String,
 
     /// JSON object of method parameters

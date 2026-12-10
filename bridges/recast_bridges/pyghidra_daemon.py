@@ -47,6 +47,45 @@ def _format_hex(addr: int) -> str:
     return f"0x{addr:x}"
 
 
+def _format_ghidra_address(addr: Any) -> str:
+    """Format a Ghidra Address without corrupting non-default spaces like EXTERNAL:00000003."""
+    text = str(addr.toString())
+    if ":" in text or text.lower().startswith("0x"):
+        return text
+    return f"0x{text}"
+
+
+def _resolve_ghidra_address(program: Any, raw: Any) -> Any:
+    """Resolve hex integers, memory addresses, or space-qualified addresses (e.g. EXTERNAL:00000003)."""
+    af = program.getAddressFactory()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("empty address")
+        # Accept legacy '0xEXTERNAL:00000003' alongside canonical 'EXTERNAL:00000003'.
+        if text.lower().startswith("0x") and ":" in text[2:]:
+            text = text[2:]
+        if ":" in text:
+            resolved = af.getAddress(text)
+            if resolved is None:
+                raise ValueError(f"invalid address: {raw!r}")
+            return resolved
+    addr_int = _normalize_hex_address(raw)
+    return af.getDefaultAddressSpace().getAddress(addr_int)
+
+
+def _iter_defined_strings(program: Any) -> Any:
+    """Iterate defined strings across Ghidra 12+ (DefinedStringIterator) and Ghidra 11 (DefinedDataIterator)."""
+    try:
+        from ghidra.program.util import DefinedStringIterator
+
+        return DefinedStringIterator.forProgram(program)
+    except (ImportError, AttributeError):
+        from ghidra.program.util import DefinedDataIterator
+
+        return DefinedDataIterator.definedStrings(program)
+
+
 def _paginate(
     items: list[dict[str, Any]],
     *,
@@ -98,6 +137,8 @@ class AnalysisBackend(Protocol):
     def list_functions(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def list_strings(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def list_imports(self, params: dict[str, Any]) -> dict[str, Any]: ...
+    def list_exports(self, params: dict[str, Any]) -> dict[str, Any]: ...
+    def list_symbols(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def decompile_source(self, params: dict[str, Any]) -> tuple[str, str, str]: ...
     def xrefs_to(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def xrefs_from(self, params: dict[str, Any]) -> dict[str, Any]: ...
@@ -204,6 +245,59 @@ class StubBackend:
             self._analysis["imports"],
             filter_text=params.get("filter"),
             match_fields=("name", "library", "address"),
+            offset=int(params.get("offset", 0)),
+            limit=int(params.get("limit", 100)),
+        )
+
+    def list_exports(self, params: dict[str, Any]) -> dict[str, Any]:
+        exports = self._analysis.get("exports") or [
+            {
+                "name": fn["name"],
+                "address": fn["address"],
+                "type": "Function",
+                "namespace": "Global",
+                "is_primary": True,
+            }
+            for fn in self._analysis["functions"]
+        ]
+        return _paginate(
+            exports,
+            filter_text=params.get("filter"),
+            match_fields=("name", "address", "type", "namespace"),
+            offset=int(params.get("offset", 0)),
+            limit=int(params.get("limit", 100)),
+        )
+
+    def list_symbols(self, params: dict[str, Any]) -> dict[str, Any]:
+        symbols = [
+            {
+                "name": fn["name"],
+                "address": fn["address"],
+                "type": "Function",
+                "namespace": "Global",
+                "is_external": False,
+                "is_primary": True,
+            }
+            for fn in self._analysis["functions"]
+        ] + [
+            {
+                "name": imp["name"],
+                "address": imp["address"],
+                "type": "Function",
+                "namespace": imp.get("library", ""),
+                "is_external": True,
+                "is_primary": True,
+            }
+            for imp in self._analysis["imports"]
+        ]
+        sym_type = params.get("type")
+        if sym_type:
+            needle = str(sym_type).lower()
+            symbols = [s for s in symbols if s["type"].lower() == needle]
+        return _paginate(
+            symbols,
+            filter_text=params.get("filter"),
+            match_fields=("name", "address", "type", "namespace"),
             offset=int(params.get("offset", 0)),
             limit=int(params.get("limit", 100)),
         )
@@ -348,8 +442,21 @@ class PyGhidraBackend:
             )
 
     def _resolve_address(self, raw: Any) -> Any:
-        addr_int = _normalize_hex_address(raw)
-        return self._program.getAddressFactory().getDefaultAddressSpace().getAddress(addr_int)
+        return _resolve_ghidra_address(self._program, raw)
+
+    def _resolve_address_from_params(self, params: dict[str, Any]) -> Any:
+        if params.get("address") is not None:
+            return self._resolve_address(params["address"])
+        symbol_name = params.get("symbol")
+        if symbol_name:
+            st = self._program.getSymbolTable()
+            for sym in st.getSymbols(str(symbol_name)):
+                return sym.getAddress()
+            for sym in st.getExternalSymbols():
+                if str(sym.getName()) == str(symbol_name):
+                    return sym.getAddress()
+            raise ValueError(f"symbol not found: {symbol_name!r}")
+        return self._resolve_address("0x0")
 
     def list_functions(self, params: dict[str, Any]) -> dict[str, Any]:
         fm = self._program.getFunctionManager()
@@ -359,7 +466,7 @@ class PyGhidraBackend:
             items.append(
                 {
                     "name": str(fn.getName()),
-                    "address": f"0x{fn.getEntryPoint().toString()}",
+                    "address": _format_ghidra_address(fn.getEntryPoint()),
                     "size": int(body.getNumAddresses()) if body is not None else 0,
                     "signature": str(fn.getSignature().getPrototypeString()),
                 }
@@ -373,16 +480,17 @@ class PyGhidraBackend:
         )
 
     def list_strings(self, params: dict[str, Any]) -> dict[str, Any]:
-        from ghidra.program.util import DefinedDataIterator
-
         min_length = int(params.get("min_length", 4))
         items = []
-        for data in DefinedDataIterator.definedStrings(self._program):
-            val = str(data.getValue())
+        for data in _iter_defined_strings(self._program):
+            raw_val = data.getValue()
+            if raw_val is None:
+                continue
+            val = str(raw_val)
             if len(val) >= min_length:
                 items.append(
                     {
-                        "address": f"0x{data.getAddress().toString()}",
+                        "address": _format_ghidra_address(data.getAddress()),
                         "value": val,
                         "length": len(val),
                         "encoding": str(data.getDataType().getName()),
@@ -404,13 +512,78 @@ class PyGhidraBackend:
                 {
                     "name": str(sym.getName()),
                     "library": str(sym.getParentNamespace().getName()),
-                    "address": f"0x{sym.getAddress().toString()}",
+                    "address": _format_ghidra_address(sym.getAddress()),
                 }
             )
         return _paginate(
             items,
             filter_text=params.get("filter"),
             match_fields=("name", "library", "address"),
+            offset=int(params.get("offset", 0)),
+            limit=int(params.get("limit", 100)),
+        )
+
+    def list_exports(self, params: dict[str, Any]) -> dict[str, Any]:
+        st = self._program.getSymbolTable()
+        items = []
+        for entry_addr in st.getExternalEntryPointIterator():
+            addr_str = _format_ghidra_address(entry_addr)
+            syms = list(st.getSymbols(entry_addr))
+            if not syms:
+                items.append(
+                    {
+                        "name": addr_str,
+                        "address": addr_str,
+                        "type": "Entry",
+                        "namespace": "Global",
+                        "is_primary": True,
+                    }
+                )
+                continue
+            for sym in syms:
+                ns = sym.getParentNamespace()
+                items.append(
+                    {
+                        "name": str(sym.getName()),
+                        "address": addr_str,
+                        "type": str(sym.getSymbolType()),
+                        "namespace": str(ns.getName(True)) if ns is not None else "Global",
+                        "is_primary": bool(sym.isPrimary()),
+                    }
+                )
+        return _paginate(
+            items,
+            filter_text=params.get("filter"),
+            match_fields=("name", "address", "type", "namespace"),
+            offset=int(params.get("offset", 0)),
+            limit=int(params.get("limit", 100)),
+        )
+
+    def list_symbols(self, params: dict[str, Any]) -> dict[str, Any]:
+        st = self._program.getSymbolTable()
+        sym_type = params.get("type")
+        type_needle = str(sym_type).lower() if sym_type else None
+        include_dynamic = bool(params.get("include_dynamic", False))
+        items = []
+        for sym in st.getAllSymbols(include_dynamic):
+            stype = str(sym.getSymbolType())
+            if type_needle is not None and stype.lower() != type_needle:
+                continue
+            ns = sym.getParentNamespace()
+            items.append(
+                {
+                    "name": str(sym.getName()),
+                    "address": _format_ghidra_address(sym.getAddress()),
+                    "type": stype,
+                    "namespace": str(ns.getName(True)) if ns is not None else "Global",
+                    "is_external": bool(sym.isExternal()),
+                    "is_primary": bool(sym.isPrimary()),
+                }
+            )
+        return _paginate(
+            items,
+            filter_text=params.get("filter"),
+            match_fields=("name", "address", "type", "namespace"),
             offset=int(params.get("offset", 0)),
             limit=int(params.get("limit", 100)),
         )
@@ -445,28 +618,64 @@ class PyGhidraBackend:
         finally:
             ifc.dispose()
 
-        return str(func.getName()), f"0x{func.getEntryPoint().toString()}", c_code
+        return str(func.getName()), _format_ghidra_address(func.getEntryPoint()), c_code
 
     def xrefs_to(self, params: dict[str, Any]) -> dict[str, Any]:
-        addr = self._resolve_address(params.get("address", "0x0"))
+        addr = self._resolve_address_from_params(params)
         rm = self._program.getReferenceManager()
         fm = self._program.getFunctionManager()
         items = []
+        seen: set[tuple[str, str, str]] = set()
+        hop_targets: list[Any] = []
+        is_external = ":" in str(addr.toString()) and str(addr.toString()).upper().startswith("EXTERNAL:")
+
         for ref in rm.getReferencesTo(addr):
             from_addr = ref.getFromAddress()
             from_fn = fm.getFunctionContaining(from_addr)
-            items.append(
-                {
-                    "from_address": f"0x{from_addr.toString()}",
-                    "to_address": f"0x{ref.getToAddress().toString()}",
-                    "type": str(ref.getReferenceType().getName()),
-                    "from_function": str(from_fn.getName()) if from_fn else "",
-                }
-            )
-        return {"address": f"0x{addr.toString()}", "items": items}
+            from_str = _format_ghidra_address(from_addr)
+            to_str = _format_ghidra_address(ref.getToAddress())
+            rtype = str(ref.getReferenceType().getName())
+            key = (from_str, to_str, rtype)
+            if key not in seen:
+                seen.add(key)
+                items.append(
+                    {
+                        "from_address": from_str,
+                        "to_address": to_str,
+                        "type": rtype,
+                        "from_function": str(from_fn.getName()) if from_fn else "",
+                    }
+                )
+            if is_external:
+                if from_fn is not None and from_fn.isThunk():
+                    hop_targets.append((from_fn.getEntryPoint(), from_str))
+                elif from_fn is None:
+                    hop_targets.append((from_addr, from_str))
+
+        # Follow one hop through IAT slots / thunk functions for external imports so callers show up directly.
+        for hop_addr, via_str in hop_targets:
+            for ref in rm.getReferencesTo(hop_addr):
+                from_addr = ref.getFromAddress()
+                from_fn = fm.getFunctionContaining(from_addr)
+                from_str = _format_ghidra_address(from_addr)
+                to_str = _format_ghidra_address(ref.getToAddress())
+                rtype = str(ref.getReferenceType().getName())
+                key = (from_str, to_str, rtype)
+                if key not in seen:
+                    seen.add(key)
+                    items.append(
+                        {
+                            "from_address": from_str,
+                            "to_address": to_str,
+                            "type": rtype,
+                            "from_function": str(from_fn.getName()) if from_fn else "",
+                            "via": via_str,
+                        }
+                    )
+        return {"address": _format_ghidra_address(addr), "items": items}
 
     def xrefs_from(self, params: dict[str, Any]) -> dict[str, Any]:
-        addr = self._resolve_address(params.get("address", "0x0"))
+        addr = self._resolve_address_from_params(params)
         rm = self._program.getReferenceManager()
         fm = self._program.getFunctionManager()
         items = []
@@ -475,13 +684,13 @@ class PyGhidraBackend:
             to_fn = fm.getFunctionContaining(to_addr)
             items.append(
                 {
-                    "from_address": f"0x{ref.getFromAddress().toString()}",
-                    "to_address": f"0x{to_addr.toString()}",
+                    "from_address": _format_ghidra_address(ref.getFromAddress()),
+                    "to_address": _format_ghidra_address(to_addr),
                     "type": str(ref.getReferenceType().getName()),
                     "to_function": str(to_fn.getName()) if to_fn else "",
                 }
             )
-        return {"address": f"0x{addr.toString()}", "items": items}
+        return {"address": _format_ghidra_address(addr), "items": items}
 
     def read_bytes(self, params: dict[str, Any]) -> dict[str, Any]:
         import jpype  # Lazy import alongside pyghidra so stub/unit tests require no JVM.
@@ -493,7 +702,7 @@ class PyGhidraBackend:
         chunk = _read_java_memory_bytes(self._program.getMemory(), addr, length, jpype)
         ascii_repr = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
         return {
-            "address": f"0x{addr.toString()}",
+            "address": _format_ghidra_address(addr),
             "length": len(chunk),
             "hex": chunk.hex(),
             "ascii": ascii_repr,
@@ -553,6 +762,10 @@ class DaemonState:
                 return self.backend.list_strings(params)
             if method == "list_imports":
                 return self.backend.list_imports(params)
+            if method == "list_exports":
+                return self.backend.list_exports(params)
+            if method == "list_symbols":
+                return self.backend.list_symbols(params)
             if method == "decompile":
                 func_name, addr, c_code = self.backend.decompile_source(params)
                 artifact = save_vault_artifact(

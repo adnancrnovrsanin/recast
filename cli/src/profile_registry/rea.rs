@@ -189,7 +189,7 @@ fn execute_analyze(
     let override_target = optional_safe_string(&map, "target")?;
     let provider = optional_safe_string(&map, "provider")?;
 
-    let timeout_secs = extract_timeout_secs(&Value::Object(map), 60, 10);
+    let timeout_secs = extract_timeout_secs(&Value::Object(map), 600, 10);
     let target_path = resolve_target_path(ctx, override_target.as_deref());
     if !target_path.exists() {
         return Err(RecastError::ToolError {

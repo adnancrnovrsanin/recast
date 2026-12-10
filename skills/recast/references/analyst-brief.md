@@ -14,7 +14,7 @@ Investigate one Recast `Slice` against the `Target`, preserve raw captures in th
 
 Select actions via `recast tool <subprofile> <action> --params '<json>' --json`, or `recast ghidra` for `desktop:native` PyGhidra sessions:
 
-- `desktop:native`: `recast ghidra` (PyGhidra daemon), `rea_analyze` and `rea_providers` (static CLI fallback via `PATH` when Ghidra is absent; `npx` auto-download is never invoked), and `frida_runner` (dynamic instrumentation).
+- `desktop:native`: `recast ghidra` (PyGhidra daemon: `list_functions`, `list_strings`, `list_imports`, `list_exports`, `list_symbols`, `decompile`, `xrefs_to` / `xrefs_from` supporting both memory and `EXTERNAL:` addresses or `symbol`, `read_bytes`), `rea_analyze` and `rea_providers` (static CLI fallback via `PATH` when Ghidra is absent; `npx` auto-download is never invoked), and `frida_runner` (dynamic instrumentation supporting Frida 17 module/symbol/offset hooks, `capture_context` registers including `ecx`/`rcx`, `dumps` on `enter`/`leave`, spawn-mode module observers, and custom `script` / `script_path`).
 - `desktop:dotnet`: `ilspy_list_types`, `ilspy_decompile`, and `ilspy_il` (static assembly inspection via `ilspycmd`).
 - `desktop:java`: `jar_list`, `jar_manifest`, and `jar_extract` (static pure-Rust ZIP/JAR inspection), plus `cfr_decompile` (static decompilation via `cfr`, `UserConfig.cfr_jar`, or `RECAST_CFR_JAR`).
 - `desktop:electron`: `asar_list`, `asar_read`, and `asar_extract` (static pure-Rust ASAR inspection), plus `electron_cdp` (dynamic DevTools inspection).

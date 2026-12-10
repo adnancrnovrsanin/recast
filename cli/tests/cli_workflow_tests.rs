@@ -1338,3 +1338,137 @@ fn recon_triage_only_reports_binding_without_committing_state() {
     let parsed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(parsed["recon"]["triage"]["subprofile"], "web");
 }
+
+#[test]
+fn cli_slice_redecide_and_decide_redecide_flag_amend_decisions_from_check() {
+    let dir = TempDir::new().unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut pe = vec![0u8; 128];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[60] = 0x40;
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x58..0x5a].copy_from_slice(&0x020bu16.to_le_bytes());
+    fs::write(dir.path().join("app.exe"), &pe).unwrap();
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "init",
+                "--target",
+                "app.exe",
+                "--kind",
+                "binary",
+                "--mode",
+                "migration",
+                "--isolation",
+                "clean-room",
+                "--trust",
+                "sandbox-only",
+                "--profile",
+                "desktop",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["recon", "--skip-bridges", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["pause", "resume", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "start", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "decide",
+                "s1",
+                "--id",
+                "dec-1",
+                "--behavior",
+                "initial behavior",
+                "--kind",
+                "improve",
+                "--no-target-claim",
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    fs::create_dir_all(dir.path().join(".recast/slices/s1")).unwrap();
+    fs::write(dir.path().join(".recast/slices/s1/spec.md"), "# Clean spec\n").unwrap();
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+    assert_eq!(
+        run(
+            dir.path(),
+            &[
+                "slice",
+                "check-add",
+                "s1",
+                "--id",
+                "chk-1",
+                "--json",
+                "--",
+                py,
+                "-c",
+                "import sys; sys.exit(0)"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+
+    // Without --redecide, `slice decide` in Check fails with exit 1 and hints at redecide.
+    let (c, err_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "decide",
+            "s1",
+            "--id",
+            "dec-1",
+            "--behavior",
+            "amended",
+            "--kind",
+            "drop",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 1);
+    assert!(err_out.contains("redecide"), "expected redecide hint: {err_out}");
+
+    // With --redecide, `slice decide` transitions Check -> Decide and updates dec-1 atomically.
+    let (c, dec_out) = run(
+        dir.path(),
+        &[
+            "slice",
+            "decide",
+            "s1",
+            "--redecide",
+            "--id",
+            "dec-1",
+            "--behavior",
+            "amended behavior",
+            "--kind",
+            "drop",
+            "--json",
+        ],
+    );
+    assert_eq!(c, 0, "stdout: {dec_out}");
+    let dec_json: Value = serde_json::from_str(&dec_out).unwrap();
+    assert_eq!(dec_json["slice"]["status"], "decide");
+    assert_eq!(dec_json["decision"]["kind"], "drop");
+
+    // Build -> Check, then explicit `slice redecide s1` also returns Check -> Decide.
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+    let (c, redec_out) = run(dir.path(), &["slice", "redecide", "s1", "--json"]);
+    assert_eq!(c, 0, "stdout: {redec_out}");
+    let redec_json: Value = serde_json::from_str(&redec_out).unwrap();
+    assert_eq!(redec_json["slice"]["status"], "decide");
+    assert_eq!(run(dir.path(), &["slice", "build", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "check", "s1", "--json"]).0, 0);
+    assert_eq!(run(dir.path(), &["slice", "verify", "s1", "--json"]).0, 0);
+}

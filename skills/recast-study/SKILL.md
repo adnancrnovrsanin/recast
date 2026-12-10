@@ -25,7 +25,7 @@ Run `recast study start --target "<module-binary-or-endpoint>" --json` to create
 
 Inspect the `Target` using `recast ghidra` (for native binaries) and `recast tool <subprofile> <action> --params '<json>' --json` within the configured `Trust Level`:
 
-- `desktop:native`: `frida_runner`, `rea_analyze`, `rea_providers` (plus `recast ghidra`).
+- `desktop:native`: `frida_runner` (Frida 17 hooks with `module`/`offset`, register `context`, memory `dumps`, or custom `script`/`script_path`), `rea_analyze`, `rea_providers` (plus `recast ghidra` queries: `list_functions`, `list_strings`, `list_imports`, `list_exports`, `list_symbols`, `decompile`, `xrefs_to`, `xrefs_from`, `read_bytes`).
 - `desktop:dotnet`: `ilspy_list_types`, `ilspy_decompile`, `ilspy_il`.
 - `desktop:java`: `jar_list`, `jar_manifest`, `jar_extract`, `cfr_decompile`.
 - `desktop:electron`: `asar_list`, `asar_read`, `asar_extract`, `electron_cdp`.

@@ -324,3 +324,82 @@ fn study_to_decide_allows_no_target_claim_marker_for_net_new_improvements() {
     advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW).unwrap();
     assert_eq!(slices["s1"].status, SliceStatus::Verified);
 }
+
+#[test]
+fn redecide_returns_build_or_check_slice_to_decide_without_revisiting_study() {
+    let (proj, mut ledger, mut state, mut slices) = fixture();
+    state.recon_completed = true;
+    slices.insert("s1".into(), SliceRecord::planned("s1", "core", 1, vec![]));
+
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Study, None, NOW).unwrap();
+    add_claim(&mut ledger, &slices, Claim::new("c1", "s1", "rule", ClaimStatus::Proven)).unwrap();
+    prove_claim(&mut ledger, "c1", vec!["ev-1".into()]).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Decide, None, NOW).unwrap();
+    record_decision(
+        &mut slices,
+        "s1",
+        Decision {
+            id: "d1".into(),
+            behavior: "rule".into(),
+            kind: DecisionKind::Parity,
+            claim_ids: vec!["c1".into()],
+            notes: String::new(),
+        },
+    )
+    .unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Check, None, NOW).unwrap();
+
+    // Direct record_decision in Check still fails with a helpful redecide hint.
+    let err = record_decision(
+        &mut slices,
+        "s1",
+        Decision {
+            id: "d1".into(),
+            behavior: "rule".into(),
+            kind: DecisionKind::Improve,
+            claim_ids: vec![],
+            notes: "changed".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("redecide"));
+
+    // redecide_slice moves Check -> Decide cleanly without dropping back to Study.
+    recast::workflow_engine::redecide_slice(&mut state, &mut slices, "s1", NOW).unwrap();
+    assert_eq!(slices["s1"].status, SliceStatus::Decide);
+    assert_eq!(state.active_run.as_ref().unwrap().phase, "decide");
+
+    // Updated decision can now be recorded, built, checked, and verified.
+    record_decision(
+        &mut slices,
+        "s1",
+        Decision {
+            id: "d1".into(),
+            behavior: "rule".into(),
+            kind: DecisionKind::Improve,
+            claim_ids: vec![],
+            notes: "updated".into(),
+        },
+    )
+    .unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW).unwrap();
+
+    // Also works directly from Build.
+    recast::workflow_engine::redecide_slice(&mut state, &mut slices, "s1", NOW).unwrap();
+    assert_eq!(slices["s1"].status, SliceStatus::Decide);
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Build, Some("# Clean"), NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Check, None, NOW).unwrap();
+    advance_slice(&proj, &ledger, &mut state, &mut slices, "s1", SliceStatus::Verified, None, NOW).unwrap();
+
+    // Paused workspace blocks redecide; after clearing the milestone pause, Verified slices also reject redecide.
+    assert!(matches!(
+        recast::workflow_engine::redecide_slice(&mut state, &mut slices, "s1", NOW),
+        Err(RecastError::Paused { .. })
+    ));
+    resolve_pause(&mut state, &mut slices, None).unwrap();
+    assert!(matches!(
+        recast::workflow_engine::redecide_slice(&mut state, &mut slices, "s1", NOW),
+        Err(RecastError::InvalidTransition { .. })
+    ));
+}

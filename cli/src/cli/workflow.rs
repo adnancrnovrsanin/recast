@@ -186,6 +186,9 @@ pub enum SliceCommands {
     /// Advance Study -> Decide (if needed) and record a scope Decision on the Slice
     Decide(SliceDecideArgs),
 
+    /// Return a Slice in Build or Check directly back to Decide to amend Decisions
+    Redecide(SliceIdArg),
+
     /// Lint clean-room spec.md (when configured) and advance Decide -> Build
     Build(SliceIdArg),
 
@@ -235,6 +238,10 @@ pub struct SliceDecideArgs {
     /// Explicit marker allowing Study -> Decide with zero Target claims for net-new improve/drop slices
     #[arg(long)]
     pub no_target_claim: bool,
+
+    /// Return a Slice in Build or Check back to Decide before recording this Decision
+    #[arg(long)]
+    pub redecide: bool,
 
     /// Optional notes
     #[arg(long, default_value = "")]
@@ -411,6 +418,7 @@ pub(crate) fn cmd_slice(store: &StateStore, command: SliceCommands) -> Result<Co
         SliceCommands::Show(arg) => cmd_slice_show(store, &arg.id),
         SliceCommands::Start(arg) => cmd_slice_advance(store, &arg.id, SliceStatus::Study),
         SliceCommands::Decide(args) => cmd_slice_decide(store, args),
+        SliceCommands::Redecide(arg) => cmd_slice_redecide(store, &arg.id),
         SliceCommands::Build(arg) => cmd_slice_build(store, &arg.id),
         SliceCommands::CheckAdd(args) => cmd_slice_check_add(store, args),
         SliceCommands::Check(args) => cmd_slice_check(store, args),
@@ -548,6 +556,10 @@ fn cmd_slice_decide(store: &StateStore, args: SliceDecideArgs) -> Result<Command
                 None,
                 &now,
             )?;
+        } else if args.redecide
+            && matches!(current_status, SliceStatus::Build | SliceStatus::Check)
+        {
+            workflow_engine::redecide_slice(&mut snap.state, &mut snap.slices, &args.id, &now)?;
         }
 
         let decision_id = match args.decision_id {
@@ -586,6 +598,32 @@ fn cmd_slice_decide(store: &StateStore, args: SliceDecideArgs) -> Result<Command
             "ok": true,
             "slice": slice,
             "decision": decision,
+            "state": state,
+        }),
+        human,
+    ))
+}
+
+fn cmd_slice_redecide(store: &StateStore, slice_id: &str) -> Result<CommandOutput> {
+    validate_safe_id(slice_id)?;
+    let now = now_rfc3339();
+    let (slice, state) = store.mutate_atomically(|snap| {
+        workflow_engine::redecide_slice(&mut snap.state, &mut snap.slices, slice_id, &now)?;
+        let updated = snap
+            .slices
+            .get(slice_id)
+            .cloned()
+            .ok_or_else(|| RecastError::NotFound {
+                message: format!("slice '{slice_id}' not found"),
+            })?;
+        Ok((updated, snap.state.clone()))
+    })?;
+
+    let human = format!("Slice '{}' returned to Decide", slice.id);
+    Ok(CommandOutput::ok(
+        json!({
+            "ok": true,
+            "slice": slice,
             "state": state,
         }),
         human,

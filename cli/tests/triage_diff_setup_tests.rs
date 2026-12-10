@@ -1266,3 +1266,48 @@ fn setup_pins_ghidra_bundled_pyghidra_wheels_when_dist_exists() {
     assert!(action.command.contains(&dist.to_string_lossy().into_owned()));
     assert_eq!(action.command.last().map(String::as_str), Some("pyghidra"));
 }
+
+#[test]
+fn doctor_checks_jdk_major_version_against_ghidra_application_java_min() {
+    use recast::setup_doctor::config::{save_user_config, UserConfig};
+
+    let home = TempDir::new().unwrap();
+    let ghidra = home.path().join("ghidra_12.2_PUBLIC");
+    fs::create_dir_all(ghidra.join("Ghidra")).unwrap();
+    fs::write(
+        ghidra.join("Ghidra").join("application.properties"),
+        "application.version=12.2\napplication.java.min=25\n",
+    )
+    .unwrap();
+    save_user_config(
+        home.path(),
+        &UserConfig {
+            ghidra_install_dir: Some(ghidra),
+            ..UserConfig::default()
+        },
+    )
+    .unwrap();
+
+    // JDK 21 fails against Ghidra 12.2's application.java.min=25.
+    let probe_21 = FakeProbe(HashMap::from([
+        ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+        ("java".into(), (PathBuf::from("java"), r#"java version "21.0.10" 2026-01-20 LTS"#.into())),
+    ]));
+    let doc_21 = run_doctor("desktop:native", &probe_21, home.path()).unwrap();
+    let jdk_21 = doc_21.tools.iter().find(|t| t.name == "jdk").unwrap();
+    assert!(!jdk_21.installed, "JDK 21 must not satisfy application.java.min=25");
+    assert!(
+        jdk_21.fix.as_deref().unwrap_or("").contains("JDK 25+"),
+        "expected JDK 25+ fix, got {:?}",
+        jdk_21.fix
+    );
+
+    // JDK 25 satisfies application.java.min=25.
+    let probe_25 = FakeProbe(HashMap::from([
+        ("python".into(), (PathBuf::from("python"), "Python 3.13.3".into())),
+        ("java".into(), (PathBuf::from("java"), r#"openjdk version "25.0.5" 2026-10-20 LTS"#.into())),
+    ]));
+    let doc_25 = run_doctor("desktop:native", &probe_25, home.path()).unwrap();
+    let jdk_25 = doc_25.tools.iter().find(|t| t.name == "jdk").unwrap();
+    assert!(jdk_25.installed, "JDK 25 must satisfy application.java.min=25");
+}

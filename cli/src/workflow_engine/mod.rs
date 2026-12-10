@@ -425,9 +425,14 @@ pub fn record_decision(
     }
     let slice = find_slice_mut(slices, slice_id)?;
     if slice.status != SliceStatus::Decide {
+        let hint = if matches!(slice.status, SliceStatus::Build | SliceStatus::Check) {
+            " (run 'recast slice redecide <id>' or pass '--redecide' to 'recast slice decide')"
+        } else {
+            ""
+        };
         return Err(RecastError::InvalidTransition {
             message: format!(
-                "cannot record decision on slice '{slice_id}' while in {:?} (expected Decide)",
+                "cannot record decision on slice '{slice_id}' while in {:?} (expected Decide){hint}",
                 slice.status
             ),
         });
@@ -781,6 +786,29 @@ pub fn route_slice(
         reason,
         at: now.to_string(),
     });
+    Ok(())
+}
+
+/// Move a Slice from `Build` or `Check` directly back to `Decide` so Decisions can be updated
+/// without sending the Slice all the way back to `Study`.
+pub fn redecide_slice(
+    state: &mut RuntimeState,
+    slices: &mut BTreeMap<String, SliceRecord>,
+    slice_id: &str,
+    now: &str,
+) -> Result<()> {
+    ensure_not_paused(state)?;
+    let slice = find_slice_mut(slices, slice_id)?;
+    if !matches!(slice.status, SliceStatus::Build | SliceStatus::Check) {
+        return Err(RecastError::InvalidTransition {
+            message: format!(
+                "cannot redecide slice '{slice_id}' while in {:?} (expected Build or Check)",
+                slice.status
+            ),
+        });
+    }
+    slice.status = SliceStatus::Decide;
+    set_active_slice_phase(state, slice_id, SliceStatus::Decide, now);
     Ok(())
 }
 

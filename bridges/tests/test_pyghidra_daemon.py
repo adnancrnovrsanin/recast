@@ -7,7 +7,12 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from recast_bridges.pyghidra_daemon import _ghidra_cache_root, _read_java_memory_bytes
+from recast_bridges.pyghidra_daemon import (
+    _format_ghidra_address,
+    _ghidra_cache_root,
+    _read_java_memory_bytes,
+    _resolve_ghidra_address,
+)
 
 
 def rpc(port: int, token: str, method: str, params: dict | None = None) -> dict:
@@ -69,11 +74,17 @@ def test_daemon_auth_all_methods_vault_cache_and_idle_shutdown(tmp_path: Path):
         for m, par in [
             ("list_functions", {}),
             ("list_imports", {}),
+            ("list_exports", {}),
+            ("list_symbols", {}),
             ("xrefs_to", {"address": "0x0"}),
             ("xrefs_from", {"address": "0x0"}),
             ("read_bytes", {"address": "0x0", "length": 4}),
         ]:
             assert "result" in rpc(d["port"], d["token"], m, par)
+        exp = rpc(d["port"], d["token"], "list_exports", {})["result"]
+        assert exp["total"] >= 1 and exp["items"][0]["name"] == "entry"
+        syms = rpc(d["port"], d["token"], "list_symbols", {"type": "Function"})["result"]
+        assert syms["total"] >= 1 and syms["items"][0]["name"] == "entry"
         assert rpc(d["port"], d["token"], "read_bytes", {"address": "0x0", "length": 4})["result"]["hex"] == "7f454c46"
         assert p1.wait(timeout=6) == 0
         assert not rt.exists()
@@ -160,3 +171,37 @@ def test_ghidra_cache_root_falls_back_to_tempdir(tmp_path: Path):
     env = {"LOCALAPPDATA": str(tmp_path / ".hidden")}
     root = _ghidra_cache_root(cache_dir, "abc123", env=env, tempdir=str(tmp))
     assert root == tmp / "recast-ghidra-cache" / "abc123"
+
+
+def test_resolve_and_format_ghidra_external_and_memory_addresses():
+    class FakeAddr:
+        def __init__(self, text: str):
+            self._text = text
+
+        def toString(self) -> str:
+            return self._text
+
+    class FakeDefaultSpace:
+        def getAddress(self, offset: int) -> FakeAddr:
+            return FakeAddr(f"{offset:x}")
+
+    class FakeFactory:
+        def getDefaultAddressSpace(self) -> FakeDefaultSpace:
+            return FakeDefaultSpace()
+
+        def getAddress(self, text: str) -> FakeAddr | None:
+            return FakeAddr(text) if text == "EXTERNAL:00000003" else None
+
+    class FakeProgram:
+        def getAddressFactory(self) -> FakeFactory:
+            return FakeFactory()
+
+    prog = FakeProgram()
+    ext = _resolve_ghidra_address(prog, "EXTERNAL:00000003")
+    assert _format_ghidra_address(ext) == "EXTERNAL:00000003"
+    ext_prefixed = _resolve_ghidra_address(prog, "0xEXTERNAL:00000003")
+    assert _format_ghidra_address(ext_prefixed) == "EXTERNAL:00000003"
+    mem = _resolve_ghidra_address(prog, "0x140001010")
+    assert _format_ghidra_address(mem) == "0x140001010"
+    with pytest.raises(ValueError, match="invalid address"):
+        _resolve_ghidra_address(prog, "EXTERNAL:deadbeef")

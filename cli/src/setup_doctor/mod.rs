@@ -610,6 +610,51 @@ fn parse_version_token(text: &str) -> Option<(u32, u32, u32)> {
     text.split_whitespace().find_map(parse_compose_version)
 }
 
+/// Read `application.java.min=<major>` from `<ghidra_dir>/Ghidra/application.properties`.
+fn read_ghidra_java_min(ghidra_dir: &Path) -> Option<u32> {
+    let props = ghidra_dir.join("Ghidra").join("application.properties");
+    let raw = std::fs::read_to_string(props).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("application.java.min=") {
+            if let Ok(major) = val.trim().parse::<u32>() {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the JDK major version from `java -version` output (e.g. `"25.0.5"`, `"21.0.10"`, `"1.8.0_402"`).
+fn parse_java_major(version_line: &str) -> Option<u32> {
+    if let Some((_, rest)) = version_line.split_once('"') {
+        if let Some((quoted, _)) = rest.split_once('"') {
+            let mut parts = quoted.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+            let first = parts.next()?.parse::<u32>().ok()?;
+            if first == 1 {
+                return parts.next().and_then(|s| s.parse::<u32>().ok());
+            }
+            return Some(first);
+        }
+    }
+    for token in version_line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        if cleaned.is_empty() || !cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut parts = cleaned.split('.');
+        if let Ok(first) = parts.next()?.parse::<u32>() {
+            if first == 1 {
+                if let Some(second) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                    return Some(second);
+                }
+            }
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> ToolStatus {
     let DoctorContext {
         scope,
@@ -684,17 +729,53 @@ fn check_catalog_tool(tool: ToolId, required: bool, ctx: &DoctorContext<'_>) -> 
         }
         ToolId::Jdk => {
             let (jdk_path, jdk_ver) = match cfg.jdk_home.clone().filter(|p| p.is_dir()) {
-                Some(dir) => (Some(dir), None),
+                Some(dir) => {
+                    let java_bin = if platform == "windows" {
+                        dir.join("bin").join("java.exe")
+                    } else {
+                        dir.join("bin").join("java")
+                    };
+                    let ver = if java_bin.is_file() {
+                        probe.version_output(&java_bin.to_string_lossy(), &["-version"])
+                    } else {
+                        None
+                    };
+                    (Some(dir), ver)
+                }
                 None => probe_binary(probe, &["java"], &["-version"]),
             };
-            status_from_path(
+            let min_java = cfg
+                .ghidra_install_dir
+                .as_deref()
+                .filter(|p| p.is_dir())
+                .and_then(read_ghidra_java_min);
+            let mut status = status_from_path(
                 "jdk",
                 "desktop",
                 required,
                 jdk_path,
                 jdk_ver,
-                "Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string(),
-            )
+                match min_java {
+                    Some(min) => format!(
+                        "Install JDK {min}+ (required by configured Ghidra) and configure via: recast setup --jdk-home <path>"
+                    ),
+                    None => "Install JDK 17+ and configure via: recast setup --jdk-home <path>".to_string(),
+                },
+            );
+            if status.installed {
+                if let (Some(min), Some(found)) = (
+                    min_java,
+                    status.version.as_deref().and_then(parse_java_major),
+                ) {
+                    if found < min {
+                        status.installed = false;
+                        status.fix = Some(format!(
+                            "Configured Ghidra requires JDK {min}+ (found JDK {found}); install JDK {min}+ and configure via: recast setup --jdk-home <path>"
+                        ));
+                    }
+                }
+            }
+            status
         }
         ToolId::Rea => {
             let mut status = check_tool(
