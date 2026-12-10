@@ -137,7 +137,8 @@ impl ProfileAdapter for DesktopNativeAdapter {
                 .is_some_and(|p| p.is_dir())
             && target_path.is_file()
         {
-            client.ensure_started(&target_path, 1800).is_ok()
+            client.ensure_started(&target_path, 1800)?;
+            true
         } else {
             false
         };
@@ -145,7 +146,7 @@ impl ProfileAdapter for DesktopNativeAdapter {
         if daemon_ready {
             let mut subsystems = Vec::new();
             let mut dependencies = Vec::new();
-            if let Ok(funcs) = client.query("list_functions", json!({"limit": 20})) {
+            if let Ok(funcs) = client.query("list_functions", json!({"limit": 50})) {
                 let entries = funcs
                     .get("items")
                     .and_then(Value::as_array)
@@ -156,13 +157,25 @@ impl ProfileAdapter for DesktopNativeAdapter {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let total = funcs
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(entries.len() as u64);
+                let summary = if total as usize > entries.len() {
+                    format!(
+                        "Discovered {total} function(s) via Ghidra (showing first {})",
+                        entries.len()
+                    )
+                } else {
+                    format!("Discovered {total} function(s) via Ghidra")
+                };
                 subsystems.push(SubsystemSummary {
                     name: "binary_core".to_string(),
-                    summary: format!("Discovered {} function(s) via Ghidra", entries.len()),
+                    summary,
                     entry_points: entries,
                 });
             }
-            if let Ok(imports) = client.query("list_imports", json!({"limit": 100})) {
+            if let Ok(imports) = client.query("list_imports", json!({"limit": 2000})) {
                 if let Some(items) = imports.get("items").and_then(Value::as_array) {
                     for item in items {
                         if let Some(lib) = item.get("library").and_then(Value::as_str) {
@@ -189,6 +202,7 @@ impl ProfileAdapter for DesktopNativeAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -365,5 +379,86 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err_bad_raw, RecastError::TrustDenied { .. }));
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recon_probe_surfaces_daemon_startup_error_when_ghidra_is_configured() {
+        use crate::setup_doctor::config::{save_user_config, UserConfig};
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ghidra_dir = home.join("ghidra_12.2");
+        fs::create_dir_all(&ghidra_dir).unwrap();
+        save_user_config(
+            &home,
+            &UserConfig {
+                ghidra_install_dir: Some(ghidra_dir),
+                ..UserConfig::default()
+            },
+        )
+        .unwrap();
+
+        let target_bin = dir.path().join("app.exe");
+        fs::write(&target_bin, b"MZ\x90\x00").unwrap();
+
+        #[cfg(windows)]
+        let failing_py = {
+            let p = dir.path().join("bad_py.cmd");
+            fs::write(&p, "@echo off\r\necho SIMULATED_GHIDRA_FAIL 1>&2\r\nexit /b 1\r\n")
+                .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let failing_py = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("bad_py.sh");
+            fs::write(&p, "#!/bin/sh\necho SIMULATED_GHIDRA_FAIL >&2\nexit 1\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let host = BridgeHost {
+            python_exe: failing_py,
+        };
+        let runner = RecordingRunner::new();
+        let probe = OsToolProbe;
+        let project = ProjectConfig::new(
+            ProjectMode::Migration,
+            IsolationMode::CleanRoom,
+            TrustLevel::SandboxOnly,
+            "desktop",
+            "desktop:native",
+            "binary",
+            target_bin.to_string_lossy().into_owned(),
+        );
+        let ctx = ActionContext {
+            project: &project,
+            workspace_root: dir.path(),
+            vault_dir: &dir.path().join(".recast/vault"),
+            bridge_host: Some(&host),
+            runner: &runner,
+            confirmation: Confirmation::None,
+            probe: &probe,
+            home_dir: Some(&home),
+        };
+        let triage = TriageResult {
+            tool: "rust-headers".into(),
+            format: "pe64".into(),
+            arch: "x86_64".into(),
+            subprofile: "desktop:native".into(),
+            compiler_or_runtime: None,
+            bundle_id: None,
+            details: Value::Null,
+        };
+
+        let err = DesktopNativeAdapter
+            .recon_probe(&ctx, &triage)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            msg.contains("SIMULATED_GHIDRA_FAIL"),
+            "expected daemon stderr surfaced in recon_probe error, got: {msg}"
+        );
     }
 }

@@ -7,7 +7,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from recast_bridges.pyghidra_daemon import _read_java_memory_bytes
+from recast_bridges.pyghidra_daemon import _ghidra_cache_root, _read_java_memory_bytes
 
 
 def rpc(port: int, token: str, method: str, params: dict | None = None) -> dict:
@@ -133,3 +133,30 @@ def test_read_java_memory_bytes_uses_jarray_and_handles_signed_bytes_and_errors(
 
     with pytest.raises(ValueError, match="memory read failed"):
         _read_java_memory_bytes(FailingMem(), FakeAddr(), 4, FakeJpype)
+
+
+def test_ghidra_cache_root_keeps_dot_free_cache_dir(tmp_path: Path):
+    cache_dir = tmp_path / "workspace" / "cache" / "ghidra"
+    root = _ghidra_cache_root(cache_dir, "abc123", env={}, tempdir=str(tmp_path / "tmp"))
+    assert root == cache_dir / "abc123"
+
+
+def test_ghidra_cache_root_moves_out_of_dot_folders(tmp_path: Path):
+    # Ghidra's ProjectLocator rejects any path element starting with '.',
+    # and recast always passes <workspace>/.recast/cache/ghidra.
+    cache_dir = tmp_path / "workspace" / ".recast" / "cache" / "ghidra"
+    local = tmp_path / "AppData" / "Local"
+    root = _ghidra_cache_root(
+        cache_dir, "abc123", env={"LOCALAPPDATA": str(local)}, tempdir=str(tmp_path / "tmp")
+    )
+    assert root == local / "recast" / "ghidra-cache" / "abc123"
+    assert not any(part.startswith(".") for part in root.parts)
+
+
+def test_ghidra_cache_root_falls_back_to_tempdir(tmp_path: Path):
+    cache_dir = tmp_path / ".recast" / "cache" / "ghidra"
+    tmp = tmp_path / "tmp"
+    # A LOCALAPPDATA that itself contains a dot folder is unusable too.
+    env = {"LOCALAPPDATA": str(tmp_path / ".hidden")}
+    root = _ghidra_cache_root(cache_dir, "abc123", env=env, tempdir=str(tmp))
+    assert root == tmp / "recast-ghidra-cache" / "abc123"

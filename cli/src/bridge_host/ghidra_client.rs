@@ -14,7 +14,8 @@ use crate::error::{RecastError, Result};
 use crate::setup_doctor::config::load_user_config;
 
 const STUB_STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(10);
-const PYGHIDRA_STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(120);
+const PYGHIDRA_STARTUP_POLL_TIMEOUT: Duration = Duration::from_secs(180);
+const DAEMON_LOG_TAIL_BYTES: usize = 2048;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -136,6 +137,9 @@ impl GhidraClient {
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.vault_dir)?;
 
+        let log_path = self.cache_dir.join("daemon.log");
+        let (stdout_stdio, stderr_stdio) = open_daemon_log_stdio(&log_path);
+
         let mut cmd = Command::new(&self.python_exe);
         cmd.args([
             "-m",
@@ -154,8 +158,8 @@ impl GhidraClient {
             &self.backend,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio);
 
         apply_user_ghidra_env(&mut cmd);
 
@@ -181,9 +185,10 @@ impl GhidraClient {
                 tool: "pyghidra_daemon".to_string(),
                 message: format!("failed polling pyghidra_daemon child: {err}"),
             })? {
+                let detail = format_daemon_log_detail(&log_path);
                 return Err(RecastError::ToolError {
                     tool: "pyghidra_daemon".to_string(),
-                    message: format!("pyghidra_daemon exited early with status {status}"),
+                    message: format!("pyghidra_daemon exited early with status {status}{detail}"),
                 });
             }
 
@@ -199,9 +204,10 @@ impl GhidraClient {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let detail = format_daemon_log_detail(&log_path);
                 return Err(RecastError::Timeout {
                     message: format!(
-                        "timed out waiting for pyghidra_daemon health check after {}s",
+                        "timed out waiting for pyghidra_daemon health check after {}s{detail}",
                         startup_timeout.as_secs()
                     ),
                 });
@@ -346,6 +352,37 @@ fn disable_std_handle_inheritance() {
     }
 }
 
+fn open_daemon_log_stdio(log_path: &Path) -> (Stdio, Stdio) {
+    let Ok(file) = File::create(log_path) else {
+        return (Stdio::null(), Stdio::null());
+    };
+    let Ok(err_file) = file.try_clone() else {
+        return (Stdio::from(file), Stdio::null());
+    };
+    (Stdio::from(file), Stdio::from(err_file))
+}
+
+fn format_daemon_log_detail(log_path: &Path) -> String {
+    let Ok(bytes) = fs::read(log_path) else {
+        return String::new();
+    };
+    if bytes.is_empty() {
+        return format!(" (empty log at {})", log_path.display());
+    }
+    let slice = if bytes.len() > DAEMON_LOG_TAIL_BYTES {
+        &bytes[bytes.len() - DAEMON_LOG_TAIL_BYTES..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!(" (empty log at {})", log_path.display())
+    } else {
+        format!(" (see {}):\n{trimmed}", log_path.display())
+    }
+}
+
 fn apply_user_ghidra_env(cmd: &mut Command) {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -357,14 +394,27 @@ fn apply_user_ghidra_env(cmd: &mut Command) {
     let Ok(cfg) = load_user_config(&home_dir) else {
         return;
     };
-    if std::env::var_os("GHIDRA_INSTALL_DIR").is_none() {
-        if let Some(dir) = cfg.ghidra_install_dir {
+    if std::env::var_os("GHIDRA_INSTALL_DIR")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        if let Some(dir) = cfg.ghidra_install_dir.filter(|p| p.is_dir()) {
             cmd.env("GHIDRA_INSTALL_DIR", dir);
         }
     }
-    if std::env::var_os("JAVA_HOME").is_none() {
-        if let Some(jdk) = cfg.jdk_home {
-            cmd.env("JAVA_HOME", jdk);
+    // An explicit jdk_home configured via `recast setup --jdk-home` takes
+    // precedence over an ambient OS JAVA_HOME (which often points to an older JDK).
+    if let Some(jdk) = cfg.jdk_home.filter(|p| p.is_dir()) {
+        let bin_dir = jdk.join("bin");
+        cmd.env("JAVA_HOME", &jdk);
+        if bin_dir.is_dir() {
+            let mut paths = vec![bin_dir];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
         }
     }
 }
@@ -634,5 +684,45 @@ mod tests {
         );
         assert!(pyghidra.startup_poll_timeout() >= Duration::from_secs(120));
         assert_eq!(stub.startup_poll_timeout(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ensure_started_writes_daemon_log_and_surfaces_stderr_tail_on_early_exit() {
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("sample.bin");
+        fs::write(&binary, b"MZ\x90\x00").unwrap();
+
+        #[cfg(windows)]
+        let fake_py = {
+            let p = dir.path().join("fail_py.cmd");
+            fs::write(&p, "@echo off\r\necho BOOM_DAEMON_STDERR 1>&2\r\nexit /b 1\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_py = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("fail_py.sh");
+            fs::write(&p, "#!/bin/sh\necho BOOM_DAEMON_STDERR >&2\nexit 1\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let cache_dir = dir.path().join("cache");
+        let client = GhidraClient::new(
+            dir.path().join("runtime/ghidra.json"),
+            &cache_dir,
+            dir.path().join("vault"),
+            &fake_py,
+            "stub",
+        );
+        let err = client.ensure_started(&binary, 30).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("daemon.log"), "missing log path in error: {msg}");
+        assert!(
+            msg.contains("BOOM_DAEMON_STDERR"),
+            "missing stderr tail in error: {msg}"
+        );
+        let log_contents = fs::read_to_string(cache_dir.join("daemon.log")).unwrap();
+        assert!(log_contents.contains("BOOM_DAEMON_STDERR"));
     }
 }

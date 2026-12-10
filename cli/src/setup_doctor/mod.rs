@@ -1368,6 +1368,58 @@ pub fn run_setup(
         });
     }
 
+    // When Ghidra is configured and bundles PyGhidra/JPype wheels under
+    // Ghidra/Features/PyGhidra/pypkg/dist, pin the venv to those exact wheels so
+    // PyPI's latest pyghidra/JPype1 never clashes with the installed Ghidra version.
+    if opts.ghidra_dir.is_some()
+        || matches!(
+            scope,
+            ProfileScope::Desktop | ProfileScope::DesktopNative | ProfileScope::All
+        )
+    {
+        if let Some(ghidra_dir) = cfg.ghidra_install_dir.as_ref() {
+            let dist_dir = ghidra_dir
+                .join("Ghidra")
+                .join("Features")
+                .join("PyGhidra")
+                .join("pypkg")
+                .join("dist");
+            if dist_dir.is_dir() {
+                let venv_python = venv_bin_path(&venv_dir, platform, "python");
+                let program = venv_python.to_string_lossy().into_owned();
+                let args = vec![
+                    "-m".to_string(),
+                    "pip".to_string(),
+                    "install".to_string(),
+                    "--no-index".to_string(),
+                    "--find-links".to_string(),
+                    dist_dir.to_string_lossy().into_owned(),
+                    "--force-reinstall".to_string(),
+                    "pyghidra".to_string(),
+                ];
+                let (executed, note) = if opts.dry_run {
+                    (false, Some("dry-run: skipped execution".to_string()))
+                } else {
+                    run_setup_command(runner, &program, &args, home_dir)?;
+                    (true, None)
+                };
+                let mut command = vec![program];
+                command.extend(args);
+                actions.push(SetupAction {
+                    id: "install_ghidra_bundled_pyghidra".to_string(),
+                    description: format!(
+                        "Install Ghidra's bundled pyghidra and JPype wheels from {}",
+                        dist_dir.display()
+                    ),
+                    command,
+                    requires_confirmation: false,
+                    executed,
+                    note,
+                });
+            }
+        }
+    }
+
     let doctor = run_doctor(&opts.profile, probe, home_dir)?;
     if matches!(
         scope,

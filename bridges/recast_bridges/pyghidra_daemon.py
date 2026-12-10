@@ -268,6 +268,48 @@ class StubBackend:
         return None
 
 
+def _has_dot_folder(path: Path) -> bool:
+    resolved = path if path.is_absolute() else path.resolve()
+    return any(
+        part.startswith(".") and part not in (".", "..")
+        for part in resolved.parts
+        if part != resolved.anchor
+    )
+
+
+def _ghidra_cache_root(
+    cache_dir: Path,
+    binary_sha256: str,
+    env: Any = None,
+    tempdir: str | None = None,
+) -> Path:
+    """Pick the per-binary Ghidra cache directory.
+
+    Ghidra's ProjectLocator rejects any path element starting with '.', and the
+    workspace cache lives under `.recast/`. When the given cache dir contains a
+    dot folder, keep the project in a dot-free per-user location instead.
+    """
+    if not _has_dot_folder(cache_dir):
+        return cache_dir / binary_sha256
+    env = os.environ if env is None else env
+    local = env.get("LOCALAPPDATA")
+    if local:
+        candidate = Path(local) / "recast" / "ghidra-cache"
+        if not _has_dot_folder(candidate):
+            return candidate / binary_sha256
+    if sys.platform == "darwin":
+        home = env.get("HOME")
+        if home:
+            candidate = Path(home) / "Library" / "Caches" / "recast" / "ghidra-cache"
+            if not _has_dot_folder(candidate):
+                return candidate / binary_sha256
+    if tempdir is None:
+        import tempfile
+
+        tempdir = tempfile.gettempdir()
+    return Path(tempdir) / "recast-ghidra-cache" / binary_sha256
+
+
 class PyGhidraBackend:
     """Live headless PyGhidra backend cached by binary SHA-256."""
 
@@ -276,9 +318,10 @@ class PyGhidraBackend:
 
         self.binary_path = binary_path
         self.binary_sha256 = binary_sha256
-        project_dir = cache_dir / binary_sha256 / "ghidra_project"
-        marker_file = cache_dir / binary_sha256 / "analysis.json"
-        self.cache_hit = marker_file.is_file() and project_dir.exists()
+        cache_root = _ghidra_cache_root(cache_dir, binary_sha256)
+        project_dir = cache_root / "ghidra_project"
+        marker_file = cache_root / "analysis.json"
+        self.cache_hit = marker_file.is_file() and (project_dir / "recast_cache.gpr").is_file()
         project_dir.mkdir(parents=True, exist_ok=True)
 
         pyghidra.start()

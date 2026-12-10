@@ -1216,3 +1216,53 @@ fn cli_doctor_human_output_surfaces_missing_non_required_dependencies_with_fixes
         "expected missing dependencies and fixes in human output, got:\n{human}"
     );
 }
+
+#[test]
+fn setup_pins_ghidra_bundled_pyghidra_wheels_when_dist_exists() {
+    let home = TempDir::new().unwrap();
+    let ghidra = home.path().join("ghidra_12.2_PUBLIC");
+    let dist = ghidra
+        .join("Ghidra")
+        .join("Features")
+        .join("PyGhidra")
+        .join("pypkg")
+        .join("dist");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(dist.join("pyghidra-3.2.0-py3-none-any.whl"), b"dummy").unwrap();
+    fs::write(dist.join("jpype1-1.5.2-cp313-cp313-win_amd64.whl"), b"dummy").unwrap();
+
+    let probe = FakeProbe(HashMap::from([(
+        "python".into(),
+        (PathBuf::from("python"), "Python 3.13.3".into()),
+    )]));
+    let runner = CaptureRunner(Mutex::new(Vec::new()));
+    let report = run_setup(
+        &SetupOptions {
+            profile: "desktop:native".into(),
+            approve_pkg_manager: false,
+            install_lucy: false,
+            ghidra_dir: Some(ghidra.clone()),
+            jdk_home: None,
+            cfr_jar: None,
+            lucy_dir: None,
+            dry_run: false,
+        },
+        &probe,
+        &runner,
+        home.path(),
+        None,
+    )
+    .unwrap();
+
+    let action = report
+        .actions
+        .iter()
+        .find(|a| a.id == "install_ghidra_bundled_pyghidra")
+        .expect("setup should install Ghidra's bundled pyghidra wheels");
+    assert!(!action.requires_confirmation && action.executed);
+    assert!(action.command.contains(&"--no-index".to_string()));
+    assert!(action.command.contains(&"--find-links".to_string()));
+    assert!(action.command.contains(&"--force-reinstall".to_string()));
+    assert!(action.command.contains(&dist.to_string_lossy().into_owned()));
+    assert_eq!(action.command.last().map(String::as_str), Some("pyghidra"));
+}
