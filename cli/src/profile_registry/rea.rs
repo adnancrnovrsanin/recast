@@ -376,11 +376,146 @@ fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn read_text_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|err| tool_error(format!("cannot read {}: {err}", path.display())))
+}
+
 fn read_json_file(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| tool_error(format!("cannot read {}: {err}", path.display())))?;
+    let text = read_text_file(path)?;
     serde_json::from_str(&text)
         .map_err(|err| tool_error(format!("failed parsing {}: {err}", path.display())))
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], i: usize) -> Option<usize> {
+    let i = skip_ws(bytes, i);
+    match *bytes.get(i)? {
+        b'"' => skip_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut pos = i + 1;
+            let mut depth = 1usize;
+            while pos < bytes.len() && depth > 0 {
+                match bytes[pos] {
+                    b'"' => pos = skip_json_string(bytes, pos)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        pos += 1;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            (depth == 0).then_some(pos)
+        }
+        _ => {
+            let mut pos = i;
+            while pos < bytes.len()
+                && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                pos += 1;
+            }
+            (pos > i).then_some(pos)
+        }
+    }
+}
+
+/// Slices the raw JSON text of each element in the top-level `"records"` array without
+/// re-parsing numbers, so cryptographic `evidence_id` hashes inside `rea` stay intact.
+fn extract_raw_records(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(bytes, i + 1);
+    while i < bytes.len() && bytes[i] != b'}' {
+        let key_start = i;
+        let key_end = skip_json_string(bytes, i)?;
+        let key: String = serde_json::from_str(&text[key_start..key_end]).ok()?;
+        i = skip_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        if key == "records" {
+            if bytes.get(i) != Some(&b'[') {
+                return None;
+            }
+            i = skip_ws(bytes, i + 1);
+            let mut records = Vec::new();
+            while i < bytes.len() && bytes[i] != b']' {
+                let start = skip_ws(bytes, i);
+                let end = skip_json_value(bytes, start)?;
+                records.push(&text[start..end]);
+                i = skip_ws(bytes, end);
+                if bytes.get(i) == Some(&b',') {
+                    i = skip_ws(bytes, i + 1);
+                } else {
+                    break;
+                }
+            }
+            return (bytes.get(i) == Some(&b']')).then_some(records);
+        }
+        i = skip_ws(bytes, skip_json_value(bytes, i)?);
+        if bytes.get(i) == Some(&b',') {
+            i = skip_ws(bytes, i + 1);
+        }
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct RecordOperation {
+    operation: Option<String>,
+}
+
+fn require_raw_record<'a>(text: &'a str, operation: &str, path: &Path) -> Result<&'a str> {
+    serde_json::from_str::<serde::de::IgnoredAny>(text)
+        .map_err(|err| tool_error(format!("failed parsing {}: {err}", path.display())))?;
+    let missing = || {
+        tool_error(format!(
+            "no '{operation}' record found in rea bundle {}",
+            path.display()
+        ))
+    };
+    let records = extract_raw_records(text).ok_or_else(missing)?;
+    records
+        .iter()
+        .copied()
+        .find(|raw| {
+            serde_json::from_str::<RecordOperation>(raw)
+                .ok()
+                .and_then(|r| r.operation)
+                .as_deref()
+                == Some(operation)
+        })
+        .or_else(|| if records.len() == 1 { records.first().copied() } else { None })
+        .ok_or_else(missing)
 }
 
 fn project_fields(items: Option<&Value>, keys: &[&str]) -> Vec<Value> {
@@ -468,17 +603,16 @@ pub fn rea_endpoints_compare(
     origin: &str,
 ) -> Result<Value> {
     require_rea_7(ctx)?;
-    let js = read_json_file(js_bundle)?;
-    let har = read_json_file(har_bundle)?;
-    let application = require_record(&js, "analyze_javascript_application", js_bundle)?;
-    let capture = require_record(&har, "inspect_web_network_capture", har_bundle)?;
-    let input = json!({
-        "application": application,
-        "capture": capture,
-        "origin": origin,
-    });
+    let js_text = read_text_file(js_bundle)?;
+    let har_text = read_text_file(har_bundle)?;
+    let application = require_raw_record(&js_text, "analyze_javascript_application", js_bundle)?;
+    let capture = require_raw_record(&har_text, "inspect_web_network_capture", har_bundle)?;
+    let origin_json = serde_json::to_string(origin)?;
+    let payload = format!(
+        "{{\"application\":{application},\"capture\":{capture},\"origin\":{origin_json}}}"
+    );
     let input_path = rea_evidence_path(ctx, "compare-input")?;
-    std::fs::write(&input_path, serde_json::to_vec_pretty(&input)?)?;
+    std::fs::write(&input_path, payload.as_bytes())?;
     let evidence = rea_evidence_path(ctx, "compare")?;
     let args = vec![
         "compare-static-and-observed-endpoints".to_string(),

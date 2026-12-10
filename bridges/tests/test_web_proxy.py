@@ -315,3 +315,27 @@ def test_record_proxy_session_skips_contracts_when_parse_contracts_false(tmp_pat
     assert [a["kind"] for a in out["vault_artifacts"]] == ["har_capture"]
     assert not (vault / "web_fixtures").exists()
     assert not (vault / "web_contracts").exists()
+
+
+def test_record_proxy_session_attaches_autoshutdown_addon(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_runner(cmd: list[str], har_path: Path, timeout_secs: float) -> bool:
+        captured["cmd"] = list(cmd)
+        idx = cmd.index("-s")
+        addon_file = Path(cmd[idx + 1])
+        captured["addon_text"] = addon_file.read_text(encoding="utf-8")
+        har_path.write_text('{"log":{"entries":[]}}', encoding="utf-8")
+        return False
+
+    out = record_proxy_session(
+        {"listen_port": 8091, "timeout_secs": 3.5, "parse_contracts": False},
+        tmp_path / ".recast/vault",
+        runner=fake_runner,
+    )
+    assert out["summary"]["entry_count"] == 0
+    assert "-s" in captured["cmd"]
+    addon_text = str(captured["addon_text"])
+    assert "ctx.master.shutdown" in addon_text
+    assert "3.5" in addon_text
+

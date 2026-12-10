@@ -54,3 +54,30 @@ fn wrapper_entrypoints_resolve() {
     let img = ImageConfigView { entrypoint: s(&["dotnet", "Shop.Api.dll"]), ..Default::default() };
     assert_eq!(detect_runtime(&ArtifactView { root: None, image: Some(&img) }).subprofile, "web:dotnet");
 }
+
+#[test]
+fn dockerfile_from_fallback_detects_custom_built_datastore_without_hijacking_app_sources() {
+    let db_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        db_dir.path().join("Dockerfile"),
+        "# custom db image\nFROM --platform=linux/amd64 postgres:17-alpine AS final\nCOPY migrations/ /docker-entrypoint-initdb.d/\n",
+    )
+    .unwrap();
+    let custom_img = ImageConfigView { image_ref: Some("my-shop-db:dev".into()), ..Default::default() };
+    let d = detect_runtime(&ArtifactView { root: Some(db_dir.path()), image: Some(&custom_img) });
+    assert_eq!((d.subprofile.as_str(), d.role), ("web:datastore", Datastore));
+    let ds = d.datastore.unwrap();
+    assert_eq!((ds.engine.as_str(), ds.version.as_deref()), ("postgres", Some("17")));
+    assert!(d.runtime.evidence.iter().any(|e| e == "dockerfile:from:postgres"), "{:?}", d.runtime.evidence);
+
+    // Multi-stage frontend (package.json + FROM nginx) keeps its Node/Vite subprofile.
+    let web_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(web_dir.path().join("package.json"), r#"{"devDependencies":{"vite":"^5.0.0"}}"#).unwrap();
+    std::fs::write(
+        web_dir.path().join("Dockerfile"),
+        "FROM node:22-alpine AS build\nRUN npm run build\nFROM nginx:1.27-alpine\nCOPY --from=build /app/dist /usr/share/nginx/html\n",
+    )
+    .unwrap();
+    let d_web = detect_runtime(&ArtifactView { root: Some(web_dir.path()), image: None });
+    assert_eq!((d_web.subprofile.as_str(), d_web.role), ("web:node", Frontend));
+}

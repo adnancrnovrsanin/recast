@@ -175,7 +175,7 @@ fn frontend_endpoints(
         notes.push("coverage limited: frontend skipped, no har_capture Evidence".to_string());
         return Vec::new();
     };
-    let Some(origin) = app_origin(ctx, store) else {
+    let Some(origin) = app_origin(ctx, store, components) else {
         notes.push(
             "coverage limited: frontend skipped, no `app` origin URL in the recorded Exchanges or the Target Stack"
                 .to_string(),
@@ -218,15 +218,49 @@ fn newest_har(store: &StateStore) -> Option<PathBuf> {
     store.validate_vault_path(&evidence.vault_path).ok()
 }
 
-/// The `app` origin URL: `recorded_origins["app"]` of the newest imported Exchange file that has
-/// one, else the Target Stack's `origins["app"]`.
-fn app_origin(ctx: &ActionContext<'_>, store: &StateStore) -> Option<String> {
-    pool_files(store.root())
+/// Origin URL for frontend endpoint comparison:
+/// 1. `recorded_origins["app"]` of the newest imported Exchange file that has one, else Target Stack `origins["app"]`.
+/// 2. If no `"app"` key exists, the sole `recorded_origins` URL of the newest imported Exchange file (when unambiguous).
+/// 3. Otherwise, the sole non-datastore/non-broker Target Stack origin URL (e.g. `api-8080` on a Compose Stack alongside `db-5432`).
+fn app_origin(ctx: &ActionContext<'_>, store: &StateStore, components: &[ComponentRecord]) -> Option<String> {
+    let pools: Vec<_> = pool_files(store.root())
         .iter()
         .rev()
         .filter_map(|p| load_exchange_file(p).ok())
+        .collect();
+    if let Some(url) = pools
+        .iter()
         .find_map(|f| f.recorded_origins.get("app").cloned())
         .or_else(|| ctx.project.stacks.target.as_ref()?.origins.get("app").cloned())
+    {
+        return Some(url);
+    }
+    if let Some(url) = pools.iter().find_map(|f| {
+        (f.recorded_origins.len() == 1)
+            .then(|| f.recorded_origins.values().next().cloned())
+            .flatten()
+    }) {
+        return Some(url);
+    }
+    let stack = ctx.project.stacks.target.as_ref()?;
+    let non_http: BTreeSet<&str> = components
+        .iter()
+        .filter(|c| matches!(c.role, ComponentRole::Datastore | ComponentRole::Broker))
+        .flat_map(|c| std::iter::once(c.id.as_str()).chain(c.origin.compose_service.as_deref()))
+        .collect();
+    let http_origins: Vec<&String> = stack
+        .origins
+        .iter()
+        .filter(|(k, _)| {
+            let service = k.rsplit_once('-').map(|(svc, _)| svc).unwrap_or(k.as_str());
+            !non_http.contains(k.as_str()) && !non_http.contains(service)
+        })
+        .map(|(_, url)| url)
+        .collect();
+    if http_origins.len() == 1 {
+        return Some(http_origins[0].clone());
+    }
+    None
 }
 
 pub(crate) fn static_endpoints(
@@ -536,6 +570,36 @@ mod tests {
         let fx = fixture(&project);
         run_static(&fx, &project, &ScriptedRea::new(full_script()));
         assert_eq!(compare_input_origin(&fx.tmp), "http://127.0.0.1:9999");
+    }
+
+    #[test]
+    fn compare_falls_back_to_single_recorded_origin_or_single_non_datastore_stack_origin() {
+        let project = project(None);
+        let fx = fixture(&project);
+        write_pool(&fx.tmp, "live.json", r#"{"api-8080":"http://127.0.0.1:63994"}"#);
+        let found = run_static(&fx, &project, &ScriptedRea::new(full_script()));
+        assert!(!found.frontend.is_empty());
+        assert_eq!(compare_input_origin(&fx.tmp), "http://127.0.0.1:63994");
+
+        // No Exchange pool, Compose Target Stack with `api-8080` + datastore `db-5432`.
+        let mut p2 = project;
+        p2.stacks.target = Some(
+            serde_json::from_value(json!({
+                "kind": "compose",
+                "origins": {
+                    "api-8080": "http://127.0.0.1:64001",
+                    "db-5432": "http://127.0.0.1:64002"
+                }
+            }))
+            .unwrap(),
+        );
+        let mut fx2 = fixture(&p2);
+        let db_dir = fx2.tmp.path().join("src/db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        fx2.components.push(component("db", "datastore", "web:datastore", &db_dir));
+        let found2 = run_static(&fx2, &p2, &ScriptedRea::new(full_script()));
+        assert!(!found2.frontend.is_empty());
+        assert_eq!(compare_input_origin(&fx2.tmp), "http://127.0.0.1:64001");
     }
 
     #[test]

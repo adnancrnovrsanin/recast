@@ -121,6 +121,25 @@ fn component_set_sqlite_path_marks_a_datastore() {
 }
 
 #[test]
+fn component_set_datastore_engine_marks_a_datastore() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let run = |args: &[&str]| run_in(tmp.path(), args);
+    let back = norm(&ws("split/backend"));
+    assert_eq!(run(&["init", "--source-dir", &back]).0, 0);
+    assert_eq!(run(&["component", "discover"]).0, 0);
+    assert_eq!(run(&["component", "set", "backend", "--datastore-engine", "Postgres"]).0, 0);
+    let (_, shown) = run(&["component", "show", "backend", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(v["component"]["role"], "datastore");
+    assert_eq!(v["component"]["subprofile"], "web:datastore");
+    assert_eq!(v["component"]["datastore"]["engine"], "postgres");
+    assert_eq!(
+        run(&["component", "set", "backend", "--datastore-engine", "postgres", "--sqlite-path", "a.db"]).0,
+        2
+    );
+}
+
+#[test]
 fn rediscovery_keeps_component_set_edits() {
     let tmp = tempfile::TempDir::new().unwrap();
     let run = |args: &[&str]| run_in(tmp.path(), args);

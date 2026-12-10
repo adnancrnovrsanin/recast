@@ -348,3 +348,30 @@ fn endpoints_compare_rejects_output_without_record_or_normalized_result() {
         assert!(err.to_string().contains(needle), "{err}");
     }
 }
+
+#[test]
+fn endpoints_compare_preserves_raw_float_digits_in_compare_input() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/stage3_samples/rea");
+    let (tmp, runner, probe, project) = harness(
+        "7.0.0\n",
+        vec![("{}", Some(fx.join("compare-bundle.json").to_str().unwrap()))],
+    );
+    let ctx = ctx_for(&tmp, &runner, &probe, &project);
+    let har_with_float = tmp.path().join("har-float-bundle.json");
+    let exact_float = "1.8296241760253906";
+    fs::write(
+        &har_with_float,
+        format!(
+            "{{\"records\":[{{\"operation\":\"inspect_web_network_capture\",\"normalized_result\":{{\"timings\":{{\"wait\":{exact_float}}}}}}}]}}"
+        ),
+    )
+    .unwrap();
+    rea_endpoints_compare(&ctx, &fx.join("js-bundle.json"), &har_with_float, "http://127.0.0.1:8080")
+        .unwrap();
+    let args = runner.last_args();
+    let compare_input = fs::read_to_string(&args[1]).unwrap();
+    assert!(
+        compare_input.contains(exact_float),
+        "float digits must pass through verbatim without 1-ULP serde_json rounding: {compare_input}"
+    );
+}

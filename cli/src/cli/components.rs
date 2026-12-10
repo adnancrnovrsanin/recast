@@ -28,7 +28,7 @@ pub enum ComponentCommands {
     /// Show one Component
     Show(ComponentShowArgs),
 
-    /// Override a Component's role or subprofile, or mark it as a SQLite datastore
+    /// Override a Component's role, subprofile, or datastore engine/SQLite path
     Set(ComponentSetArgs),
 
     /// Record a source inventory (commit, dirty flag, file hashes) for a source Component as Evidence
@@ -63,6 +63,10 @@ pub struct ComponentSetArgs {
     /// SQLite database file path; marks the Component as a `web:datastore` datastore
     #[arg(long)]
     pub sqlite_path: Option<String>,
+
+    /// Datastore engine (`postgres`, `mysql`, `sqlite`, ...); marks the Component as `web:datastore`
+    #[arg(long)]
+    pub datastore_engine: Option<String>,
 }
 
 /// Runs discovery for a web Target's sources, using Docker only when Compose files are set.
@@ -210,9 +214,14 @@ pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> R
             Ok(CommandOutput::ok(json!({"ok": true, "component": component}), human))
         }
         ComponentCommands::Set(args) => {
-            if args.role.is_none() && args.subprofile.is_none() && args.sqlite_path.is_none() {
+            if args.role.is_none()
+                && args.subprofile.is_none()
+                && args.sqlite_path.is_none()
+                && args.datastore_engine.is_none()
+            {
                 return Err(RecastError::SchemaInvalid {
-                    message: "component set needs --role, --subprofile, or --sqlite-path".to_string(),
+                    message: "component set needs --role, --subprofile, --datastore-engine, or --sqlite-path"
+                        .to_string(),
                 });
             }
             let role = args.role.as_deref().map(parse_role).transpose()?;
@@ -223,6 +232,26 @@ pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> R
                     });
                 }
             }
+            let engine = match &args.datastore_engine {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_ascii_lowercase();
+                    if trimmed.is_empty() {
+                        return Err(RecastError::SchemaInvalid {
+                            message: "--datastore-engine must be a non-empty engine name (e.g. postgres, mysql, sqlite)"
+                                .to_string(),
+                        });
+                    }
+                    if args.sqlite_path.is_some() && trimmed != "sqlite" {
+                        return Err(RecastError::SchemaInvalid {
+                            message: format!(
+                                "--sqlite-path conflicts with --datastore-engine '{trimmed}' (expected 'sqlite')"
+                            ),
+                        });
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
             let mut doc = load_doc(store)?;
             let component = doc.components.iter_mut().find(|c| c.id == args.id).ok_or_else(|| {
                 RecastError::NotFound { message: format!("component '{}' not found", args.id) }
@@ -232,6 +261,16 @@ pub(crate) fn cmd_component(store: &StateStore, command: ComponentCommands) -> R
             }
             if let Some(sub) = args.subprofile {
                 component.subprofile = sub;
+            }
+            if let Some(engine) = engine {
+                component.role = ComponentRole::Datastore;
+                component.subprofile = "web:datastore".to_string();
+                let prev = component.datastore.take();
+                component.datastore = Some(DatastoreInfo {
+                    engine,
+                    version: prev.as_ref().and_then(|d| d.version.clone()),
+                    path: prev.and_then(|d| d.path),
+                });
             }
             if let Some(path) = args.sqlite_path {
                 component.role = ComponentRole::Datastore;

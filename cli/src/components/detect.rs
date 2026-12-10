@@ -242,41 +242,81 @@ fn file_evidence(names: impl IntoIterator<Item = String>) -> Vec<String> {
     names.into_iter().map(|n| format!("file:{n}")).collect()
 }
 
+fn classify_known_image(
+    base: &str,
+    tag: Option<&str>,
+    evidence_prefix: &str,
+    scan: &Scan<'_>,
+) -> Option<RuntimeDetection> {
+    let role = if DATASTORE_IMAGES.contains(&base) {
+        Some(ComponentRole::Datastore)
+    } else if BROKER_IMAGES.contains(&base) {
+        Some(ComponentRole::Broker)
+    } else {
+        None
+    };
+    if let Some(role) = role {
+        let version = tag
+            .map(|t| t.split('-').next().unwrap_or(t).to_string())
+            .filter(|v| !v.is_empty());
+        let mut d = Draft::new("web:datastore", role, "unknown", vec![format!("{evidence_prefix}{base}")]).finish();
+        d.datastore = Some(DatastoreInfo { engine: base.to_string(), version, path: None });
+        return Some(d);
+    }
+    if PROXY_IMAGES.contains(&base) {
+        let has_js = scan.has_file(|n| n.ends_with(".js"));
+        let mut evidence = vec![format!("{evidence_prefix}{base}")];
+        return Some(if has_js {
+            evidence.push("file:*.js".to_string());
+            Draft::new("web:static", ComponentRole::Frontend, "javascript", evidence).finish()
+        } else {
+            Draft::new("web:proxy", ComponentRole::Proxy, "unknown", evidence).finish()
+        });
+    }
+    None
+}
+
+/// Parses the final `FROM <image>` stage of a root-level `Dockerfile` or `Containerfile`, if any.
+fn dockerfile_base_image(scan: &Scan<'_>) -> Option<(String, Option<String>)> {
+    let root = scan.root?;
+    let entry = scan.files().find(|e| {
+        !e.rel.contains('/')
+            && matches!(e.name.to_ascii_lowercase().as_str(), "dockerfile" | "containerfile")
+    })?;
+    let text = fs::read_to_string(root.join(&entry.rel)).ok()?;
+    let mut last_ref: Option<String> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if !parts.next().is_some_and(|w| w.eq_ignore_ascii_case("from")) {
+            continue;
+        }
+        for tok in parts {
+            if tok.starts_with("--") {
+                continue;
+            }
+            if !tok.eq_ignore_ascii_case("scratch") && !tok.contains('$') {
+                last_ref = Some(tok.to_string());
+            }
+            break;
+        }
+    }
+    last_ref.as_deref().map(image_basename_and_tag)
+}
+
 /// Detects the subprofile, role, and runtime of a Component artifact. Never fails.
 pub fn detect_runtime(view: &ArtifactView) -> RuntimeDetection {
     let image_ref = view.image.and_then(|i| i.image_ref.as_deref());
     let image_parts = image_ref.map(image_basename_and_tag);
     let scan = Scan::new(view.root);
 
-    // Rule 1: datastores and brokers by image.
+    // Rules 1-2: datastores, brokers, and proxies by image.
     if let Some((base, tag)) = &image_parts {
-        let role = if DATASTORE_IMAGES.contains(&base.as_str()) {
-            Some(ComponentRole::Datastore)
-        } else if BROKER_IMAGES.contains(&base.as_str()) {
-            Some(ComponentRole::Broker)
-        } else {
-            None
-        };
-        if let Some(role) = role {
-            let version = tag.as_ref().map(|t| t.split('-').next().unwrap_or(t).to_string()).filter(|v| !v.is_empty());
-            let mut d = Draft::new("web:datastore", role, "unknown", vec![format!("image:{base}")]).finish();
-            d.datastore = Some(DatastoreInfo { engine: base.clone(), version, path: None });
-            return d;
-        }
-    }
-
-    // Rule 2: proxies by image.
-    if let Some((base, _)) = &image_parts {
-        if PROXY_IMAGES.contains(&base.as_str()) {
-            let has_js = scan.has_file(|n| n.ends_with(".js"));
-            let evidence = vec![format!("image:{base}")];
-            return if has_js {
-                let mut evidence = evidence;
-                evidence.push("file:*.js".to_string());
-                Draft::new("web:static", ComponentRole::Frontend, "javascript", evidence).finish()
-            } else {
-                Draft::new("web:proxy", ComponentRole::Proxy, "unknown", evidence).finish()
-            };
+        if let Some(detected) = classify_known_image(base, tag.as_deref(), "image:", &scan) {
+            return detected;
         }
     }
 
@@ -469,6 +509,14 @@ pub fn detect_runtime(view: &ArtifactView) -> RuntimeDetection {
     if scan.has_file(|n| n == "index.html") && scan.has_file(|n| n.ends_with(".js")) {
         let evidence = vec!["file:index.html".to_string(), "file:*.js".to_string()];
         return Draft::new("web:static", ComponentRole::Frontend, "javascript", evidence).finish();
+    }
+
+    // Fallback: custom-built datastore/broker/proxy image whose `Dockerfile` FROM names a known base.
+    // Checked after source runtime rules so multi-stage app Dockerfiles (e.g. Node + nginx) keep their app subprofile.
+    if let Some((base, tag)) = dockerfile_base_image(&scan) {
+        if let Some(detected) = classify_known_image(&base, tag.as_deref(), "dockerfile:from:", &scan) {
+            return detected;
+        }
     }
 
     // Rule 10: nothing recognizable.

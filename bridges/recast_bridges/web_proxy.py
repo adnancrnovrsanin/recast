@@ -294,6 +294,19 @@ def record_proxy_session(
     vault_root = Path(vault_dir)
     with tempfile.TemporaryDirectory() as tmp_dir:
         har_path = Path(tmp_dir) / "session.har"
+        # Schedule a clean in-process shutdown inside mitmdump so `hardump`
+        # flushes reliably on Windows (where CTRL_BREAK_EVENT terminates
+        # mitmdump with 0xC000013A before its `done` hook runs) and on Unix.
+        addon_path = Path(tmp_dir) / "recast_autoshutdown.py"
+        addon_path.write_text(
+            "import asyncio\n"
+            "from mitmproxy import ctx\n\n"
+            "class _RecastAutoShutdown:\n"
+            "    def running(self):\n"
+            f"        asyncio.get_running_loop().call_later({timeout_secs!r}, ctx.master.shutdown)\n\n"
+            "addons = [_RecastAutoShutdown()]\n",
+            encoding="utf-8",
+        )
         cmd = [
             exec_bin,
             "--listen-host",
@@ -302,11 +315,16 @@ def record_proxy_session(
             str(listen_port),
             "--set",
             f"hardump={har_path}",
+            "-s",
+            str(addon_path),
         ]
         if mode != "regular":
             cmd.extend(["--mode", mode])
         exec_runner = runner if runner is not None else _default_mitmdump_runner
-        timed_out = bool(exec_runner(cmd, har_path, timeout_secs))
+        # Give the in-process addon time to flush and exit cleanly before the
+        # outer process-kill safety net fires.
+        runner_timeout = timeout_secs + 10.0 if runner is None else timeout_secs
+        timed_out = bool(exec_runner(cmd, har_path, runner_timeout))
         if not har_path.is_file():
             raise BridgeError(
                 "proxy_capture_failed",
