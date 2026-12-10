@@ -214,3 +214,22 @@ fn stage3_skill_briefs_match_cli_contracts() {
         "builder-brief.md must specify --reset recreate for Candidate Stacks without suggesting Candidate Snapshots"
     );
 }
+
+#[test]
+fn skills_insist_on_installing_every_missing_doctor_dependency() {
+    for rel in [
+        "skills/recast/SKILL.md",
+        "skills/recast-study/SKILL.md",
+    ] {
+        let md = read(rel);
+        assert!(
+            md.contains("\"installed\": false") && md.contains("stop and insist"),
+            "{rel} must treat every missing doctor tool (installed: false) as needed and stop and insist on installing it"
+        );
+    }
+    let analyst = read("skills/recast/references/analyst-brief.md");
+    assert!(
+        analyst.contains("insist on installing it") && analyst.contains("waived that dependency"),
+        "analyst-brief.md must refuse silent fallback on missing dependencies unless explicitly waived"
+    );
+}

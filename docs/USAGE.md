@@ -19,7 +19,7 @@ The work runs in `Slices`, one feature at a time. Every `Slice` ends with a `Par
    Codex, OpenCode, and Antigravity are covered in the [README](../README.md#install-in-your-ai-host).
 3. Install Lucy, which the Builder needs for its coding discipline and visual checks: `recast setup --profile all --install-lucy`. In Claude Code, also run `/plugin marketplace add adnancrnovrsanin/lucy` and `/plugin install lucy@lucy`.
 
-You do not need every analysis tool up front. On the first run, `/recast` detects the app type, runs `recast doctor` for it, and offers `recast setup` for anything missing. Required tools per type:
+You do not need every analysis tool up front. On the first run, `/recast` (and `/recast-study`) detects the app type, runs `recast doctor` for it, and treats **every** missing dependency for that app type (including `ghidra`, `rea`, `pycdc`, `playwright`, `mitmdump`, `tshark`, etc.) as needed — insisting on installing or configuring it via `recast setup` before continuing, unless you explicitly tell it to proceed without a tool. Tools checked per type:
 
 | App type | Required | Optional |
 |----------|----------|----------|

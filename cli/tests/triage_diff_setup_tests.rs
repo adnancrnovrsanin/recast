@@ -1165,3 +1165,54 @@ fn doctor_and_setup_detect_validate_clone_and_wire_lucy_across_hosts() {
     assert_eq!(lucy_ok.path.as_deref(), Some(custom_lucy.as_path()));
     assert_eq!(lucy_ok.version.as_deref(), Some("0.6.0"));
 }
+
+#[test]
+fn cli_doctor_human_output_surfaces_missing_non_required_dependencies_with_fixes() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    create_fake_lucy(&dir.path().join(".recast/lucy"));
+
+    #[cfg(windows)]
+    {
+        fs::write(bin_dir.join("python.cmd"), "@echo off\r\necho Python 3.13.3\r\n").unwrap();
+        fs::write(bin_dir.join("diec.cmd"), "@echo off\r\necho die 4.0.0\r\n").unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, line) in [("python", "Python 3.13.3"), ("diec", "die 4.0.0")] {
+            let p = bin_dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho {line}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    let test_path = {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!(
+            "{};{};{}",
+            bin_dir.display(),
+            PathBuf::from(&system_root).join("System32").display(),
+            system_root
+        )
+    };
+    #[cfg(not(windows))]
+    let test_path = bin_dir.display().to_string();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_recast"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("PATH", &test_path)
+        .args(["doctor", "--profile", "desktop:native"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        human.contains("missing dependencies were found") && human.contains("ghidra") && human.contains("--ghidra-dir") && human.contains("rea"),
+        "expected missing dependencies and fixes in human output, got:\n{human}"
+    );
+}

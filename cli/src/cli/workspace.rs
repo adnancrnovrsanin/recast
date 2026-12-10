@@ -330,21 +330,31 @@ pub(crate) fn cmd_doctor(store: &StateStore, args: DoctorArgs) -> Result<Command
         .filter(|t| !t.installed)
         .map(|t| t.name.as_str())
         .collect();
-    let human = if report.ok {
+    let human = if missing.is_empty() {
         format!(
             "Doctor passed for profile '{}' ({} tools checked).",
             report.profile,
             report.tools.len()
         )
     } else {
-        let mut lines = vec![format!(
-            "Doctor found missing tools for profile '{}': {}",
-            report.profile,
-            missing.join(", ")
-        )];
-        for tool in report.tools.iter().filter(|t| t.required && !t.installed) {
+        let header = if report.ok {
+            format!(
+                "Doctor passed required checks for profile '{}', but missing dependencies were found: {}",
+                report.profile,
+                missing.join(", ")
+            )
+        } else {
+            format!(
+                "Doctor found missing tools for profile '{}': {}",
+                report.profile,
+                missing.join(", ")
+            )
+        };
+        let mut lines = vec![header];
+        for tool in report.tools.iter().filter(|t| !t.installed) {
             if let Some(fix) = &tool.fix {
-                lines.push(format!("  - {} (required): {}", tool.name, fix));
+                let tag = if tool.required { "required" } else { "needed for full analysis" };
+                lines.push(format!("  - {} ({tag}): {}", tool.name, fix));
             }
         }
         lines.join("\n")

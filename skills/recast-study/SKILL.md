@@ -15,7 +15,9 @@ Run `recast status --json`.
 - If `.recast/` does not exist, run `recast init --target <path-or-url> --kind <kind> --mode study --isolation clean-room --trust <prompt|trusted|sandbox-only> --profile <desktop|web> [--subprofile <subprofile>]`.
 - Keep `project_mode` as `study` and never populate `RuntimeState.active_run` or invoke `recast recon` or `recast slice` commands here.
 
-## 2. Start an isolated study record
+## 2. Check dependencies and start an isolated study record
+
+Before investigating, run `recast recon --triage-only --json` (if the `Subprofile` is not already known) and `recast doctor --profile <subprofile> --json`. Treat **every** tool in the doctor report with `"installed": false` — whether `required` is `true` or `false` (including `ghidra`, `jdk`, `rea`, `diec`, `ilspycmd`, `dotnet`, `cfr`, `pycdc`, `playwright`, `mitmdump`, `tshark`, and `lucy`) — as a needed dependency. Do **not** silently degrade to a weaker fallback just because `doctor` returned `ok: true`; list every missing dependency with its `fix` instruction, offer `recast setup --profile <subprofile>` (confirming `--yes-pkg-mgr` / `--install-lucy` where applicable), and **stop and insist** on installing or configuring missing tools (such as `ghidra` via `--ghidra-dir <path>`) before proceeding, continuing without one only if the user explicitly waives it.
 
 Run `recast study start --target "<module-binary-or-endpoint>" --json` to create an active study record under `.recast/studies/`. `SessionStart` injects `<RECAST-STATE>` only while a study has `status: active`, and the `Stop` hook stays dormant.
 
