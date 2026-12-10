@@ -57,7 +57,7 @@ Recast `Recon` triages PE/CLR, ELF, Mach-O, `.jar`/`.class`, `.asar`, PyInstalle
 | `web:static`, `web:source`, `web:proxy` | `source_inventory`, `source_read`, `api_contract_inspect` | Per-`Component` analysis of a web `Target`'s source |
 | `web:node` | the three above plus `package_inventory`, `rea_js_analyze`, `rea_endpoints_compare` | Needs `rea` 7.0.0 or newer |
 | `web:python`, `web:jvm`, `web:dotnet`, `web:native` | the three above plus `python_inventory` or `build_inventory` | Source reads; image decompilation arrives in a later phase |
-| `web:datastore` | `schema_from_declarative`, `sqlite_schema`, `schema_dump`, `seed_export` | Prisma, Rails, Flyway, SQLite files, and live Postgres or MySQL dumps |
+| `web:datastore` | the three above plus `schema_from_declarative`, `sqlite_schema`, `schema_dump`, `seed_export` | Prisma, Rails, Flyway, SQLite files, and live Postgres or MySQL dumps |
 
 Shared actions across `Subprofiles`:
 
@@ -156,5 +156,6 @@ node --test .opencode-plugin/index.test.mjs
 - [CONTEXT.md](CONTEXT.md): canonical domain vocabulary shared across the CLI, schemas, hooks, and skills.
 - [docs/specs/recast-stage1.md](docs/specs/recast-stage1.md): as-built Stage 1 architecture, schemas, CLI commands, and gate rules.
 - [docs/specs/recast-stage2.md](docs/specs/recast-stage2.md): as-built Stage 2 desktop adapters, triage priority, shared `ui_tree`/`tshark`/`rea` modules, and subprofile-scoped `doctor`/`setup`.
+- [docs/specs/recast-stage3.md](docs/specs/recast-stage3.md): Stage 3 specification (Phase A as built: web `Targets`, `Components`, `docker_io`, managed `Stacks`/`Snapshots`, datastore schema/seed checks, HTTP `Exchanges`; Phases B & C planned).
 - [docs/adr/](docs/adr/): accepted architecture decision records (`0001` single-authority Rust hooks, `0002` loopback PyGhidra daemon, `0003` file-based `ui_check_cmd` contract, `0005` Exchange-based HTTP `Parity Checks`, `0006` `web:*` `Subprofiles`, `0007` managed `Stacks` and Snapshots).
 - [docs/pilot-stage1-report.md](docs/pilot-stage1-report.md): Phase 1B pilot execution report for PuTTYgen and OWASP Juice Shop.
